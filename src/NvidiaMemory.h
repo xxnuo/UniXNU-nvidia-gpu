@@ -19,6 +19,7 @@ struct NvidiaBoBackingOps {
 	void *ctx;
 	bool (*allocBo)(void *ctx, size_t bytes, size_t alignBytes, uint64_t *physOut, void **cpuOut);
 	void (*freeBo)(void *ctx, uint64_t phys, void *cpu, size_t bytes);
+	bool (*allocBoEx)(void *ctx, size_t bytes, size_t alignBytes, uint64_t *physOut, void **cpuOut, void **backingObjOut) = nullptr;
 };
 
 struct NvidiaBoRecord {
@@ -30,6 +31,7 @@ struct NvidiaBoRecord {
 	uint32_t memFlags = 0U;
 	uint64_t physAddr = 0ULL;
 	void *cpuVirt = nullptr;
+	void *backingObj = nullptr;
 	uint64_t sizeBytes = 0ULL;
 	void *importCtx = nullptr;
 	void (*importRelease)(void *importCtx, void *cpuVirt, uint64_t sizeBytes) = nullptr;
@@ -72,6 +74,7 @@ public:
 	NativeNvidiaFencePage *fencePage() { return fencePage_; }
 	const NativeNvidiaFencePage *fencePage() const { return fencePage_; }
 	uint64_t fencePagePhys() const { return fencePagePhys_; }
+	void *fencePageBackingObj() const { return fencePageBackingObj_; }
 	uint32_t liveBoCount() const;
 	uint32_t liveMappingCount() const;
 
@@ -83,6 +86,7 @@ private:
 	NvidiaMappingRecord maps_[NNV_MAX_MAPPINGS]{};
 	NativeNvidiaFencePage *fencePage_ = nullptr;
 	uint64_t fencePagePhys_ = 0ULL;
+	void *fencePageBackingObj_ = nullptr;
 };
 
 } // namespace unixnu::nv

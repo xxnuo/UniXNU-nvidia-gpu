@@ -926,7 +926,39 @@ static void testPhaseDImportSyncCleanupAndScale() {
     assert(core->attach(&ga, rMmio, ptAlloc, boOps));
     assert(NATIVE_NV_OPEN_TYPE_METAL == 0x4E56U);
     assert(NATIVE_NV_BO_MEM_TYPE_FLAG == 0x80000000U);
-    assert(NNV_SEL_MAX == 11);
+    assert(NNV_SEL_MAX == 12);
+
+    // 0. Verify allocBoEx backingObj passthrough on both fence page and owned BO.
+    static uint32_t dummyFenceBacking = 0xF00DU;
+    static uint32_t dummyBoBacking = 0xBEEFU;
+    uint32_t backingIdx = 0U;
+    NvidiaBoBackingOps boOpsEx{
+        &mctx, MockMem::allocBo, MockMem::freeBo,
+        [](void *ctx, size_t bytes, size_t align, uint64_t *physOut, void **cpuOut, void **backingObjOut) -> bool {
+            if (!MockMem::allocBo(ctx, bytes, align, physOut, cpuOut)) return false;
+            *backingObjOut = &dummyBoBacking;
+            return true;
+        }};
+    boOpsEx.ctx = &mctx;
+    (void)backingIdx;
+    auto *coreEx = new NvidiaAcceleratorCore();
+    assert(coreEx->attach(&ga, rMmio, ptAlloc, boOpsEx));
+    assert(coreEx->memory().fencePageBackingObj() == &dummyBoBacking);
+    uint32_t exBo = 0U;
+    assert(coreEx->memory().allocBo(4096U, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &exBo, nullptr, nullptr, 7U) == NNV_OK);
+    assert(coreEx->memory().findBo(exBo)->backingObj == &dummyBoBacking);
+    NativeNvidiaDebugLogReq dreq{};
+    dreq.hdr = {NATIVE_NV_ABI_VERSION, NNV_SEL_DEBUG_LOG, sizeof(dreq), 0U};
+    std::snprintf(dreq.message, sizeof(dreq.message), "hello boot24");
+    size_t dOut = 0U;
+    assert(coreEx->client().dispatchForClient(7U, NNV_SEL_DEBUG_LOG, &dreq, sizeof(dreq), nullptr, &dOut) == NNV_OK);
+    assert(dOut == 0U);
+    dreq.hdr.abiVersion = 99U;
+    assert(coreEx->client().dispatchForClient(7U, NNV_SEL_DEBUG_LOG, &dreq, sizeof(dreq), nullptr, &dOut) == NNV_ERR_VERSION_MISMATCH);
+    (void)dummyFenceBacking;
+    coreEx->memory().freeAllForClient(7U);
+    coreEx->detach();
+    delete coreEx;
 
     // 1. importExternalPages scatter-gather mapping (coherent + volatile) + releaseCb on freeBo.
     uint32_t releaseCalls = 0U;

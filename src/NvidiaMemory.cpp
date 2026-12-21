@@ -17,7 +17,7 @@ NvidiaMemoryManager::~NvidiaMemoryManager() {
 
 bool NvidiaMemoryManager::init(const NvidiaBoBackingOps &ops, NvidiaGmmu *gmmu) {
 	shutdown();
-	if (!ops.allocBo || !ops.freeBo || !gmmu) {
+	if ((!ops.allocBo && !ops.allocBoEx) || !ops.freeBo || !gmmu) {
 		return false;
 	}
 	ops_  = ops;
@@ -25,12 +25,17 @@ bool NvidiaMemoryManager::init(const NvidiaBoBackingOps &ops, NvidiaGmmu *gmmu) 
 
 	uint64_t phys = 0ULL;
 	void *cpu = nullptr;
-	if (!ops_.allocBo(ops_.ctx, sizeof(NativeNvidiaFencePage), NNV_PAGE_SIZE_4K, &phys, &cpu) || !cpu) {
+	void *backingObj = nullptr;
+	bool ok = ops_.allocBoEx
+		? ops_.allocBoEx(ops_.ctx, sizeof(NativeNvidiaFencePage), NNV_PAGE_SIZE_4K, &phys, &cpu, &backingObj)
+		: ops_.allocBo(ops_.ctx, sizeof(NativeNvidiaFencePage), NNV_PAGE_SIZE_4K, &phys, &cpu);
+	if (!ok || !cpu) {
 		return false;
 	}
 	memset(cpu, 0, sizeof(NativeNvidiaFencePage));
 	fencePage_             = static_cast<NativeNvidiaFencePage *>(cpu);
 	fencePagePhys_         = phys;
+	fencePageBackingObj_   = backingObj;
 	fencePage_->magic      = NATIVE_NV_FENCE_MAGIC;
 	fencePage_->abiVersion = NATIVE_NV_ABI_VERSION;
 	return true;
@@ -60,8 +65,9 @@ void NvidiaMemoryManager::shutdown() {
 	}
 	if (fencePage_) {
 		ops_.freeBo(ops_.ctx, fencePagePhys_, fencePage_, sizeof(NativeNvidiaFencePage));
-		fencePage_     = nullptr;
-		fencePagePhys_ = 0ULL;
+		fencePage_           = nullptr;
+		fencePagePhys_       = 0ULL;
+		fencePageBackingObj_ = nullptr;
 	}
 	gmmu_ = nullptr;
 }
@@ -74,7 +80,7 @@ int NvidiaMemoryManager::allocBo(
 	uint64_t *allocBytesOut,
 	uint64_t *physHintOut,
 	uint32_t ownerClientId) {
-	if (!ops_.allocBo || sizeBytes == 0ULL || sizeBytes > (256ULL << 20U) || !handleOut) {
+	if ((!ops_.allocBo && !ops_.allocBoEx) || sizeBytes == 0ULL || sizeBytes > (256ULL << 20U) || !handleOut) {
 		return NNV_ERR_INVALID_ARG;
 	}
 	uint64_t align = (alignBytes < NNV_PAGE_SIZE_4K) ? NNV_PAGE_SIZE_4K : alignBytes;
@@ -94,7 +100,11 @@ int NvidiaMemoryManager::allocBo(
 	}
 	uint64_t phys = 0ULL;
 	void *cpu = nullptr;
-	if (!ops_.allocBo(ops_.ctx, static_cast<size_t>(allocSize), static_cast<size_t>(align), &phys, &cpu) || !cpu) {
+	void *backingObj = nullptr;
+	bool ok = ops_.allocBoEx
+		? ops_.allocBoEx(ops_.ctx, static_cast<size_t>(allocSize), static_cast<size_t>(align), &phys, &cpu, &backingObj)
+		: ops_.allocBo(ops_.ctx, static_cast<size_t>(allocSize), static_cast<size_t>(align), &phys, &cpu);
+	if (!ok || !cpu) {
 		return NNV_ERR_NO_MEMORY;
 	}
 	memset(cpu, 0, static_cast<size_t>(allocSize));
@@ -107,6 +117,7 @@ int NvidiaMemoryManager::allocBo(
 	slot->memFlags      = memFlags;
 	slot->physAddr      = phys;
 	slot->cpuVirt       = cpu;
+	slot->backingObj    = backingObj;
 	slot->sizeBytes     = allocSize;
 	slot->importCtx     = nullptr;
 	slot->importRelease = nullptr;
@@ -178,6 +189,7 @@ int NvidiaMemoryManager::importExternalPages(
 	bslot->memFlags      = memFlags | NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_VOLATILE;
 	bslot->physAddr      = physPages4K[0];
 	bslot->cpuVirt       = cpuVirt;
+	bslot->backingObj    = nullptr;
 	bslot->sizeBytes     = len;
 	bslot->importCtx     = importCtx;
 	bslot->importRelease = releaseCb;

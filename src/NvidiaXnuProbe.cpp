@@ -273,7 +273,7 @@ static inline void cleanInvCacheRange(const void *ptr, size_t bytes) {
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
-static bool allocDma(void *ctx, size_t bytes, size_t, uint64_t *physOut, void **cpuOut) {
+static bool allocDmaEx(void *ctx, size_t bytes, size_t, uint64_t *physOut, void **cpuOut, void **backingObjOut) {
 	auto *st = static_cast<Ga10bXnuState *>(ctx);
 	size_t allocBytes = (bytes < 16384U) ? 16384U : ((bytes + 16383U) & ~static_cast<size_t>(16383U));
 	int slot = -1;
@@ -313,7 +313,14 @@ static bool allocDma(void *ctx, size_t bytes, size_t, uint64_t *physOut, void **
 	st->allocs[slot] = {desc, phys, cpu, allocBytes, true, true};
 	*physOut = phys;
 	*cpuOut  = cpu;
+	if (backingObjOut) {
+		*backingObjOut = static_cast<void *>(desc);
+	}
 	return true;
+}
+
+static bool allocDma(void *ctx, size_t bytes, size_t align, uint64_t *physOut, void **cpuOut) {
+	return allocDmaEx(ctx, bytes, align, physOut, cpuOut, nullptr);
 }
 
 static void flushAllActiveDma(Ga10bXnuState *st) {
@@ -338,11 +345,15 @@ static void freeDma(void *ctx, uint64_t phys, void *cpu, size_t) {
 	auto *st = static_cast<Ga10bXnuState *>(ctx);
 	for (size_t i = 0U; i < kMaxAllocRecs; ++i) {
 		if (st->allocs[i].inUse && st->allocs[i].phys == phys && st->allocs[i].cpu == cpu) {
-			if (st->allocs[i].prepared) {
-				st->allocs[i].desc->complete(kIODirectionInOut);
-			}
-			st->allocs[i].desc->release();
+			IOBufferMemoryDescriptor *desc = st->allocs[i].desc;
+			bool wasPrepared = st->allocs[i].prepared;
 			st->allocs[i] = {};
+			// Keep desc prepared while any user IOMemoryMap retains it; IOBufferMemoryDescriptor::free()
+			// completes and releases backing pages once the final PTE drops during vm_map_destroy.
+			if (wasPrepared && desc->getRetainCount() == 1U) {
+				desc->complete(kIODirectionInOut);
+			}
+			desc->release();
 			return;
 		}
 	}
@@ -962,7 +973,7 @@ extern "C" void nvidia_gpu_probe(void) {
 
 	// Attach core (runs powerAndReset -> initMemoryAndRings -> GMMU/BO/Channel/Client init).
 	GmmuPageAllocator ptAlloc{&gState, allocPtPage, freePtPage};
-	NvidiaBoBackingOps boOps{&gState, allocDma, freeDma};
+	NvidiaBoBackingOps boOps{&gState, allocDma, freeDma, allocDmaEx};
 	if (!gState.core.attach(&hal, mmio, ptAlloc, boOps)) {
 		NVLOG("NvidiaGpu: NvidiaAcceleratorCore::attach failed step=%s rc=%d hal_step=%s hal_rc=%d hal_reg=0x%08x mcBoot0=0x%08x activeLtcs=%u pri_res=0x%08x pri_stat0=0x%08x\n",
 		      gState.core.lastFailStep(), gState.core.lastFailRc(),

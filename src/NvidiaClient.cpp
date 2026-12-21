@@ -182,6 +182,12 @@ int NvidiaClient::dispatchForClient(uint32_t clientId, uint32_t selector, const 
 		*outSizeInOut = sizeof(resp);
 		return resp.status;
 	}
+	case NNV_SEL_DEBUG_LOG: {
+		int rc = validateHeader(inBuf, inSize, selector, sizeof(NativeNvidiaDebugLogReq));
+		if (rc != NNV_OK) return rc;
+		if (outSizeInOut) *outSizeInOut = 0U;
+		return NNV_OK;
+	}
 	default:
 		return NNV_ERR_UNSUPPORTED;
 	}

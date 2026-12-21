@@ -43,6 +43,7 @@ enum NativeNvidiaSelector {
 	NNV_SEL_WAIT_FENCE        = 8,
 	NNV_SEL_IMPORT_USER_RANGE = 9,
 	NNV_SEL_SYNC_BO           = 10,
+	NNV_SEL_DEBUG_LOG         = 11,
 	NNV_SEL_MAX
 };
 
@@ -237,6 +238,12 @@ typedef struct NativeNvidiaSyncBoResp {
 	uint32_t reserved;
 } NativeNvidiaSyncBoResp;
 
+// Userspace -> UART diagnostic breadcrumb log request (no response payload).
+typedef struct NativeNvidiaDebugLogReq {
+	NativeNvidiaHeader hdr;
+	char message[240];
+} NativeNvidiaDebugLogReq;
+
 // Read-only shared fence page mapped into userspace clients (exact 4096 bytes).
 typedef struct NativeNvidiaFencePage {
 	volatile uint32_t magic;        // 'NVFN' = 0x4E46564E
@@ -264,6 +271,7 @@ static_assert(sizeof(NativeNvidiaImportUserRangeReq) <= NATIVE_NV_MIG_MAX_BYTES,
 static_assert(sizeof(NativeNvidiaImportUserRangeResp) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
 static_assert(sizeof(NativeNvidiaSyncBoReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
 static_assert(sizeof(NativeNvidiaSyncBoResp) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
+static_assert(sizeof(NativeNvidiaDebugLogReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
 static_assert(sizeof(NativeNvidiaFencePage) == 4096, "fence page must be 4 KiB");
 }
 #endif

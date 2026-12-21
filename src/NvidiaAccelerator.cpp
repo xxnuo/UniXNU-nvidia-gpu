@@ -156,6 +156,16 @@ void AGXAccelerator::unlock() const {
 	}
 }
 
+bool AGXAccelerator::takeDebugLogSlot() {
+	lock();
+	bool allowed = (debugLogCount_ < 128U);
+	if (allowed) {
+		++debugLogCount_;
+	}
+	unlock();
+	return allowed;
+}
+
 bool AGXAccelerator::start(IOService *provider) {
 	if (!IOService::start(provider)) {
 		return false;
@@ -355,6 +365,32 @@ IOReturn AGXDeviceUserClient::externalMethod(
 		return kIOReturnBadArgument;
 	}
 
+	if (selector == NNV_SEL_DEBUG_LOG) {
+		if (!args->structureInput || args->structureInputSize != sizeof(NativeNvidiaDebugLogReq)) {
+			return kIOReturnBadArgument;
+		}
+		NativeNvidiaDebugLogReq req{};
+		memcpy(&req, args->structureInput, sizeof(req));
+		if (req.hdr.abiVersion != NATIVE_NV_ABI_VERSION) {
+			return kIOReturnUnsupportedMode;
+		}
+		if (req.hdr.selector != selector || req.hdr.structSize != sizeof(req)) {
+			return kIOReturnBadArgument;
+		}
+		if (owner_->takeDebugLogSlot()) {
+			req.message[sizeof(req.message) - 1U] = '\0';
+			for (size_t i = 0U; i < sizeof(req.message) - 1U && req.message[i] != '\0'; ++i) {
+				unsigned char ch = static_cast<unsigned char>(req.message[i]);
+				if (ch < 0x20U || ch > 0x7EU) {
+					req.message[i] = ' ';
+				}
+			}
+			NVACC_LOG("NvidiaMetal[cid=%u]: %s\n", clientId_, req.message);
+		}
+		args->structureOutputSize = 0U;
+		return kIOReturnSuccess;
+	}
+
 	if (selector == NNV_SEL_IMPORT_USER_RANGE) {
 		if (!args->structureInput || args->structureInputSize != sizeof(NativeNvidiaImportUserRangeReq) ||
 		    !args->structureOutput || args->structureOutputSize < sizeof(NativeNvidiaImportUserRangeResp)) {
@@ -496,39 +532,31 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
 		return kIOReturnNotReady;
 	}
 	if (type == kNvFenceMemType) {
-		uint64_t fencePhys = core->memory().fencePagePhys();
+		auto *desc = static_cast<IOMemoryDescriptor *>(core->memory().fencePageBackingObj());
+		if (desc) {
+			desc->retain();
+		}
 		owner_->unlock();
-		if (fencePhys == 0ULL) {
+		if (!desc) {
 			return kIOReturnNotReady;
 		}
-		IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
-			static_cast<IOPhysicalAddress>(fencePhys),
-			sizeof(NativeNvidiaFencePage),
-			kIODirectionIn);
-		if (!desc) {
-			return kIOReturnNoMemory;
-		}
-		*options = kIOMapReadOnly;
+		*options = kIOMapAnywhere | kIOMapReadOnly;
 		*memory = desc;
 		return kIOReturnSuccess;
 	}
 	if ((type & NATIVE_NV_BO_MEM_TYPE_FLAG) != 0U) {
 		uint32_t boHandle = type & ~NATIVE_NV_BO_MEM_TYPE_FLAG;
 		const unixnu::nv::NvidiaBoRecord *bo = core->memory().findBo(boHandle);
-		uint64_t phys = (bo && bo->ownerClientId == clientId_ && !bo->imported) ? bo->physAddr : 0ULL;
-		uint64_t sz = (bo && bo->ownerClientId == clientId_ && !bo->imported) ? bo->sizeBytes : 0ULL;
+		IOMemoryDescriptor *desc = nullptr;
+		if (bo && bo->ownerClientId == clientId_ && !bo->imported && bo->backingObj) {
+			desc = static_cast<IOMemoryDescriptor *>(bo->backingObj);
+			desc->retain();
+		}
 		owner_->unlock();
-		if (phys == 0ULL || sz == 0ULL) {
+		if (!desc) {
 			return kIOReturnNotFound;
 		}
-		IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
-			static_cast<IOPhysicalAddress>(phys),
-			static_cast<IOByteCount>(sz),
-			kIODirectionInOut);
-		if (!desc) {
-			return kIOReturnNoMemory;
-		}
-		*options = kIOMapInhibitCache;
+		*options = kIOMapAnywhere;
 		*memory = desc;
 		return kIOReturnSuccess;
 	}

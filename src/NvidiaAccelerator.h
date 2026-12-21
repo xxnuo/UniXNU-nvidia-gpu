@@ -75,11 +75,13 @@ public:
 	unixnu::nv::NvidiaAcceleratorCore *activeCore();
 	void lock() const;
 	void unlock() const;
+	bool takeDebugLogSlot();
 private:
 	unixnu::nv::NvidiaAcceleratorCore *externalCore_ = nullptr;
 	IOLock *ioLock_ = nullptr;
 	uint32_t nextClientId_ = 1U;
 	uint32_t foreignOpenLogCount_ = 0U;
+	uint32_t debugLogCount_ = 0U;
 	bool openedLogged_ = false;
 	mutable bool pluginNameLogged_ = false;
 	mutable bool pluginClassLogged_ = false;
