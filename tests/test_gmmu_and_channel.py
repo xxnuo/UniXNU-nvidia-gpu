@@ -497,6 +497,7 @@ static void testPhaseCPaths() {
     // 4. RAMFC + NVC7B5 copy + sem64 pushbuffer encoding
     uint32_t ramin[256]{};
     HalGa10b::setupGa10bRamfc(ramin, 0x100000000ULL, 64U, 7U, 0U, 0U, 2U, false);
+    assert(ramin[4] == 0x0000C76FU && ramin[33] == 0x20400000U);
     assert(ramin[18] == 0U && ramin[19] == ((6U << 16U) | 1U));
     assert(ramin[61] == (1U << 12U) && ramin[63] == (7U << 16U));
     assert(ramin[62] == ((1U << 31U) | 2U) && ramin[131] == 0xCAFECA11U);

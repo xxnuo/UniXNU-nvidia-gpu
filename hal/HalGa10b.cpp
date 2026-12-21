@@ -930,11 +930,11 @@ void HalGa10b::setupGa10bRamfc(
 	memset(raminW, 0, 512U);
 	uint32_t limit2 = log2Pow2U32(gpfifoEntries) & 0x1FU;
 
-	raminW[4U]   = 0U; // ram_fc_signature_w
+	raminW[4U]   = 0x0000C76FU; // GPU_LIT_GPFIFO_CLASS (`pbdma_gp10b_fusa.c:30-34`, `hal_ga10b_litter.c:149`)
 	raminW[12U]  = 0x00000102U; // retry_man_2 | retry_exp_2
 	raminW[18U]  = static_cast<uint32_t>(gpfifoVa & 0xFFFFFFF8ULL); // ram_fc_gp_base_w
 	raminW[19U]  = (static_cast<uint32_t>(gpfifoVa >> 32U) & 0xFFU) | (limit2 << 16U); // ram_fc_gp_base_hi_w
-	raminW[33U]  = 0U; // ram_fc_pb_header_w
+	raminW[33U]  = 0x20400000U; // first_true | type_inc (`pbdma_gv11b_fusa.c:265-272`)
 	raminW[37U]  = 0x30000001U; // subdevice_id=1 | status_active | channel_dma_enable
 	raminW[43U]  = (rlengId & 0x3U) | (1U << 16U) | (1U << 17U); // eng_ctx_valid | ce_ctx_valid
 	raminW[62U]  = (engIntrVector & 0xFFFU) | (1U << 31U); // CPU enable, GSP disable
