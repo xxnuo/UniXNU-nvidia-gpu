@@ -3,8 +3,27 @@
 
 #include "NvidiaGmmu.h"
 
-#include <new>
 #include <string.h>
+
+#if defined(__APPLE__) && defined(KERNEL)
+#include <IOKit/IOLib.h>
+static inline void *gmmuZeroAlloc(size_t bytes) {
+	void *p = IOMalloc(static_cast<vm_size_t>(bytes));
+	if (p) memset(p, 0, bytes);
+	return p;
+}
+static inline void gmmuFree(void *p, size_t bytes) {
+	if (p) IOFree(p, static_cast<vm_size_t>(bytes));
+}
+#else
+#include <stdlib.h>
+static inline void *gmmuZeroAlloc(size_t bytes) {
+	return calloc(1U, bytes);
+}
+static inline void gmmuFree(void *p, size_t) {
+	free(p);
+}
+#endif
 
 namespace unixnu::nv {
 
@@ -38,7 +57,7 @@ NvidiaGmmu::TableNode *NvidiaGmmu::allocNode(size_t childCount) {
 		return nullptr;
 	}
 	memset(cpu, 0, NNV_PAGE_SIZE_4K);
-	auto *node = new (std::nothrow) TableNode{};
+	auto *node = static_cast<TableNode *>(gmmuZeroAlloc(sizeof(TableNode)));
 	if (!node) {
 		if (alloc_.freePage4K) {
 			alloc_.freePage4K(alloc_.ctx, phys, cpu);
@@ -48,12 +67,12 @@ NvidiaGmmu::TableNode *NvidiaGmmu::allocNode(size_t childCount) {
 	node->phys = phys;
 	node->cpu  = cpu;
 	if (childCount > 0U) {
-		node->children = new (std::nothrow) TableNode *[childCount]();
+		node->children = static_cast<TableNode **>(gmmuZeroAlloc(childCount * sizeof(TableNode *)));
 		if (!node->children) {
 			if (alloc_.freePage4K) {
 				alloc_.freePage4K(alloc_.ctx, phys, cpu);
 			}
-			delete node;
+			gmmuFree(node, sizeof(TableNode));
 			return nullptr;
 		}
 		node->childCount = childCount;
@@ -72,12 +91,12 @@ void NvidiaGmmu::freeNode(TableNode *node) {
 				freeNode(node->children[i]);
 			}
 		}
-		delete[] node->children;
+		gmmuFree(node->children, node->childCount * sizeof(TableNode *));
 	}
 	if (alloc_.freePage4K) {
 		alloc_.freePage4K(alloc_.ctx, node->phys, node->cpu);
 	}
-	delete node;
+	gmmuFree(node, sizeof(TableNode));
 	if (tableCount_ > 0U) {
 		--tableCount_;
 	}

@@ -18,11 +18,13 @@ TEST_CPP = r'''
 #include <cstring>
 #include <map>
 #include <vector>
+#include <zlib.h>
 
 #include "NativeNvidiaABI.h"
 #include "HalGa10b.h"
 #include "HalGspRm.h"
 #include "NvidiaAccelerator.h"
+#include "NvidiaGpuAddon.h"
 
 using namespace unixnu::nv;
 
@@ -81,7 +83,7 @@ struct MockMmio {
     static void wr(void *ctx, uint32_t, uint32_t off, uint32_t val) {
         auto *m = static_cast<MockMmio *>(ctx);
         m->regs[off] = val;
-        if (off == GA10B_CTRL_DOORBELL(0)) {
+        if (off == GA10B_FUNC_DOORBELL_BAR0) {
             m->lastDoorbell = val;
             m->doorbellCount++;
         }
@@ -159,6 +161,7 @@ static void testHalGa10bAndGspRm() {
 
     HalGa10b ga(&bpmp);
     assert(ga.isIoCoherent());
+    assert(ga.caps().sphSizeBytes == 128U);
     assert(ga.firmwareCount() == 17U);
     assert(ga.barRegion(0).physBase == 0x17000000ULL);
     assert(ga.barRegion(1).physBase == 0x18000000ULL);
@@ -312,10 +315,150 @@ static void testEndToEndClientAndChannel() {
     std::printf("[PASS] test_end_to_end_client_and_channel\n");
 }
 
+static void *hostAlloc(void *, size_t n) { return std::malloc(n); }
+static void hostFree(void *, void *p, size_t) { std::free(p); }
+
+static void putLe32(std::vector<uint8_t> &v, uint32_t x) {
+    v.push_back(static_cast<uint8_t>(x));
+    v.push_back(static_cast<uint8_t>(x >> 8));
+    v.push_back(static_cast<uint8_t>(x >> 16));
+    v.push_back(static_cast<uint8_t>(x >> 24));
+}
+
+static void putLe64(std::vector<uint8_t> &v, uint64_t x) {
+    putLe32(v, static_cast<uint32_t>(x));
+    putLe32(v, static_cast<uint32_t>(x >> 32));
+}
+
+static void testPhaseCPaths() {
+    // 1. NGPUADD2 parse + inflate + traversal rejection
+    const char *path = "firmware/nvidia/ga10b/test.bin";
+    const char *payload = "GA10B-PHASE-C-FIRMWARE-PAYLOAD-0123456789";
+    uLong rawLen = static_cast<uLong>(std::strlen(payload));
+    uLongf compLen = compressBound(rawLen);
+    std::vector<uint8_t> comp(compLen);
+    assert(compress(comp.data(), &compLen, reinterpret_cast<const Bytef *>(payload), rawLen) == Z_OK);
+    comp.resize(compLen);
+
+    std::vector<uint8_t> addon;
+    addon.insert(addon.end(), {'N', 'G', 'P', 'U', 'A', 'D', 'D', '2'});
+    putLe32(addon, 1U);
+    putLe32(addon, 0U);
+    size_t totalPos = addon.size();
+    putLe64(addon, 0ULL);
+
+    uint32_t nameBytes = static_cast<uint32_t>(std::strlen(path) + 1U);
+    putLe32(addon, nameBytes);
+    putLe32(addon, 0644U);
+    putLe64(addon, rawLen);
+    putLe64(addon, comp.size());
+    addon.insert(addon.end(), path, path + nameBytes);
+    while (addon.size() % 8U) addon.push_back(0U);
+    addon.insert(addon.end(), comp.begin(), comp.end());
+    while (addon.size() % 8U) addon.push_back(0U);
+    uint64_t total = addon.size();
+    std::memcpy(addon.data() + totalPos, &total, 8);
+
+    uint32_t fcnt = 0U;
+    assert(ngpuadd2Validate(addon.data(), addon.size(), &fcnt) == NNV_OK && fcnt == 1U);
+    const uint8_t *pk = nullptr;
+    uint64_t pkSz = 0ULL, rwSz = 0ULL;
+    assert(ngpuadd2FindEntry(addon.data(), addon.size(), path, &pk, &pkSz, &rwSz) == NNV_OK);
+    assert(pkSz == comp.size() && rwSz == rawLen);
+    std::vector<uint8_t> out(rwSz);
+    assert(ngpuadd2InflateEntry(pk, pkSz, out.data(), rwSz, hostAlloc, hostFree, nullptr) == NNV_OK);
+    assert(std::memcmp(out.data(), payload, rawLen) == 0);
+    assert(ngpuadd2FindEntry(addon.data(), addon.size(), "firmware/../bad", &pk, &pkSz, &rwSz) == NNV_ERR_NOT_FOUND);
+    assert(ngpuadd2Validate(addon.data(), addon.size() - 1U, &fcnt) == NNV_ERR_INVALID_ARG);
+
+    // 2. top_device_info2 3-row parser + FB atomic mode + CE/runlist setup + CHRAM enable
+    MockMmio mm;
+    mm.regs[GA10B_TOP_DEVICE_INFO_CFG] = (2U) | (6U << 20U); // version=2, 6 rows
+    // Row 0..2: LCE0 (type=19, inst=0, fault=1, eng=1, pri=0x104000, rlPri=0x00800000, rleng=0)
+    mm.regs[GA10B_TOP_DEVICE_INFO2(0)] = (1U << 31U) | (GA10B_DEVTYPE_LCE << 24U) | (0U << 16U) | 1U;
+    mm.regs[GA10B_TOP_DEVICE_INFO2(1)] = (1U << 31U) | (1U << 30U) | (0x1040U << 8U) | 7U;
+    mm.regs[GA10B_TOP_DEVICE_INFO2(2)] = ((0x00800000U >> 10U) << 10U) | 0U;
+    // Row 3..5: GR0 (type=0, inst=0, fault=2, eng=1, pri=0x400000, rlPri=0x00800000, rleng=1)
+    mm.regs[GA10B_TOP_DEVICE_INFO2(3)] = (1U << 31U) | (GA10B_DEVTYPE_GRAPHICS << 24U) | 2U;
+    mm.regs[GA10B_TOP_DEVICE_INFO2(4)] = (1U << 31U) | (1U << 30U) | (0x4000U << 8U) | 3U;
+    mm.regs[GA10B_TOP_DEVICE_INFO2(5)] = ((0x00800000U >> 10U) << 10U) | 1U;
+    mm.regs[0x00800000U + GA10B_RUNLIST_CH_CONFIG] = 0x00820000U; // chram base
+    mm.regs[GA10B_FB_HSHUB_PRG_CONFIG(0)] = (1U << 1U); // 1 hshub
+    NvidiaMmioOps mmio{&mm, MockMmio::rd, MockMmio::wr, MockMmio::delay};
+
+    HalGa10b ga;
+    Ga10bTopDevice devs[8]{};
+    size_t dc = 0U;
+    assert(ga.parseTopDevices(mmio, devs, 8U, &dc) == NNV_OK && dc == 2U);
+    assert(devs[0].typeEnum == GA10B_DEVTYPE_LCE && devs[0].chramBar0Offset == 0x00820000U);
+    assert(devs[1].typeEnum == GA10B_DEVTYPE_GRAPHICS && devs[1].rlengId == 1U);
+    assert(ga.configureFbAtomicMode(mmio) == NNV_OK);
+    assert((mm.regs[GA10B_FB_HSHUB_NUM_ACTIVE_LTCS(0)] & (1U << 25U)) != 0U);
+    assert(ga.initCeAndRunlistHw(mmio, devs, dc) == NNV_OK);
+    assert((mm.regs[0x00800000U + GA10B_RUNLIST_VIRTUAL_CHANNEL_CFG(0)] & 0x800007FFU) == 0x800007FFU);
+    assert(mm.regs[GA10B_CE_LCE_INTR_EN(0)] == 0x6U);
+    assert(ga.enableChannel(mmio, 0x00820000U, 5U, true) == NNV_OK);
+    assert(mm.regs[0x00820000U + GA10B_CHRAM_CHANNEL(5)] == GA10B_CHRAM_UPDATE_ENABLE);
+
+    // 3. GSP RISC-V ACR mock MMIO sequence + LSF WPR blob construction
+    struct AcrMock {
+        std::map<uint32_t, uint32_t> regs;
+        uint32_t imemWrites = 0U;
+        uint32_t dmemWrites = 0U;
+        static uint32_t rd(void *c, uint32_t, uint32_t off) {
+            auto *a = static_cast<AcrMock *>(c);
+            if (off == GA10B_PGSP_FALCON_BASE + GA10B_FALCON_HWCFG2) return 0U; // scrub done
+            if (off == GA10B_PGSP_FALCON_BASE + GA10B_FALCON_HWCFG) return (64U << 9U) | 64U; // 16K DMEM/IMEM
+            if (off == GA10B_PGSP_FALCON2_BASE + GA10B_PRISCV_BR_RETCODE) return 3U; // PASS
+            if (off == GA10B_PGSP_FALCON2_BASE + GA10B_PRISCV_CPUCTL) return (1U << 4U); // halted
+            if (off == GA10B_PGSP_FALCON_BASE + GA10B_FALCON_MAILBOX0) return 0U; // ACR OK
+            return a->regs[off];
+        }
+        static void wr(void *c, uint32_t, uint32_t off, uint32_t val) {
+            auto *a = static_cast<AcrMock *>(c);
+            a->regs[off] = val;
+            if (off == GA10B_PGSP_FALCON_BASE + GA10B_FALCON_IMEMD(0)) a->imemWrites++;
+            if (off == GA10B_PGSP_FALCON_BASE + GA10B_FALCON_DMEMD(0)) a->dmemWrites++;
+        }
+    } acrMock;
+    NvidiaMmioOps acrMmio{&acrMock, AcrMock::rd, AcrMock::wr, MockMmio::delay};
+    const uint8_t fakeFw[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+    uint32_t br = 0U, mb0 = 99U;
+    assert(ga.bootstrapGspRiscvAcr(acrMmio, fakeFw, 16U, fakeFw, 16U, fakeFw, 16U, 0x90000000ULL, 100U, &br, &mb0) == NNV_OK);
+    assert(br == 3U && mb0 == 0U && acrMock.imemWrites == 4U && acrMock.dmemWrites == 8U);
+    assert(acrMock.regs[GA10B_PGSP_FALCON2_BASE + GA10B_PRISCV_BCR_CTRL] == 0x11U);
+    assert(acrMock.regs[GA10B_PGSP_FALCON2_BASE + GA10B_PRISCV_CPUCTL] == 1U);
+
+    uint8_t wprBuf[16384]{};
+    uint32_t wprOutSz = 0U;
+    Ga10bLsfBlobItem item{GA10B_FALCON_ID_FECS, 1U, fakeFw, 16U, fakeFw, 16U, 0U};
+    assert(HalGa10b::buildLsfWprBlob(&item, 1U, wprBuf, sizeof(wprBuf), &wprOutSz) == NNV_OK);
+    assert(wprOutSz >= 4096U);
+    Ga10bLsfWprHeaderWrapper hdr0{};
+    std::memcpy(&hdr0, wprBuf, sizeof(hdr0));
+    assert(hdr0.identifier == GA10B_WPR_HDR_ID_LSF_WPR_HDR && hdr0.hdr.falconId == GA10B_FALCON_ID_FECS);
+
+    // 4. RAMFC + NVC7B5 copy + sem64 pushbuffer encoding
+    uint32_t ramin[256]{};
+    HalGa10b::setupGa10bRamfc(ramin, 0x100000000ULL, 64U, 7U, 0U, 0U, 2U, false);
+    assert(ramin[18] == 0U && ramin[19] == ((6U << 16U) | 1U));
+    assert(ramin[61] == (1U << 12U) && ramin[63] == (7U << 16U));
+    assert(ramin[62] == ((1U << 31U) | 2U));
+
+    uint32_t pb[32]{};
+    uint32_t pbLen = 0U;
+    assert(HalGa10b::buildCeCopyAndSem64Pushbuf(
+        pb, 32U, 0x100001000ULL, 0x100002000ULL, 4096U, 0x100003000ULL, 0xDECAFBAD12345678ULL, &pbLen) == NNV_OK);
+    assert(pbLen == 25U && pb[1] == 0xC7B5U);
+    assert(pb[16] == 0xDECAFBADU && pb[22] == 0x12345678U);
+    std::printf("[PASS] test_phase_c_paths\n");
+}
+
 int main() {
     testGmmu5Level();
     testHalGa10bAndGspRm();
     testEndToEndClientAndChannel();
+    testPhaseCPaths();
     std::printf("ALL UNIXNU-NVIDIA-GPU HOST TESTS PASSED\n");
     return 0;
 }
@@ -335,6 +478,7 @@ def main() -> int:
         ROOT / "src/NvidiaChannel.cpp",
         ROOT / "src/NvidiaClient.cpp",
         ROOT / "src/NvidiaAccelerator.cpp",
+        ROOT / "src/NvidiaGpuAddon.cpp",
         test_src,
     ]
     cmd = [
@@ -345,6 +489,7 @@ def main() -> int:
         "-I", str(ROOT / "hal"),
         "-I", str(ROOT / "src"),
         *[str(s) for s in srcs],
+        "-lz",
         "-o", str(test_bin),
     ]
     rc = subprocess.call(cmd)

@@ -2,6 +2,7 @@
 // Channel RAMIN/RAMFC/USERD/GPFIFO/Runlist implementation grounded in `hw_ram_ga10b.h`.
 
 #include "NvidiaChannel.h"
+#include "../hal/HalGa10b.h"
 
 #include <string.h>
 
@@ -113,14 +114,19 @@ int NvidiaChannelManager::createChannel(
 		return NNV_ERR_NO_MEMORY;
 	}
 
-	// Populate RAMIN (PDB + RAMFC GP_BASE/SIZE/TARGET).
+	// Populate RAMIN (RAMFC first, then PDB at words [128..129]).
 	const NvidiaBoRecord *raminRec = mem_->findBo(raminBo);
 	auto *raminW = static_cast<uint32_t *>(raminRec->cpuVirt);
+	uint32_t hwChid = static_cast<uint32_t>(slotIdx);
+	if (c.chipId == NATIVE_NV_CHIP_GA10B) {
+		HalGa10b::setupGa10bRamfc(raminW, gpfifoVa, gpfifoEntries, hwChid, 0U, 0U, 0U, false);
+	} else {
+		raminW[kRamFcGpBaseLoW] = static_cast<uint32_t>(gpfifoVa & 0xFFFFFFFCULL);
+		raminW[kRamFcGpBaseHiW] = static_cast<uint32_t>(gpfifoVa >> 32U) | (log2U32(gpfifoEntries) << 16U);
+		raminW[kRamFcTargetW]   = hal_->isIoCoherent() ? 2U : 3U;
+		raminW[kRamFcConfigW]   = 1U; // Enable GPFIFO fetch
+	}
 	gmmu_->encodeRaminPdb(raminW);
-	raminW[kRamFcGpBaseLoW] = static_cast<uint32_t>(gpfifoVa & 0xFFFFFFFCULL);
-	raminW[kRamFcGpBaseHiW] = static_cast<uint32_t>(gpfifoVa >> 32U) | (log2U32(gpfifoEntries) << 16U);
-	raminW[kRamFcTargetW]   = hal_->isIoCoherent() ? 2U : 3U;
-	raminW[kRamFcConfigW]   = 1U; // Enable GPFIFO fetch
 
 	NvidiaChannelSlot &ch = channels_[slotIdx];
 	ch.inUse         = true;
@@ -236,6 +242,15 @@ uint32_t NvidiaChannelManager::liveChannelCount() const {
 		if (ch.inUse) ++n;
 	}
 	return n;
+}
+
+const NvidiaChannelSlot *NvidiaChannelManager::findChannel(uint32_t channelHandle) const {
+	for (const auto &ch : channels_) {
+		if (ch.inUse && ch.handle == channelHandle) {
+			return &ch;
+		}
+	}
+	return nullptr;
 }
 
 } // namespace unixnu::nv

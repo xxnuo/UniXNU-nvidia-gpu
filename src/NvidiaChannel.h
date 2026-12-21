@@ -63,6 +63,7 @@ public:
 		bool ioCoherent);
 
 	uint32_t liveChannelCount() const;
+	const NvidiaChannelSlot *findChannel(uint32_t channelHandle) const;
 
 private:
 	NvidiaHal *hal_ = nullptr;

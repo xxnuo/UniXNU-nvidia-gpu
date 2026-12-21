@@ -1,0 +1,670 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Bare-metal XNU arm64e probe & gated self-test for Jetson AGX Orin GA10B (0x17b, SM87).
+// Strictly zero __attribute__((weak)) / unresolved weak_import symbols.
+
+#if defined(__APPLE__) && defined(KERNEL)
+
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOService.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <mach/kmod.h>
+#include <pexpert/pexpert.h>
+#include <string.h>
+#include <sys/fcntl.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
+
+#include "HalGa10b.h"
+#include "NvidiaAccelerator.h"
+#include "NvidiaGpuAddon.h"
+#include "TegraBpmp.h"
+
+extern "C" kmod_info_t g_kernel_kmod_info;
+extern "C" void nvidia_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_NvidiaAccelerator.cpp");
+extern "C" IOReturn armcpu_spi_attach(
+	uint32_t intid,
+	bool edge,
+	void (*handler)(void *),
+	void *context,
+	uint32_t *readback,
+	uint64_t *router);
+extern "C" int IODTGetLoaderInfo(const char *key, void **infoAddr, int *infoSize);
+
+namespace {
+
+using namespace unixnu::nv;
+
+constexpr uint32_t kGa10bSpiBase = 32U;
+constexpr uint32_t kGa10bIntidStall0   = kGa10bSpiBase + GA10B_IRQ_STALL0;   // 100
+constexpr uint32_t kGa10bIntidStall1   = kGa10bSpiBase + GA10B_IRQ_STALL1;   // 102
+constexpr uint32_t kGa10bIntidStall2   = kGa10bSpiBase + GA10B_IRQ_STALL2;   // 103
+constexpr uint32_t kGa10bIntidNonStall = kGa10bSpiBase + GA10B_IRQ_NONSTALL; // 99
+
+constexpr uint64_t kGa10bDmaMask40 = 0x000000FFFFFFFFFFULL;
+constexpr uint32_t kMaxGa10bFwItems = 17U;
+constexpr uint64_t kSelfTestSemValue = 0xDECAFBAD12345678ULL;
+constexpr uint32_t kSelfTestPattern  = 0x11223344U;
+constexpr uint32_t kSelfTestLenBytes = 4096U;
+
+struct XnuAllocRec {
+	IOBufferMemoryDescriptor *desc;
+	uint64_t phys;
+	void *cpu;
+	size_t size;
+	bool inUse;
+};
+
+constexpr size_t kMaxAllocRecs = 512U;
+
+struct Ga10bXnuState {
+	bool probed = false;
+	bool metaLoaded = false;
+
+	IOMemoryMap *bar0Map = nullptr;
+	IOMemoryMap *bar1Map = nullptr;
+	IOMemoryMap *ctrlMap = nullptr;
+	IOMemoryMap *hspMap = nullptr;
+	IOMemoryMap *bpmpTxMap = nullptr;
+	IOMemoryMap *bpmpRxMap = nullptr;
+
+	volatile uint8_t *bar0 = nullptr;
+	volatile uint8_t *bar1 = nullptr;
+	volatile uint8_t *ctrl = nullptr;
+
+	tegra_bpmp_t bpmp{};
+	bool bpmpReady = false;
+
+	HalGa10b *hal = nullptr;
+	NvidiaAcceleratorCore core{};
+	AGXAccelerator *service = nullptr;
+
+	IOBufferMemoryDescriptor *faultBufDesc = nullptr;
+	uint64_t faultBufPhys = 0ULL;
+
+	XnuAllocRec allocs[kMaxAllocRecs]{};
+
+	volatile uint32_t stallIrqCount = 0U;
+	volatile uint32_t nonStallIrqCount = 0U;
+};
+
+static Ga10bXnuState gState;
+
+alignas(HalGa10b) static unsigned char gHalStorage[sizeof(HalGa10b)];
+static Ga10bBpmpOps gBpmpOps{};
+
+static void delayUsCb(void *, uint32_t us) {
+	IODelay(us);
+}
+
+static IOMemoryMap *mapPhysRange(uint64_t phys, size_t size) {
+	IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+		static_cast<IOPhysicalAddress>(phys),
+		static_cast<IOByteCount>(size),
+		kIODirectionInOut);
+	if (!desc) {
+		return nullptr;
+	}
+	IOMemoryMap *map = desc->map(kIOMapInhibitCache);
+	desc->release();
+	return map;
+}
+
+static uint32_t mmioRead32(void *ctx, uint32_t bar, uint32_t offset) {
+	auto *st = static_cast<Ga10bXnuState *>(ctx);
+	volatile uint8_t *base = nullptr;
+	size_t limit = 0U;
+	if (bar == 0U) {
+		base = st->bar0;
+		limit = GA10B_BAR0_SIZE;
+	} else if (bar == 1U) {
+		base = st->bar1;
+		limit = GA10B_BAR1_SIZE;
+	} else if (bar == 2U) {
+		base = st->ctrl;
+		limit = GA10B_CTRL_SIZE;
+	}
+	if (!base || offset > limit - 4U) {
+		return 0U;
+	}
+	auto *reg = reinterpret_cast<volatile uint32_t *>(base + offset);
+	return *reg;
+}
+
+static void mmioWrite32(void *ctx, uint32_t bar, uint32_t offset, uint32_t value) {
+	auto *st = static_cast<Ga10bXnuState *>(ctx);
+	volatile uint8_t *base = nullptr;
+	size_t limit = 0U;
+	if (bar == 0U) {
+		base = st->bar0;
+		limit = GA10B_BAR0_SIZE;
+	} else if (bar == 1U) {
+		base = st->bar1;
+		limit = GA10B_BAR1_SIZE;
+	} else if (bar == 2U) {
+		base = st->ctrl;
+		limit = GA10B_CTRL_SIZE;
+	}
+	if (!base || offset > limit - 4U) {
+		return;
+	}
+	auto *reg = reinterpret_cast<volatile uint32_t *>(base + offset);
+	*reg = value;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static int bpmpPgSetStateCb(void *ctx, uint32_t pdId, uint32_t state) {
+	auto *st = static_cast<Ga10bXnuState *>(ctx);
+	return tegra_bpmp_pg_set_state(&st->bpmp, pdId, state);
+}
+
+static int bpmpResetAssertCb(void *ctx, uint32_t resetId) {
+	auto *st = static_cast<Ga10bXnuState *>(ctx);
+	return tegra_bpmp_reset_assert(&st->bpmp, resetId);
+}
+
+static int bpmpResetDeassertCb(void *ctx, uint32_t resetId) {
+	auto *st = static_cast<Ga10bXnuState *>(ctx);
+	return tegra_bpmp_reset_deassert(&st->bpmp, resetId);
+}
+
+static int bpmpClkEnableCb(void *ctx, uint32_t clkId) {
+	auto *st = static_cast<Ga10bXnuState *>(ctx);
+	return tegra_bpmp_clk_enable(&st->bpmp, clkId);
+}
+
+static void ga10bStallIsr(void *ctx) {
+	auto *st = static_cast<Ga10bXnuState *>(ctx);
+	__atomic_fetch_add(&st->stallIrqCount, 1U, __ATOMIC_RELAXED);
+	if (st->bar0) {
+		uint32_t busIntr = mmioRead32(st, 0U, GA10B_BUS_INTR_0);
+		if (busIntr != 0U) {
+			mmioWrite32(st, 0U, GA10B_BUS_INTR_0, busIntr);
+		}
+	}
+}
+
+static void ga10bNonStallIsr(void *ctx) {
+	auto *st = static_cast<Ga10bXnuState *>(ctx);
+	__atomic_fetch_add(&st->nonStallIrqCount, 1U, __ATOMIC_RELAXED);
+}
+
+static bool allocDma(void *ctx, size_t bytes, size_t, uint64_t *physOut, void **cpuOut) {
+	auto *st = static_cast<Ga10bXnuState *>(ctx);
+	size_t allocBytes = (bytes < 4096U) ? 4096U : ((bytes + 4095U) & ~4095ULL);
+	int slot = -1;
+	for (size_t i = 0U; i < kMaxAllocRecs; ++i) {
+		if (!st->allocs[i].inUse) {
+			slot = static_cast<int>(i);
+			break;
+		}
+	}
+	if (slot < 0) {
+		return false;
+	}
+	IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+		kernel_task,
+		static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+		static_cast<mach_vm_size_t>(allocBytes),
+		kGa10bDmaMask40);
+	if (!desc) {
+		return false;
+	}
+	void *cpu = desc->getBytesNoCopy();
+	uint64_t phys = static_cast<uint64_t>(desc->getPhysicalAddress());
+	if (!cpu || phys == 0ULL) {
+		desc->release();
+		return false;
+	}
+	memset(cpu, 0, allocBytes);
+	st->allocs[slot] = {desc, phys, cpu, allocBytes, true};
+	*physOut = phys;
+	*cpuOut  = cpu;
+	return true;
+}
+
+static void freeDma(void *ctx, uint64_t phys, void *cpu, size_t) {
+	auto *st = static_cast<Ga10bXnuState *>(ctx);
+	for (size_t i = 0U; i < kMaxAllocRecs; ++i) {
+		if (st->allocs[i].inUse && st->allocs[i].phys == phys && st->allocs[i].cpu == cpu) {
+			st->allocs[i].desc->release();
+			st->allocs[i] = {};
+			return;
+		}
+	}
+}
+
+static bool allocPtPage(void *ctx, uint64_t *physOut, void **cpuOut) {
+	return allocDma(ctx, 4096U, 4096U, physOut, cpuOut);
+}
+
+static void freePtPage(void *ctx, uint64_t phys, void *cpu) {
+	freeDma(ctx, phys, cpu, 4096U);
+}
+
+static void *addonZalloc(void *, size_t bytes) {
+	return IOMalloc(static_cast<vm_size_t>(bytes));
+}
+
+static void addonZfree(void *, void *ptr, size_t bytes) {
+	if (ptr) {
+		IOFree(ptr, static_cast<vm_size_t>(bytes));
+	}
+}
+
+struct FwBlob {
+	uint8_t *data;
+	uint32_t size;
+};
+
+static bool loadOneFwFromVfs(const char *relPath, FwBlob *out) {
+	char fullPath[192];
+	snprintf(fullPath, sizeof(fullPath), "/private/var/ngpu/%s", relPath);
+	vfs_context_t vctx = vfs_context_current();
+	vnode_t vp = NULLVP;
+	if (vnode_open(fullPath, FREAD | O_NOFOLLOW, 0, 0, &vp, vctx) != 0) {
+		return false;
+	}
+	struct vnode_attr va;
+	VATTR_INIT(&va);
+	VATTR_WANTED(&va, va_data_size);
+	if (vnode_getattr(vp, &va, vctx) != 0 || va.va_data_size == 0 || va.va_data_size > (8ULL << 20U)) {
+		vnode_close(vp, FREAD, vctx);
+		return false;
+	}
+	uint32_t sz = static_cast<uint32_t>(va.va_data_size);
+	auto *buf = static_cast<uint8_t *>(IOMalloc(sz));
+	if (!buf) {
+		vnode_close(vp, FREAD, vctx);
+		return false;
+	}
+	int resid = 0;
+	int err = vn_rdwr(UIO_READ, vp, reinterpret_cast<caddr_t>(buf), static_cast<int>(sz), 0,
+	                  UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(vctx), &resid, vfs_context_proc(vctx));
+	vnode_close(vp, FREAD, vctx);
+	if (err != 0 || resid != 0) {
+		IOFree(buf, sz);
+		return false;
+	}
+	out->data = buf;
+	out->size = sz;
+	return true;
+}
+
+static bool loadOneFw(const uint8_t *addon, uint64_t addonSize, const char *specPath, FwBlob *out) {
+	char relPath[192];
+	snprintf(relPath, sizeof(relPath), "firmware/%s", specPath);
+	if (addon && addonSize > 0ULL) {
+		const uint8_t *packed = nullptr;
+		uint64_t packedSz = 0ULL, rawSz = 0ULL;
+		if (ngpuadd2FindEntry(addon, addonSize, relPath, &packed, &packedSz, &rawSz) == NNV_OK &&
+		    rawSz > 0ULL && rawSz <= (8ULL << 20U)) {
+			auto *buf = static_cast<uint8_t *>(IOMalloc(static_cast<vm_size_t>(rawSz)));
+			if (buf) {
+				int irc = ngpuadd2InflateEntry(packed, packedSz, buf, rawSz, addonZalloc, addonZfree, nullptr);
+				if (irc == NNV_OK) {
+					out->data = buf;
+					out->size = static_cast<uint32_t>(rawSz);
+					return true;
+				}
+				IOFree(buf, static_cast<vm_size_t>(rawSz));
+			}
+		}
+	}
+	return loadOneFwFromVfs(relPath, out);
+}
+
+static bool initBpmp() {
+	gState.hspMap    = mapPhysRange(TEGRA234_HSP_TOP0_PHYS, TEGRA234_HSP_TOP0_SIZE);
+	gState.bpmpTxMap = mapPhysRange(TEGRA234_BPMP_SHMEM_TX_PHYS, TEGRA234_BPMP_SHMEM_TX_SIZE);
+	gState.bpmpRxMap = mapPhysRange(TEGRA234_BPMP_SHMEM_RX_PHYS, TEGRA234_BPMP_SHMEM_RX_SIZE);
+	if (!gState.hspMap || !gState.bpmpTxMap || !gState.bpmpRxMap) {
+		kprintf("NvidiaGpu: BPMP MMIO map failed\n");
+		return false;
+	}
+	auto *hsp = reinterpret_cast<volatile uint8_t *>(gState.hspMap->getVirtualAddress());
+	auto *tx  = reinterpret_cast<volatile uint8_t *>(gState.bpmpTxMap->getVirtualAddress());
+	auto *rx  = reinterpret_cast<volatile uint8_t *>(gState.bpmpRxMap->getVirtualAddress());
+	if (tegra_bpmp_init(&gState.bpmp, hsp, TEGRA234_HSP_TOP0_SIZE, tx, rx, delayUsCb, nullptr) != 0) {
+		kprintf("NvidiaGpu: tegra_bpmp_init failed\n");
+		return false;
+	}
+	uint32_t reply = 0U;
+	int prc = tegra_bpmp_ping(&gState.bpmp, 0x13572468U, &reply);
+	if (prc != 0) {
+		kprintf("NvidiaGpu: BPMP MRQ_PING failed (%d)\n", prc);
+		return false;
+	}
+	kprintf("NvidiaGpu: BPMP MRQ_PING OK (reply=0x%08x)\n", reply);
+	gState.bpmpReady = true;
+	return true;
+}
+
+static void runSelfTest(const NvidiaMmioOps &mmio, const Ga10bTopDevice *devs, size_t devCount) {
+	// Select runlist 0 / first LCE or GR engine discovered from `top_device_info2`.
+	uint32_t rlPriBase = 0U;
+	uint32_t chramBase = 0U;
+	for (size_t i = 0U; i < devCount; ++i) {
+		if (devs[i].isEngine && devs[i].rlPriBase != 0U &&
+		    (devs[i].typeEnum == GA10B_DEVTYPE_LCE || devs[i].typeEnum == GA10B_DEVTYPE_GRAPHICS)) {
+			rlPriBase = devs[i].rlPriBase;
+			chramBase = devs[i].chramBar0Offset;
+			if (devs[i].runlistId == 0U) break;
+		}
+	}
+	if (rlPriBase == 0U || chramBase == 0U) {
+		kprintf("NvidiaGpu: self-test SKIP (no active runlist/chram from top_device_info2)\n");
+		return;
+	}
+
+	NvidiaMemoryManager &mem = gState.core.memory();
+	NvidiaChannelManager &chm = gState.core.channels();
+	uint32_t srcBo = 0U, dstBo = 0U, semBo = 0U, pbBo = 0U, rlBo = 0U;
+	uint64_t srcVa = 0ULL, dstVa = 0ULL, semVa = 0ULL, pbVa = 0ULL;
+	uint32_t chHandle = 0U, hwChid = 0U;
+
+	if (mem.allocBo(kSelfTestLenBytes, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &srcBo, nullptr, nullptr) != NNV_OK ||
+	    mem.allocBo(kSelfTestLenBytes, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &dstBo, nullptr, nullptr) != NNV_OK ||
+	    mem.allocBo(4096U, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &semBo, nullptr, nullptr) != NNV_OK ||
+	    mem.allocBo(4096U, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &pbBo, nullptr, nullptr) != NNV_OK ||
+	    mem.allocBo(4096U, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &rlBo, nullptr, nullptr) != NNV_OK) {
+		kprintf("NvidiaGpu: self-test FAIL (BO alloc)\n");
+		return;
+	}
+
+	const NvidiaBoRecord *srcRec = mem.findBo(srcBo);
+	const NvidiaBoRecord *dstRec = mem.findBo(dstBo);
+	const NvidiaBoRecord *semRec = mem.findBo(semBo);
+	const NvidiaBoRecord *pbRec  = mem.findBo(pbBo);
+	const NvidiaBoRecord *rlRec  = mem.findBo(rlBo);
+
+	auto *srcW = static_cast<uint32_t *>(srcRec->cpuVirt);
+	auto *dstW = static_cast<uint32_t *>(dstRec->cpuVirt);
+	auto *sem64 = static_cast<volatile uint64_t *>(semRec->cpuVirt);
+	for (uint32_t i = 0U; i < kSelfTestLenBytes / 4U; ++i) {
+		srcW[i] = kSelfTestPattern ^ i;
+		dstW[i] = 0U;
+	}
+	*sem64 = 0ULL;
+
+	if (mem.mapBo(srcBo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, NNV_MEM_FLAG_COHERENT, &srcVa, nullptr) != NNV_OK ||
+	    mem.mapBo(dstBo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, NNV_MEM_FLAG_COHERENT, &dstVa, nullptr) != NNV_OK ||
+	    mem.mapBo(semBo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, NNV_MEM_FLAG_COHERENT, &semVa, nullptr) != NNV_OK ||
+	    mem.mapBo(pbBo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, NNV_MEM_FLAG_COHERENT, &pbVa, nullptr) != NNV_OK) {
+		kprintf("NvidiaGpu: self-test FAIL (GMMU map)\n");
+		return;
+	}
+
+	if (chm.createChannel(0xC7B5U, 64U, 0U, &chHandle, &hwChid, nullptr, nullptr) != NNV_OK) {
+		kprintf("NvidiaGpu: self-test FAIL (createChannel)\n");
+		return;
+	}
+	const NvidiaChannelSlot *ch = chm.findChannel(chHandle);
+	const NvidiaBoRecord *raminRec = ch ? mem.findBo(ch->raminBo) : nullptr;
+	const NvidiaBoRecord *userdRec = ch ? mem.findBo(ch->userdBo) : nullptr;
+	if (!ch || !raminRec || !userdRec) {
+		kprintf("NvidiaGpu: self-test FAIL (channel backing lookup)\n");
+		return;
+	}
+
+	// Build 1-entry runlist and enable channel in CHRAM.
+	auto *rlEntry = static_cast<NvidiaRunlistEntry *>(rlRec->cpuVirt);
+	NvidiaChannelManager::encodeRunlistChannelEntry(rlEntry, hwChid, raminRec->physAddr, userdRec->physAddr, true);
+	__asm__ volatile("dsb sy" ::: "memory");
+	(void)gState.hal->invalidateMmuTlb(mmio, gState.core.gmmu().rootPdbPhys());
+	(void)gState.hal->enableChannel(mmio, chramBase, hwChid, true);
+	(void)gState.hal->submitRunlist(mmio, rlPriBase, rlRec->physAddr, 1U);
+
+	// Build NVC7B5 copy + 64-bit semaphore release pushbuffer.
+	uint32_t pbWords = 0U;
+	if (HalGa10b::buildCeCopyAndSem64Pushbuf(
+		    static_cast<uint32_t *>(pbRec->cpuVirt), 1024U,
+		    srcVa, dstVa, kSelfTestLenBytes, semVa, kSelfTestSemValue, &pbWords) != NNV_OK) {
+		kprintf("NvidiaGpu: self-test FAIL (pushbuf encode)\n");
+		return;
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+
+	NativeNvidiaGpfifoEntry gpe{};
+	gpe.entry0 = static_cast<uint32_t>(pbVa & 0xFFFFFFFCULL);
+	gpe.entry1 = (static_cast<uint32_t>(pbVa >> 32U) & 0xFFU) | ((pbWords & 0x1FFFFFU) << 10U);
+	uint32_t irqBefore = __atomic_load_n(&gState.nonStallIrqCount, __ATOMIC_RELAXED);
+	uint32_t gpPut = 0U;
+	int src = chm.submitGpfifo(chHandle, &gpe, 1U, kSelfTestSemValue, &gpPut);
+	if (src != NNV_OK) {
+		kprintf("NvidiaGpu: self-test FAIL (submitGpfifo %d)\n", src);
+		return;
+	}
+
+	// Poll up to 2 seconds for 64-bit semaphore completion.
+	uint64_t gotSem = 0ULL;
+	for (uint32_t ms = 0U; ms < 2000U; ++ms) {
+		gotSem = *sem64;
+		if (gotSem == kSelfTestSemValue) {
+			break;
+		}
+		IOSleep(1);
+	}
+	uint32_t irqAfter = __atomic_load_n(&gState.nonStallIrqCount, __ATOMIC_RELAXED);
+	bool payloadOk = true;
+	for (uint32_t i = 0U; i < kSelfTestLenBytes / 4U; ++i) {
+		if (dstW[i] != srcW[i]) {
+			payloadOk = false;
+			break;
+		}
+	}
+
+	if (gotSem == kSelfTestSemValue && payloadOk) {
+		kprintf("NvidiaGpu: GA10B bare-metal self-test PASS (copy=%uB sem64=0x%016llx nonstall_irq=%u)\n",
+		        kSelfTestLenBytes,
+		        static_cast<unsigned long long>(gotSem),
+		        irqAfter - irqBefore);
+	} else {
+		uint32_t fbPut = mmioRead32(&gState, 0U, GA10B_FB_MMU_FAULT_BUF_PUT(0U));
+		uint32_t fbGet = mmioRead32(&gState, 0U, GA10B_FB_MMU_FAULT_BUF_GET(0U));
+		uint32_t busIntr = mmioRead32(&gState, 0U, GA10B_BUS_INTR_0);
+		uint32_t rlIntr = mmioRead32(&gState, 0U, rlPriBase + GA10B_RUNLIST_INTR_0);
+		uint32_t mb0 = mmioRead32(&gState, 0U, GA10B_PGSP_FALCON_BASE + GA10B_FALCON_MAILBOX0);
+		kprintf("NvidiaGpu: GA10B bare-metal self-test FAIL (sem64=0x%016llx payload=%d nonstall_irq=%u stall_irq=%u fault_put=%u fault_get=%u bus=0x%08x rl=0x%08x gsp_mb0=0x%08x)\n",
+		        static_cast<unsigned long long>(gotSem),
+		        payloadOk ? 1 : 0,
+		        irqAfter - irqBefore,
+		        __atomic_load_n(&gState.stallIrqCount, __ATOMIC_RELAXED),
+		        fbPut & 0xFFFFFU,
+		        fbGet & 0xFFFFFU,
+		        busIntr,
+		        rlIntr,
+		        mb0);
+	}
+	(void)gState.hal->enableChannel(mmio, chramBase, hwChid, false);
+	(void)chm.destroyChannel(chHandle);
+}
+
+} // namespace
+
+extern "C" void nvidia_gpu_probe(void) {
+	if (gState.probed) {
+		return;
+	}
+	gState.probed = true;
+
+	unsigned enabled = 0U;
+	if (!PE_parse_boot_argn("nvidia-gpu", &enabled, sizeof(enabled)) || enabled != 1U) {
+		return;
+	}
+
+	kprintf("NvidiaGpu: probing Jetson AGX Orin GA10B (nvidia-gpu=1)\n");
+
+	// 1. Late OSMetaClass init for AGXAccelerator (matching OrinLegacyDisplayProbe.cpp).
+	void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+	if (!modHandle) {
+		kprintf("NvidiaGpu: preModLoad failed\n");
+		return;
+	}
+	nvidia_accelerator_static_init();
+	if (OSMetaClass::postModLoad(modHandle) != 0) {
+		kprintf("NvidiaGpu: postModLoad failed\n");
+		return;
+	}
+	gState.metaLoaded = true;
+
+	// 2. Map BAR0, BAR1, CTRL MMIO apertures.
+	gState.bar0Map = mapPhysRange(GA10B_BAR0_PHYS, GA10B_BAR0_SIZE);
+	gState.bar1Map = mapPhysRange(GA10B_BAR1_PHYS, GA10B_BAR1_SIZE);
+	gState.ctrlMap = mapPhysRange(GA10B_CTRL_PHYS, GA10B_CTRL_SIZE);
+	if (!gState.bar0Map || !gState.bar1Map || !gState.ctrlMap) {
+		kprintf("NvidiaGpu: GPU MMIO mapping failed\n");
+		return;
+	}
+	gState.bar0 = reinterpret_cast<volatile uint8_t *>(gState.bar0Map->getVirtualAddress());
+	gState.bar1 = reinterpret_cast<volatile uint8_t *>(gState.bar1Map->getVirtualAddress());
+	gState.ctrl = reinterpret_cast<volatile uint8_t *>(gState.ctrlMap->getVirtualAddress());
+
+	// 3. Attach GICv3 level SPIs (INTID 100, 102, 103, 99).
+	uint32_t rb = 0U;
+	uint64_t rt = 0ULL;
+	IOReturn ir = armcpu_spi_attach(kGa10bIntidStall0, false, ga10bStallIsr, &gState, &rb, &rt);
+	ir |= armcpu_spi_attach(kGa10bIntidStall1, false, ga10bStallIsr, &gState, &rb, &rt);
+	ir |= armcpu_spi_attach(kGa10bIntidStall2, false, ga10bStallIsr, &gState, &rb, &rt);
+	ir |= armcpu_spi_attach(kGa10bIntidNonStall, false, ga10bNonStallIsr, &gState, &rb, &rt);
+	if (ir != kIOReturnSuccess) {
+		kprintf("NvidiaGpu: armcpu_spi_attach failed (0x%x)\n", static_cast<unsigned>(ir));
+		return;
+	}
+
+	// 4. Bring up Tegra234 BPMP and power/reset GA10B.
+	if (!initBpmp()) {
+		return;
+	}
+	gBpmpOps.ctx           = &gState;
+	gBpmpOps.pgSetState    = bpmpPgSetStateCb;
+	gBpmpOps.resetAssert   = bpmpResetAssertCb;
+	gBpmpOps.resetDeassert = bpmpResetDeassertCb;
+	gBpmpOps.clkEnable     = bpmpClkEnableCb;
+	HalGa10b *halPtr = new (gHalStorage) HalGa10b(&gBpmpOps);
+	HalGa10b &hal = *halPtr;
+	gState.hal = halPtr;
+	NvidiaMmioOps mmio{&gState, mmioRead32, mmioWrite32, delayUsCb};
+
+	// Attach core (runs powerAndReset -> initMemoryAndRings -> GMMU/BO/Channel/Client init).
+	GmmuPageAllocator ptAlloc{&gState, allocPtPage, freePtPage};
+	NvidiaBoBackingOps boOps{&gState, allocDma, freeDma};
+	if (!gState.core.attach(&hal, mmio, ptAlloc, boOps)) {
+		kprintf("NvidiaGpu: NvidiaAcceleratorCore::attach failed\n");
+		return;
+	}
+	uint32_t boot0 = hal.mcBoot0();
+	uint32_t chipId = (boot0 >> 20U) & 0x1FFU;
+	kprintf("NvidiaGpu: GA10B MC_BOOT_0=0x%08x chip=0x%x activeLtcs=%u\n",
+	        boot0, chipId, hal.activeLtcs());
+	if (chipId != NATIVE_NV_CHIP_GA10B) {
+		kprintf("NvidiaGpu: unexpected chip id 0x%x (expected 0x17b)\n", chipId);
+		return;
+	}
+
+	// 5. Read WPR1 window, allocate fault buffer, parse top_device_info2.
+	uint64_t wprBase = 0ULL, wprSize = 0ULL;
+	int wrc = hal.readWprWindow(mmio, &wprBase, &wprSize);
+	kprintf("NvidiaGpu: WPR1 rc=%d base=0x%llx size=0x%llx\n",
+	        wrc, static_cast<unsigned long long>(wprBase), static_cast<unsigned long long>(wprSize));
+
+	uint64_t faultPhys = 0ULL;
+	void *faultCpu = nullptr;
+	if (allocDma(&gState, 4096U, 4096U, &faultPhys, &faultCpu)) {
+		gState.faultBufPhys = faultPhys;
+		(void)hal.initFaultBuffer(mmio, faultPhys, 4096U);
+	}
+
+	Ga10bTopDevice devs[32]{};
+	size_t devCount = 0U;
+	int trc = hal.parseTopDevices(mmio, devs, 32U, &devCount);
+	kprintf("NvidiaGpu: top_device_info2 rc=%d count=%u\n", trc, static_cast<unsigned>(devCount));
+	if (trc == NNV_OK && devCount > 0U) {
+		(void)hal.initCeAndRunlistHw(mmio, devs, devCount);
+	}
+
+	// 6. Load 17 GA10B firmware blobs (GpuAddon DT range first, VFS fallback).
+	const uint8_t *addonPtr = nullptr;
+	uint64_t addonBytes = 0ULL;
+	void *dtAddr = nullptr;
+	int dtSize = 0;
+	if (IODTGetLoaderInfo("GpuAddon", &dtAddr, &dtSize) == 0 && dtSize >= 24) {
+		auto *cand = reinterpret_cast<const uint8_t *>(ml_static_ptovirt(reinterpret_cast<vm_offset_t>(dtAddr)));
+		if (cand && ngpuadd2Validate(cand, static_cast<uint64_t>(dtSize), nullptr) == NNV_OK) {
+			addonPtr = cand;
+			addonBytes = static_cast<uint64_t>(dtSize);
+			kprintf("NvidiaGpu: using GpuAddon DT range (%d bytes)\n", dtSize);
+		}
+	}
+
+	FwBlob fw[kMaxGa10bFwItems]{};
+	size_t loadedCount = 0U;
+	const NvidiaFirmwareSpec *specs = hal.firmwareList();
+	for (size_t i = 0U; i < hal.firmwareCount() && i < kMaxGa10bFwItems; ++i) {
+		if (loadOneFw(addonPtr, addonBytes, specs[i].path, &fw[i])) {
+			loadedCount++;
+		}
+	}
+	kprintf("NvidiaGpu: firmware loaded %u/%u\n",
+	        static_cast<unsigned>(loadedCount),
+	        static_cast<unsigned>(hal.firmwareCount()));
+
+	// 7. Build LSF WPR blob + ACR desc wrapper and bootstrap GSP RISC-V ACR if all inputs ready.
+	if (loadedCount == hal.firmwareCount() && wrc == NNV_OK && wprSize > 0ULL) {
+		Ga10bLsfBlobItem items[3] = {
+			{GA10B_FALCON_ID_FECS, 1U, fw[3].data, fw[3].size, fw[4].data, fw[4].size, 0U},
+			{GA10B_FALCON_ID_GPCCS, 1U, fw[5].data, fw[5].size, fw[6].data, fw[6].size, 0U},
+			{GA10B_FALCON_ID_PMU_NEXT_CORE, 1U, fw[8].data, fw[8].size, fw[13].data, fw[13].size, 0U},
+		};
+		uint64_t blobPhys = 0ULL, descPhys = 0ULL;
+		void *blobCpu = nullptr, *descCpu = nullptr;
+		if (allocDma(&gState, 512U * 1024U, 4096U, &blobPhys, &blobCpu) &&
+		    allocDma(&gState, 4096U, 4096U, &descPhys, &descCpu)) {
+			uint32_t blobSize = 0U;
+			if (HalGa10b::buildLsfWprBlob(items, 3U, static_cast<uint8_t *>(blobCpu), 512U * 1024U, &blobSize) == NNV_OK) {
+				Ga10bRmRiscvAcrDescWrapper acrDesc{};
+				HalGa10b::buildAcrDesc(&acrDesc, blobPhys, blobSize, 1U);
+				memcpy(descCpu, &acrDesc, sizeof(acrDesc));
+				__asm__ volatile("dsb sy" ::: "memory");
+
+				uint32_t brCode = 0U, mb0 = 0U;
+				int arc = hal.bootstrapGspRiscvAcr(
+					mmio,
+					fw[1].data, fw[1].size, // acr-gsp.manifest
+					fw[2].data, fw[2].size, // acr-gsp.text
+					fw[0].data, fw[0].size, // acr-gsp.data
+					descPhys, 1000U, &brCode, &mb0);
+				kprintf("NvidiaGpu: GSP RISC-V ACR rc=%d br=0x%08x mb0=0x%08x\n", arc, brCode, mb0);
+			}
+			freeDma(&gState, descPhys, descCpu, 4096U);
+			freeDma(&gState, blobPhys, blobCpu, 512U * 1024U);
+		}
+	}
+
+	for (size_t i = 0U; i < kMaxGa10bFwItems; ++i) {
+		if (fw[i].data) {
+			IOFree(fw[i].data, fw[i].size);
+		}
+	}
+
+	// 8. Register AGXAccelerator service in IORegistry.
+	IOService *parent = IOService::getResourceService();
+	auto *accel = new AGXAccelerator;
+	if (accel && parent && accel->init() && accel->attach(parent) && accel->start(parent)) {
+		gState.service = accel;
+		kprintf("NvidiaGpu: AGXAccelerator registered (GA10B SM87)\n");
+	} else {
+		kprintf("NvidiaGpu: AGXAccelerator start failed\n");
+		if (accel) accel->release();
+	}
+
+	// 9. Optional gated bare-metal DMA copy + 64-bit semaphore self-test.
+	unsigned selftest = 0U;
+	if (PE_parse_boot_argn("nvidia-selftest", &selftest, sizeof(selftest)) && selftest == 1U) {
+		runSelfTest(mmio, devs, devCount);
+	}
+}
+
+#endif /* __APPLE__ && KERNEL */
