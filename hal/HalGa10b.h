@@ -78,12 +78,18 @@ constexpr uint32_t GA10B_GR_GPCCS_BASE              = 0x0041a000U;
 constexpr uint32_t GA10B_GR_GPCS_GPCCS_ENGINE_RESET_CTL = 0x0041a610U;
 constexpr uint32_t GA10B_GR_GPC0_GPCCS_ENGINE_RESET_CTL = 0x00502610U;
 
+constexpr uint32_t GA10B_LTC_TSTG_SET_MGMT_3        = 0x0017e2b4U;
+
 // GR0 / FECS / GPCCS / SCC / SWDX / CWD / GPC0 registers (`hw_gr_ga10b.h`, `hw_proj_ga10b.h`).
 constexpr uint32_t GA10B_GR_DEBUG_0                 = 0x00400080U;
 constexpr uint32_t GA10B_GR_DEBUG_2                 = 0x00400088U;
+constexpr uint32_t GA10B_GR_INTR                    = 0x00400100U;
+constexpr uint32_t GA10B_GR_EXCEPTION               = 0x00400108U;
+constexpr uint32_t GA10B_GR_EXCEPTION1              = 0x00400118U;
 constexpr uint32_t GA10B_GR_EXCEPTION1_EN           = 0x00400130U;
 constexpr uint32_t GA10B_GR_EXCEPTION_EN            = 0x00400138U;
 constexpr uint32_t GA10B_GR_INTR_EN                 = 0x0040013cU;
+constexpr uint32_t GA10B_GR_INTR_NOTIFY_CTRL        = 0x00400160U;
 constexpr uint32_t GA10B_GR_PIPE_BUNDLE_ADDRESS     = 0x00400200U;
 constexpr uint32_t GA10B_GR_PIPE_BUNDLE_DATA        = 0x00400204U;
 constexpr uint32_t GA10B_GR_PIPE_BUNDLE_CONFIG      = 0x00400208U;
@@ -102,6 +108,7 @@ constexpr uint32_t GA10B_GR_MEMFMT_HWW_ESR          = 0x00404600U;
 constexpr uint32_t GA10B_GR_DS_TGA_CONSTRAINT_BETA  = 0x00405830U;
 constexpr uint32_t GA10B_GR_DS_HWW_ESR              = 0x00405840U;
 constexpr uint32_t GA10B_GR_DS_TGA_CONSTRAINT_ALPHA = 0x0040585cU;
+constexpr uint32_t GA10B_GR_DS_NUM_TPC_PER_GPC(uint32_t i) { return 0x00405870U + i * 4U; }
 constexpr uint32_t GA10B_GR_SSYNC_HWW_ESR           = 0x00405a14U;
 constexpr uint32_t GA10B_GR_CWD_FS                  = 0x00405b00U;
 constexpr uint32_t GA10B_GR_CWD_GPC_TPC_ID(uint32_t i) { return 0x00405b60U + i * 4U; }
@@ -121,11 +128,17 @@ constexpr uint32_t GA10B_GR_SCC_RM_RTV_CB_SIZE      = 0x00408074U;
 constexpr uint32_t GA10B_GR_SCC_RM_GFXP_RESERVE     = 0x00408078U;
 constexpr uint32_t GA10B_GR_FECS_CPUCTL_ALIAS       = 0x00409130U;
 constexpr uint32_t GA10B_GR_FECS_CTXSW_STATUS_1     = 0x00409400U;
+constexpr uint32_t GA10B_GR_FECS_CTXSW_IDLESTATE    = 0x00409420U;
 constexpr uint32_t GA10B_GR_FECS_METHOD_DATA        = 0x00409500U;
 constexpr uint32_t GA10B_GR_FECS_METHOD_PUSH        = 0x00409504U;
+constexpr uint32_t GA10B_GR_FECS_CTX_STATE_STORE_MAJOR_REV_ID = 0x0040960cU;
 constexpr uint32_t GA10B_GR_FECS_CTXSW_RESET_CTL    = 0x00409614U;
+constexpr uint32_t GA10B_GR_FECS_CFG                = 0x00409620U;
 constexpr uint32_t GA10B_GR_FECS_CTXSW_MAILBOX(uint32_t i) { return 0x00409800U + i * 4U; }
+constexpr uint32_t GA10B_GR_FECS_CTXSW_FUNC_TRACING_MAILBOX(uint32_t i) { return 0x004098c0U + i * 4U; }
 constexpr uint32_t GA10B_GR_FECS_CURRENT_CTX        = 0x00409b00U;
+constexpr uint32_t GA10B_GR_FECS_CTXSW_STATUS_FE_0  = 0x00409c00U;
+constexpr uint32_t GA10B_GR_FECS_HOST_INT_STATUS    = 0x00409c18U;
 constexpr uint32_t GA10B_GR_FECS_HOST_INT_ENABLE    = 0x00409c24U;
 constexpr uint32_t GA10B_GR_GPCS_SETUP_ATTRIB_CB_BASE = 0x00418810U;
 constexpr uint32_t GA10B_GR_GPCS_PRI_MMU_CTRL       = 0x00418880U;
@@ -151,10 +164,18 @@ constexpr uint32_t GA10B_GR_GPCS_TPCS_SMS_HWW_GLOBAL_ESR = 0x00419eb4U;
 constexpr uint32_t GA10B_GR_GPCCS_CPUCTL_ALIAS      = 0x0041a130U;
 constexpr uint32_t GA10B_GR_GPCCS_CTXSW_RESET_CTL   = 0x0041a614U;
 constexpr uint32_t GA10B_GR_GPCS_TPCS_PES_VSC_VPC   = 0x0041be08U;
+constexpr uint32_t GA10B_GR_GPC0_SWDX_PES_MASK      = 0x005001d0U;
 constexpr uint32_t GA10B_GR_GPC0_GPM_PD_SM_ID(uint32_t i) { return 0x00500c10U + i * 4U; }
 constexpr uint32_t GA10B_GR_GPC0_GPM_PD_PES_TPC_ID_MASK(uint32_t i) { return 0x00500c30U + i * 4U; }
+constexpr uint32_t GA10B_GR_GPC0_GPM_PD_LIVE_PHYSICAL_PES = 0x00500c50U;
+constexpr uint32_t GA10B_GR_GPC0_GPCCS_CTXSW_STATUS_1 = 0x00502400U;
+constexpr uint32_t GA10B_GR_GPC0_GPCCS_CTXSW_IDLESTATE = 0x00502420U;
 constexpr uint32_t GA10B_GR_GPC0_FS_GPC             = 0x00502608U;
+constexpr uint32_t GA10B_GR_GPC0_CFG                = 0x00502620U;
 constexpr uint32_t GA10B_GR_GPC0_GPCCS_CTXSW_MAILBOX(uint32_t i) { return 0x00502800U + i * 4U; }
+constexpr uint32_t GA10B_GR_GPC0_GPCCS_CTXSW_FUNC_TRACING_MAILBOX(uint32_t i) { return 0x005028c0U + i * 4U; }
+constexpr uint32_t GA10B_GR_GPC0_GPCCS_CTXSW_STATUS_GPC_0 = 0x00502c04U;
+constexpr uint32_t GA10B_GR_GPC0_GPCCS_GPC_EXCEPTION = 0x00502c90U;
 constexpr uint32_t GA10B_GR_GPC0_PPC0_CBM_BETA_CB_SIZE         = 0x005030c0U;
 constexpr uint32_t GA10B_GR_GPC0_PPC0_CBM_ALPHA_CB_SIZE        = 0x005030e4U;
 constexpr uint32_t GA10B_GR_GPC0_PPC0_CBM_BETA_STEADY_CB_SIZE  = 0x005030f0U;
@@ -210,6 +231,7 @@ constexpr uint32_t GA10B_FALCON_TRACEIDX            = 0x00000148U;
 constexpr uint32_t GA10B_FALCON_TRACEPC             = 0x0000014cU;
 constexpr uint32_t GA10B_FALCON_SCTL                = 0x00000240U;
 constexpr uint32_t GA10B_GR_GPC0_GPCCS_BASE         = 0x00502000U;
+constexpr uint32_t GA10B_GR_GPC1_GPCCS_BASE         = 0x0050a000U;
 constexpr uint32_t GA10B_FALCON_IMEMC(uint32_t p)   { return 0x00000180U + p * 16U; }
 constexpr uint32_t GA10B_FALCON_IMEMD(uint32_t p)   { return 0x00000184U + p * 16U; }
 constexpr uint32_t GA10B_FALCON_IMEMT(uint32_t p)   { return 0x00000188U + p * 16U; }
@@ -614,6 +636,9 @@ public:
 
 	// Point RAMIN engine_wfi_ptr (`raminW[132..133]`) at a virtual ctx_header GPU VA.
 	static void setRaminGrPtr(uint32_t *raminW, uint64_t ctxHeaderVa);
+
+	// Post-ACR LTC mgmt3 (`ltc_ga10b_fusa.c:79-95`) and FB sysmem flush page (`fb_gm20b_fusa.c:48`).
+	int postAcrLtcAndFlushInit(const NvidiaMmioOps &mmio, uint64_t sysmemFlushPhys) const;
 
 	// Pre-ACR GR0 preparation matching `nvgpu_init.c:975` (`gr_intr_en`, `gr_gpfifo_ctl`, `sw_non_ctx_*`).
 	int prepareGrPreAcr(

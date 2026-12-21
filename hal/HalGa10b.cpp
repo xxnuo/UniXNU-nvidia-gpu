@@ -1218,6 +1218,7 @@ static void programSmIdTopology(const NvidiaMmioOps &mmio, uint32_t numGpcs) {
 		}
 	}
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_PD_NUM_TPC_PER_GPC(0U), pdTpc);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_DS_NUM_TPC_PER_GPC(0U), pdTpc);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_CWD_FS, (numGpcs & 0xFFU) | ((tpcId & 0xFFU) << 8U));
 	for (uint32_t i = 0U; i < (tpcId + 3U) / 4U; ++i) {
 		mmio.write32(mmio.ctx, 0U, GA10B_GR_CWD_GPC_TPC_ID(i), cwdGpcTpc[i]);
@@ -1227,13 +1228,48 @@ static void programSmIdTopology(const NvidiaMmioOps &mmio, uint32_t numGpcs) {
 	}
 }
 
+static void programLivePesMask(const NvidiaMmioOps &mmio, uint32_t numGpcs) {
+	// Exact `gv11b_gr_config_set_live_pes_mask` (`gr_config_gv11b_fusa.c:47-74`).
+	uint32_t pesMask = 0U;
+	for (uint32_t g = 0U; g < numGpcs && g < 2U; ++g) {
+		uint32_t gpcOff = g * GA10B_GR_GPC_STRIDE;
+		uint32_t live = mmio.read32(mmio.ctx, 0U, GA10B_GR_GPC0_GPM_PD_LIVE_PHYSICAL_PES + gpcOff) & 0xFU;
+		pesMask |= live << (4U * g);
+	}
+	for (uint32_t g = 0U; g < numGpcs && g < 2U; ++g) {
+		uint32_t gpcOff = g * GA10B_GR_GPC_STRIDE;
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_GPC0_SWDX_PES_MASK + gpcOff, pesMask);
+	}
+}
+
+int HalGa10b::postAcrLtcAndFlushInit(const NvidiaMmioOps &mmio, uint64_t sysmemFlushPhys) const {
+	if (!mmio.read32 || !mmio.write32) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	// Exact `ga10b_ltc_lts_set_mgmt_setup` (`ltc_ga10b_fusa.c:79-95`, NVGPU_ERRATA_200601972).
+	uint32_t mgmt3 = mmio.read32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_3);
+	mgmt3 |= (1U << 23U) | (1U << 21U); // disallow_clean_ce_imm | disallow_clean_fclr_imm
+	mmio.write32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_3, mgmt3);
+	if (sysmemFlushPhys != 0ULL) {
+		mmio.write32(mmio.ctx, 0U, GA10B_FB_NISO_FLUSH_SYSMEM_ADDR,
+		             static_cast<uint32_t>(sysmemFlushPhys >> 8U));
+	}
+	return NNV_OK;
+}
+
 int HalGa10b::prepareGrPreAcr(
 	const NvidiaMmioOps &mmio,
 	const Ga10bNetlistRegions &net) const {
 	if (!mmio.read32 || !mmio.write32) {
 		return NNV_ERR_INVALID_ARG;
 	}
-	// Exact `gr_init_prepare_hw_impl` (`gr.c:563-595`) executed BEFORE ACR (`nvgpu_init.c:975-978`).
+	// Exact `ga10b_gr_intr_enable_interrupts` (`gr_intr_ga10b_fusa.c:1111-1135`) +
+	// `gr_init_prepare_hw_impl` (`gr.c:563-595`) executed BEFORE ACR (`nvgpu_init.c:975-978`).
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_INTR_EN, 0U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_INTR, 0xFFFFFFFFU);
+	uint32_t notifyCtrl = mmio.read32(mmio.ctx, 0U, GA10B_GR_INTR_NOTIFY_CTRL);
+	notifyCtrl = (notifyCtrl | (1U << 31U)) & ~(1U << 30U); // cpu_enable, !gsp_enable
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_INTR_NOTIFY_CTRL, notifyCtrl);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_INTR_EN, 0x007901D3U);
 	uint32_t gpCtl = mmio.read32(mmio.ctx, 0U, GA10B_GR_GPFIFO_CTL);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPFIFO_CTL, gpCtl | 0x00010001U);
@@ -1271,10 +1307,12 @@ int HalGa10b::startFecsAndDiscoverGrCtxSize(
 		(void)prepareGrPreAcr(mmio, net);
 	}
 
-	// 3. Configure early SM ID topology (`gr.c:905`), engine config, and GPC MMU (`gr_init_ga10b_fusa.c`).
+	// 3. Program live PES mask (`gr.c:894-899`), early SM ID topology (`gr.c:905`),
+	// engine config, and GPC MMU (`gr_init_ga10b_fusa.c:126-152`, mask includes bit 27).
+	programLivePesMask(mmio, caps_.numGpc);
 	programSmIdTopology(mmio, caps_.numGpc);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_ENGINE_CONFIG, 0x0000000FU);
-	uint32_t mmuCtrl = mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_CTRL) & 0x0300087DU;
+	uint32_t mmuCtrl = mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_CTRL) & 0x0B00087DU;
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PRI_MMU_CTRL, mmuCtrl);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PRI_MMU_PM_UNIT_MASK, 0U);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PRI_MMU_PM_REQ_MASK, 0U);
