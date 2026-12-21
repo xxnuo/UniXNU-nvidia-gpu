@@ -650,6 +650,15 @@ struct Ga10bPmuRpcAcrBootstrapGrFalcons {
 };
 static_assert(sizeof(Ga10bPmuRpcAcrBootstrapGrFalcons) == 40, "acr_bootstrap_gr_falcons must be 40 bytes");
 
+struct Ga10bPmuPtcbDiag {
+	uint32_t initMsgHead;
+	uint32_t initMsgTail;
+	uint32_t popCount;
+	uint32_t popTail[2];
+	uint32_t popHead[2];
+	Ga10bPmuRpcHeader popHdr[2];
+};
+
 struct Ga10bNonSafetyLsfItem {
 	uint32_t falconId;
 	bool isPrivLoad;
@@ -815,7 +824,8 @@ public:
 		uint32_t timeoutMs,
 		uint32_t *pmuBrOut = nullptr,
 		uint32_t *lastRpcStatusOut = nullptr,
-		uint32_t *failSubstepOut = nullptr) const;
+		uint32_t *failSubstepOut = nullptr,
+		Ga10bPmuPtcbDiag *diagOut = nullptr) const;
 
 	// Pre-ACR GR0 preparation matching `nvgpu_init.c:975` (`gr_cg`, `gr_intr_en`, `gr_gpfifo_ctl`, `sw_non_ctx_*`).
 	int prepareGrPreAcr(

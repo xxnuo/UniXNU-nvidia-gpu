@@ -1630,7 +1630,8 @@ static int pmuWaitPtcbMsg(
 	uint32_t maxPolls,
 	bool expectInit,
 	uint8_t expectedSeqNumId,
-	uint32_t *statusOut) {
+	uint32_t *statusOut,
+	Ga10bPmuPtcbDiag *diagOut) {
 	for (uint32_t i = 0U; i < maxPolls; ++i) {
 		if (!pmuWaitPrivUnlocked(mmio, 100U)) {
 			continue;
@@ -1654,6 +1655,15 @@ static int pmuWaitPtcbMsg(
 			memcpy(&hdr,
 			       superSurfaceCpu + GA10B_PMU_SS_PTCB_MSGQ_OFF + msgTail * GA10B_PMU_FBQ_ELEMENT_BYTES,
 			       sizeof(hdr));
+			if (diagOut) {
+				if (diagOut->popCount < 2U) {
+					uint32_t idx = diagOut->popCount;
+					diagOut->popTail[idx] = msgTail;
+					diagOut->popHead[idx] = msgHead;
+					diagOut->popHdr[idx]  = hdr;
+				}
+				++diagOut->popCount;
+			}
 			uint32_t nextTail = (msgTail + 1U) % GA10B_PMU_FBQ_NUM_ELEMENTS;
 			mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_MSGQ_TAIL, nextTail);
 			if (expectInit) {
@@ -1700,8 +1710,10 @@ int HalGa10b::bootstrapLsPmuAndGrFalcons(
 	uint32_t timeoutMs,
 	uint32_t *pmuBrOut,
 	uint32_t *lastRpcStatusOut,
-	uint32_t *failSubstepOut) const {
+	uint32_t *failSubstepOut,
+	Ga10bPmuPtcbDiag *diagOut) const {
 	if (failSubstepOut) *failSubstepOut = 0U;
+	if (diagOut) memset(diagOut, 0, sizeof(*diagOut));
 	if (!mmio.read32 || !mmio.write32 || !superSurfaceCpu || bootArgsPhys == 0ULL) {
 		return NNV_ERR_INVALID_ARG;
 	}
@@ -1739,8 +1751,12 @@ int HalGa10b::bootstrapLsPmuAndGrFalcons(
 		if (failSubstepOut) *failSubstepOut = 2U;
 		return NNV_ERR_TIMEOUT;
 	}
+	if (diagOut) {
+		diagOut->initMsgHead = mmio.read32(mmio.ctx, 0U, GA10B_PPWR_PMU_MSGQ_HEAD);
+		diagOut->initMsgTail = mmio.read32(mmio.ctx, 0U, GA10B_PPWR_PMU_MSGQ_TAIL);
+	}
 
-	int rc = pmuWaitPtcbMsg(mmio, superSurfaceCpu, maxPolls, true, 0U, lastRpcStatusOut);
+	int rc = pmuWaitPtcbMsg(mmio, superSurfaceCpu, maxPolls, true, 0U, lastRpcStatusOut, diagOut);
 	if (rc != NNV_OK) {
 		if (failSubstepOut) *failSubstepOut = 3U;
 		return rc;
@@ -1761,7 +1777,7 @@ int HalGa10b::bootstrapLsPmuAndGrFalcons(
 		return rc;
 	}
 	if (mmio.delayUs) mmio.delayUs(mmio.ctx, 2000U);
-	rc = pmuWaitPtcbMsg(mmio, superSurfaceCpu, maxPolls, false, 1U, lastRpcStatusOut);
+	rc = pmuWaitPtcbMsg(mmio, superSurfaceCpu, maxPolls, false, 1U, lastRpcStatusOut, diagOut);
 	if (rc != NNV_OK) {
 		if (failSubstepOut) *failSubstepOut = 5U;
 		return rc;
@@ -1782,7 +1798,7 @@ int HalGa10b::bootstrapLsPmuAndGrFalcons(
 		return rc;
 	}
 	if (mmio.delayUs) mmio.delayUs(mmio.ctx, 5000U);
-	rc = pmuWaitPtcbMsg(mmio, superSurfaceCpu, maxPolls, false, 2U, lastRpcStatusOut);
+	rc = pmuWaitPtcbMsg(mmio, superSurfaceCpu, maxPolls, false, 2U, lastRpcStatusOut, diagOut);
 	if (rc != NNV_OK && failSubstepOut) {
 		*failSubstepOut = 7U;
 	}
