@@ -336,10 +336,23 @@ static bool initBpmp() {
 		NVLOG("NvidiaGpu: tegra_bpmp_init failed\n");
 		return false;
 	}
+	int src = tegra_bpmp_channel_sync(&gState.bpmp, 500000U);
+	if (src != 0) {
+		tegra_bpmp_diag_t d{};
+		tegra_bpmp_snapshot(&gState.bpmp, &d);
+		NVLOG("NvidiaGpu: BPMP SYNC failed (%d) dim=0x%x db_off=0x%x en=0x%x raw=0x%x pend=0x%x tx=%u/%u/%u rx=%u/%u/%u sync=%u\n",
+		      src, d.hsp_dimensioning, d.db_offset, d.db_enable, d.db_raw, d.db_pending,
+		      d.tx_w_count, d.tx_state, d.tx_r_count, d.rx_w_count, d.rx_state, d.rx_r_count, d.synced);
+		return false;
+	}
 	uint32_t reply = 0U;
 	int prc = tegra_bpmp_ping(&gState.bpmp, 0x13572468U, &reply);
 	if (prc != 0) {
-		NVLOG("NvidiaGpu: BPMP MRQ_PING failed (%d)\n", prc);
+		tegra_bpmp_diag_t d{};
+		tegra_bpmp_snapshot(&gState.bpmp, &d);
+		NVLOG("NvidiaGpu: BPMP MRQ_PING failed (%d) dim=0x%x db_off=0x%x en=0x%x raw=0x%x pend=0x%x tx=%u/%u/%u rx=%u/%u/%u sync=%u\n",
+		      prc, d.hsp_dimensioning, d.db_offset, d.db_enable, d.db_raw, d.db_pending,
+		      d.tx_w_count, d.tx_state, d.tx_r_count, d.rx_w_count, d.rx_state, d.rx_r_count, d.synced);
 		return false;
 	}
 	NVLOG("NvidiaGpu: BPMP MRQ_PING OK (reply=0x%08x)\n", reply);
