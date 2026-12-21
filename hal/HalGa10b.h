@@ -89,11 +89,11 @@ constexpr uint32_t GA10B_WPR_HDR_ID_ACR_DESC        = 5U;
 constexpr uint32_t GA10B_ACR_DESC_HDR_VER_1         = 1U;
 
 struct Ga10bAcrGenericHeader {
-	uint32_t identifier;
-	uint32_t version;
+	uint16_t identifier;
+	uint16_t version;
 	uint32_t size;
-	uint32_t reserved;
 };
+static_assert(sizeof(Ga10bAcrGenericHeader) == 8, "acr_generic_header must be 8 bytes");
 
 struct Ga10bRmRiscvAcrRegionDesc {
 	uint32_t regionId;
@@ -114,6 +114,7 @@ struct Ga10bRmRiscvAcrDescWrapper {
 	Ga10bAcrGenericHeader genericHdr;
 	Ga10bRmRiscvAcrDescV1 riscvAcrDescV1;
 };
+static_assert(sizeof(Ga10bRmRiscvAcrDescWrapper) == 176, "RM_RISCV_ACR_DESC_WRAPPER must be 176 bytes");
 
 struct Ga10bBpmpOps {
 	void *ctx;
@@ -171,6 +172,9 @@ public:
 		uint32_t runlistPriBase,
 		uint64_t runlistPhys,
 		uint32_t numEntries);
+
+	// RMW NV_PMC_ENABLE (`mc_ga10b_fusa.c:142-157`) with readback verification.
+	int setMcEnableMask(const NvidiaMmioOps &mmio, uint32_t unitMask, bool enable);
 
 	uint32_t activeLtcs() const { return activeLtcs_; }
 	uint32_t mcBoot0() const { return mcBoot0_; }

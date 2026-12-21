@@ -172,6 +172,15 @@ static void testHalGa10bAndGspRm() {
     assert(wBase == 0x10000000ULL && wSize == 0x08000000ULL);
     assert(ga.initFaultBuffer(mmio, 0x80000000ULL, 4096U) == NNV_OK);
     assert(ga.initMemoryAndRings(mmio) == NNV_OK && ga.activeLtcs() == 2U);
+    assert(mmioState.regs[GA10B_PRI_RINGMASTER_CMD] == 0x00000004U);
+    assert(ga.setMcEnableMask(mmio, 1U << 28U, true) == NNV_ERR_INVALID_ARG); // perfmon bit guarded
+    assert(ga.setMcEnableMask(mmio, 0x00000002U, true) == NNV_OK);
+    assert((mmioState.regs[GA10B_MC_ENABLE] & 0x00000002U) == 0x00000002U);
+    assert(ga.submitRunlist(mmio, 0x00800000U, 0x0000000212345000ULL, 4U) == NNV_OK);
+    assert(mmioState.regs[0x00800000U + GA10B_RUNLIST_SUBMIT_BASE_LO] == (0x12345000U | 0x2U));
+    assert(mmioState.regs[0x00800000U + GA10B_RUNLIST_SUBMIT_BASE_HI] == 0x2U);
+    assert(ga.ringDoorbell(mmio, 0U, 0x1ABCDU) == NNV_OK);
+    assert(mmioState.lastDoorbell == 0x00000BCDU); // 12-bit vector mask
     assert(ga.readGpuTimerNs(mmio) == 0x0000000100001234ULL);
     ga.acknowledgeFault(mmio, 3U);
     assert((mmioState.regs[GA10B_FB_MMU_FAULT_BUF_GET(0)] & 0xC0000003U) == 0xC0000003U);
@@ -179,6 +188,8 @@ static void testHalGa10bAndGspRm() {
     Ga10bRmRiscvAcrDescWrapper acr{};
     HalGa10b::buildAcrDesc(&acr, 0x90000000ULL, 0x40000U);
     assert(acr.genericHdr.identifier == GA10B_WPR_HDR_ID_ACR_DESC);
+    assert(acr.genericHdr.version == GA10B_ACR_DESC_HDR_VER_1);
+    assert(acr.genericHdr.size == 176U);
     assert(acr.riscvAcrDescV1.regionDesc[0].regionId == 1U);
     assert(acr.riscvAcrDescV1.regionDesc[0].nonWprBlobSize == 0x40000U);
 
@@ -210,6 +221,7 @@ static void testHalGa10bAndGspRm() {
         uint32_t seqTx = 0, seqRx = 0, fnRx = 0, lenRx = 0;
         assert(q.enqueue(0x2080U + iter, txPay, sizeof(txPay), &seqTx) == NNV_OK);
         uint8_t rxPay[256] = {};
+        assert(q.dequeue(&fnRx, &seqRx, nullptr, sizeof(rxPay), &lenRx) == NNV_ERR_INVALID_ARG);
         assert(q.dequeue(&fnRx, &seqRx, rxPay, sizeof(rxPay), &lenRx) == NNV_OK);
         assert(fnRx == static_cast<uint32_t>(0x2080 + iter) && seqRx == seqTx && lenRx == sizeof(txPay));
         assert(std::memcmp(rxPay, txPay, sizeof(txPay)) == 0);

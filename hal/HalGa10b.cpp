@@ -103,13 +103,34 @@ int HalGa10b::powerAndReset(const NvidiaMmioOps &mmio) {
 		}
 	}
 
-	// Read MC_BOOT_0 and clear any latched top-level enable mask cleanly.
+	// Read MC_BOOT_0; avoid clobbering reserved or perfmon bits in MC_ENABLE
+	// (explicit unit resets go through setMcEnableMask with RMW + readback).
 	mcBoot0_ = mmio.read32(mmio.ctx, 0U, GA10B_MC_BOOT_0);
-	mmio.write32(mmio.ctx, 0U, GA10B_MC_ENABLE, 0xFFFFFFFFU);
 	if (mmio.delayUs) {
 		mmio.delayUs(mmio.ctx, 10U);
 	}
 	return NNV_OK;
+}
+
+int HalGa10b::setMcEnableMask(const NvidiaMmioOps &mmio, uint32_t unitMask, bool enable) {
+	if (!mmio.read32 || !mmio.write32) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	constexpr uint32_t kMcPerfmonBit = (1U << 28U);
+	if ((unitMask & kMcPerfmonBit) != 0U) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	if (enable && mmio.delayUs) {
+		mmio.delayUs(mmio.ctx, 20U);
+	}
+	uint32_t cur = mmio.read32(mmio.ctx, 0U, GA10B_MC_ENABLE);
+	uint32_t want = enable ? (cur | unitMask) : (cur & ~unitMask);
+	mmio.write32(mmio.ctx, 0U, GA10B_MC_ENABLE, want);
+	uint32_t got = mmio.read32(mmio.ctx, 0U, GA10B_MC_ENABLE);
+	if (mmio.delayUs) {
+		mmio.delayUs(mmio.ctx, 20U);
+	}
+	return (got == want) ? NNV_OK : NNV_ERR_HW_FAULT;
 }
 
 int HalGa10b::readWprWindow(const NvidiaMmioOps &mmio, uint64_t *baseOut, uint64_t *sizeOut) {
@@ -151,9 +172,9 @@ int HalGa10b::initMemoryAndRings(const NvidiaMmioOps &mmio) {
 	if (!mmio.read32 || !mmio.write32) {
 		return NNV_ERR_INVALID_ARG;
 	}
-	// Read active LTCs and enumerate PRI ringmaster (enum command = 0x10).
+	// Read active LTCs and enumerate+start PRI ring (`hw_pri_ringmaster_ga10b.h:49`).
 	activeLtcs_ = mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_NUM_ACTIVE_LTCS);
-	mmio.write32(mmio.ctx, 0U, GA10B_PRI_RINGMASTER_CMD, 0x00000010U);
+	mmio.write32(mmio.ctx, 0U, GA10B_PRI_RINGMASTER_CMD, 0x00000004U);
 	if (mmio.delayUs) {
 		mmio.delayUs(mmio.ctx, 10U);
 	}
@@ -172,8 +193,8 @@ int HalGa10b::ringDoorbell(const NvidiaMmioOps &mmio, uint32_t runlistId, uint32
 	if (!mmio.write32 || runlistId > 0x7FU) {
 		return NNV_ERR_INVALID_ARG;
 	}
-	// `ctrl_doorbell_r(0)` = 0x00b64000, runlist_id in [22:16] (`hw_ctrl_ga10b.h`).
-	uint32_t val = (token & 0xFFFFU) | ((runlistId & 0x7FU) << 16U);
+	// `ctrl_doorbell_r(0)` = 0x00b64000, vector in [11:0], runlist_id in [22:16] (`hw_ctrl_ga10b.h:46-47`).
+	uint32_t val = (token & 0xFFFU) | ((runlistId & 0x7FU) << 16U);
 	mmio.write32(mmio.ctx, 0U, GA10B_CTRL_DOORBELL(0U), val);
 	return NNV_OK;
 }
@@ -220,11 +241,14 @@ int HalGa10b::submitRunlist(
 	uint32_t runlistPriBase,
 	uint64_t runlistPhys,
 	uint32_t numEntries) {
-	if (!mmio.write32 || (runlistPhys & 0xFFFULL) != 0ULL || numEntries == 0U) {
+	if (!mmio.write32 || (runlistPhys & 0x3FFULL) != 0ULL || numEntries == 0U) {
 		return NNV_ERR_INVALID_ARG;
 	}
-	uint32_t lo = static_cast<uint32_t>((runlistPhys >> 12U) & 0xFFFFFU) << 12U;
-	uint32_t hi = static_cast<uint32_t>(runlistPhys >> 32U);
+	// Exact `hw_runlist_ga10b.h:122-129` + `runlist_fifo_ga10b_fusa.c:39-52`:
+	// align shift = 10, target bits [1:0] = sys_mem_coherent(2) / noncoherent(3), hi[7:0].
+	uint32_t target = isIoCoherent() ? 0x2U : 0x3U;
+	uint32_t lo = ((static_cast<uint32_t>(runlistPhys >> 10U) & 0x3FFFFFU) << 10U) | target;
+	uint32_t hi = static_cast<uint32_t>(runlistPhys >> 32U) & 0xFFU;
 	mmio.write32(mmio.ctx, 0U, runlistPriBase + GA10B_RUNLIST_SUBMIT_BASE_LO, lo);
 	mmio.write32(mmio.ctx, 0U, runlistPriBase + GA10B_RUNLIST_SUBMIT_BASE_HI, hi);
 	// Submit count in [15:0] (HW runlist submission).

@@ -176,6 +176,9 @@ int GspRpcQueue::dequeue(
 		return NNV_ERR_HW_FAULT;
 	}
 	uint32_t payloadLen = hdr.rpc.length - static_cast<uint32_t>(sizeof(GspRpcHeaderV0300));
+	if (payloadLen > 0U && !payloadOut) {
+		return NNV_ERR_INVALID_ARG;
+	}
 	if (payloadLen > payloadCap) {
 		return NNV_ERR_NO_MEMORY;
 	}
