@@ -587,8 +587,8 @@ static void testGr0GoldenCtxAndRouting() {
     uint32_t pb3dLen = 0U;
     assert(HalGa10b::build3dSem64Pushbuf(pb3d, 16U, 0x100004000ULL, 0xCAFEBABE87654321ULL, &pb3dLen) == NNV_OK);
     assert(pb3dLen == 14U && pb3d[1] == 0xC797U);
-    assert(pb3d[3] == 0xCAFEBABEU && pb3d[5] == 0x00004004U);
-    assert(pb3d[9] == 0x87654321U && pb3d[11] == 0x00004000U);
+    assert(pb3d[3] == 0xCAFEBABEU && pb3d[5] == 0x00004004U && pb3d[7] == 0x0000203CU);
+    assert(pb3d[9] == 0x87654321U && pb3d[11] == 0x00004000U && pb3d[13] == 0x0000203CU);
 
     // 4. Mock GR0 FECS handshake + golden ctx sequence (assert startcpu bit 1 = 0x2U!).
     struct GrMock {

@@ -2195,8 +2195,8 @@ int HalGa10b::build3dSem64Pushbuf(
 	if (maxWords < kNeeded) {
 		return NNV_ERR_NO_MEMORY;
 	}
-	// OPERATION=RELEASE(0), PIPELINE_LOCATION=ALL(0xF<<2), AWAKEN=bit 6, ONE_WORD(1<<13).
-	constexpr uint32_t kExecRelease1W = (0xFU << 2U) | (1U << 6U) | (1U << 13U);
+	// OPERATION=RELEASE(0), PIPELINE_LOCATION=ALL(0xF<<2), AWAKEN=0 (no GR_INTR.SEMAPHORE stall), ONE_WORD(1<<13).
+	constexpr uint32_t kExecRelease1W = (0xFU << 2U) | (1U << 13U);
 	size_t n = 0U;
 	outWords[n++] = pbHdrInc(GA10B_SUBCH_3D, GA10B_3D_SET_OBJECT, 1U);
 	outWords[n++] = 0xC797U;
