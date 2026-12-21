@@ -874,9 +874,9 @@ static void testLsPmuNextCoreAndPtcb() {
     std::memcpy(ss.data() + GA10B_PMU_SS_PTCB_MSGQ_OFF, &initMsg, sizeof(initMsg));
 
     NvidiaMmioOps pmMmio{&pm, PmuMock::rd, PmuMock::wr, MockMmio::delay};
-    uint32_t br = 0U, rpcSt = 0xFFU;
-    assert(ga.bootstrapLsPmuAndGrFalcons(pmMmio, 0x88001000ULL, ss.data(), 50U, &br, &rpcSt) == NNV_OK);
-    assert(br == 3U && rpcSt == 0U);
+    uint32_t br = 0U, rpcSt = 0xFFU, failStep = 99U;
+    assert(ga.bootstrapLsPmuAndGrFalcons(pmMmio, 0x88001000ULL, ss.data(), 50U, &br, &rpcSt, &failStep) == NNV_OK);
+    assert(br == 3U && rpcSt == 0U && failStep == 0U);
     assert(pm.regs[0x0010a134U] == 0x00040140U && pm.regs[0x0010aa70U] == 0x00000045U);
     assert(pm.regs[GA10B_PPWR_FALCON_BASE + GA10B_FALCON_MAILBOX0] == 0x88001000U);
     assert(pm.regs[GA10B_PPWR_FALCON_BASE + GA10B_FALCON_MAILBOX1] == 0x80600000U);

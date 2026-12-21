@@ -66,12 +66,16 @@ constexpr uint32_t GA10B_PPWR_FALCON_IRQSCLR        = 0x0010a004U;
 constexpr uint32_t GA10B_PPWR_FALCON_IRQSTAT        = 0x0010a008U;
 constexpr uint32_t GA10B_PPWR_FALCON_IRQSTAT_SWGEN0 = 0x00000040U;
 constexpr uint32_t GA10B_PPWR_FALCON_ENGINE         = 0x0010a3c0U;
+constexpr uint32_t GA10B_PPWR_PMU_MAILBOX(uint32_t i) { return 0x0010a450U + i * 4U; }
 constexpr uint32_t GA10B_PPWR_PMU_NEW_INSTBLK       = 0x0010a480U;
 constexpr uint32_t GA10B_PPWR_PMU_MSGQ_HEAD         = 0x0010a4c8U;
 constexpr uint32_t GA10B_PPWR_PMU_MSGQ_TAIL         = 0x0010a4ccU;
+constexpr uint32_t GA10B_PPWR_PMU_DEBUG(uint32_t i) { return 0x0010a5c0U + i * 4U; }
 constexpr uint32_t GA10B_PPWR_PMU_BAR0_ERR_STATUS   = 0x0010a7b0U;
 constexpr uint32_t GA10B_PPWR_PMU_QUEUE_HEAD(uint32_t i) { return 0x0010a800U + i * 4U; }
 constexpr uint32_t GA10B_PPWR_PMU_QUEUE_TAIL(uint32_t i) { return 0x0010a820U + i * 4U; }
+constexpr uint32_t GA10B_PPWR_PMU_BAR0_FECS_ERROR   = 0x0010a988U;
+constexpr uint32_t GA10B_PPWR_PMU_BAR0_HOST_ERROR   = 0x0010a990U;
 constexpr uint32_t GA10B_PPWR_FALCON2_BASE          = 0x0010b000U;
 constexpr uint32_t GA10B_PGSP_FALCON_BASE           = 0x00110000U;
 constexpr uint32_t GA10B_PGSP_FALCON_ENGINE         = 0x001103c0U;
@@ -810,7 +814,8 @@ public:
 		uint8_t *superSurfaceCpu,
 		uint32_t timeoutMs,
 		uint32_t *pmuBrOut = nullptr,
-		uint32_t *lastRpcStatusOut = nullptr) const;
+		uint32_t *lastRpcStatusOut = nullptr,
+		uint32_t *failSubstepOut = nullptr) const;
 
 	// Pre-ACR GR0 preparation matching `nvgpu_init.c:975` (`gr_cg`, `gr_intr_en`, `gr_gpfifo_ctl`, `sw_non_ctx_*`).
 	int prepareGrPreAcr(

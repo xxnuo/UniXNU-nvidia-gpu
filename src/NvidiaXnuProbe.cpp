@@ -1096,17 +1096,52 @@ extern "C" void nvidia_gpu_probe(void) {
 							memcpy(gState.pmuBootArgsCpu, &bootParams, sizeof(bootParams));
 							__asm__ volatile("dsb sy" ::: "memory");
 
-							uint32_t pmuBr = 0U, rpcStatus = 0U;
+							uint32_t pmuBr = 0U, rpcStatus = 0U, failStep = 0U;
 							int pmurc = hal.bootstrapLsPmuAndGrFalcons(
 								mmio, gState.pmuBootArgsPhys,
 								static_cast<uint8_t *>(gState.pmuSuperSurfaceCpu),
-								1000U, &pmuBr, &rpcStatus);
-							NVLOG("NvidiaGpu: LS-PMU bootstrap rc=%d pmuBr=0x%08x rpcStatus=0x%08x cpuctl=0x%08x bar0_err=0x%08x\n",
-							      pmurc, pmuBr, rpcStatus,
+								2000U, &pmuBr, &rpcStatus, &failStep);
+							NVLOG("NvidiaGpu: LS-PMU bootstrap rc=%d step=%u pmuBr=0x%08x rpcStatus=0x%08x cpuctl=0x%08x bar0_err=0x%08x\n",
+							      pmurc, failStep, pmuBr, rpcStatus,
 							      mmioRead32(&gState, 0U, GA10B_PPWR_FALCON2_BASE + GA10B_PRISCV_CPUCTL),
 							      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_BAR0_ERR_STATUS));
 							if (pmurc == NNV_OK) {
 								(void)initGr0GoldenContext(mmio, netFull, prc == NNV_OK);
+							} else {
+								auto *ss = static_cast<const uint8_t *>(gState.pmuSuperSurfaceCpu);
+								uint32_t ssHdr[2]{}, ssMsg[4]{}, ssFbq[4]{};
+								memcpy(ssHdr, ss + GA10B_PMU_SS_HDR_ADDR_OFF, sizeof(ssHdr));
+								memcpy(ssMsg, ss + GA10B_PMU_SS_PTCB_MSGQ_OFF, sizeof(ssMsg));
+								memcpy(ssFbq, ss + 0x00010800U, sizeof(ssFbq));
+								NVLOG("NvidiaGpu: pmu_diag step=%u hwcfg2=0x%08x irqstat=0x%08x sctl=0x%08x msgq=(0x%x,0x%x) cmdq=(0x%x,0x%x) instblk=0x%08x fecs_err=0x%08x host_err=0x%08x irq=(0x%x,0x%x)\n",
+								      failStep,
+								      mmioRead32(&gState, 0U, GA10B_PPWR_FALCON_BASE + GA10B_FALCON_HWCFG2),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_FALCON_IRQSTAT),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_FALCON_BASE + GA10B_FALCON_SCTL),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_MSGQ_HEAD),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_MSGQ_TAIL),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_QUEUE_HEAD(0U)),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_QUEUE_TAIL(0U)),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_NEW_INSTBLK),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_BAR0_FECS_ERROR),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_BAR0_HOST_ERROR),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_FALCON2_BASE + GA10B_PRISCV_IRQMASK),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_FALCON2_BASE + GA10B_PRISCV_IRQDEST));
+								NVLOG("NvidiaGpu: pmu_mb flcn=(0x%08x,0x%08x) mb=(0x%08x,0x%08x,0x%08x,0x%08x) dbg=(0x%08x,0x%08x,0x%08x,0x%08x)\n",
+								      mmioRead32(&gState, 0U, GA10B_PPWR_FALCON_BASE + GA10B_FALCON_MAILBOX0),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_FALCON_BASE + GA10B_FALCON_MAILBOX1),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_MAILBOX(0U)),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_MAILBOX(1U)),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_MAILBOX(2U)),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_MAILBOX(3U)),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_DEBUG(0U)),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_DEBUG(1U)),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_DEBUG(2U)),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_DEBUG(3U)));
+								NVLOG("NvidiaGpu: pmu_ss hdr=(0x%08x,0x%08x) msgq0=(0x%08x,0x%08x,0x%08x,0x%08x) fbq10800=(0x%08x,0x%08x,0x%08x,0x%08x)\n",
+								      ssHdr[0], ssHdr[1],
+								      ssMsg[0], ssMsg[1], ssMsg[2], ssMsg[3],
+								      ssFbq[0], ssFbq[1], ssFbq[2], ssFbq[3]);
 							}
 						}
 					}
