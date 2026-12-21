@@ -186,7 +186,7 @@ int NvidiaMemoryManager::mapBo(
 	attrs.coherent = ((bo->memFlags | mapFlags) & NNV_MEM_FLAG_COHERENT) != 0U || gmmu_->isIoCoherent();
 	attrs.readOnly = (mapFlags & NNV_MEM_FLAG_READ_ONLY) != 0U;
 	attrs.priv     = (mapFlags & NNV_MEM_FLAG_PRIVILEGED) != 0U;
-	attrs.vol      = (mapFlags & NNV_MEM_FLAG_VOLATILE) != 0U;
+	attrs.vol      = ((mapFlags & NNV_MEM_FLAG_VOLATILE) != 0U) || attrs.coherent;
 
 	int rc = gmmu_->mapRange(va, bo->physAddr + offsetBytes, len, pgSz, attrs);
 	if (rc != NNV_OK) {

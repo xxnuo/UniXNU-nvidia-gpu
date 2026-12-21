@@ -1683,7 +1683,7 @@ static int pmuWaitPtcbMsg(
 			Ga10bPmuRpcHeader hdr{};
 			memcpy(&hdr, msgSlot, sizeof(hdr));
 			if (diagOut) {
-				if (diagOut->popCount < 2U) {
+				if (diagOut->popCount < 4U) {
 					uint32_t idx = diagOut->popCount;
 					diagOut->popTail[idx] = msgTail;
 					diagOut->popHead[idx] = msgHead;
@@ -1799,7 +1799,7 @@ int HalGa10b::bootstrapLsPmuAndGrFalcons(
 	initWpr.hdr.function = GA10B_PMU_RPC_ACR_INIT_WPR;
 	initWpr.hdr.seqNumId = 1U;
 	initWpr.hdr.taskId   = GA10B_PMU_RPC_TASK_ID_ACR;
-	initWpr.hdr.rpcSize  = 24U;
+	initWpr.hdr.rpcSize  = 0U; // Per `PMU_RPC_EXECUTE` (`pmu_cmd.c:830-860`), outbound PTCB rpc_size is 0.
 	initWpr.wprRegionId  = 1U;
 	initWpr.wprOffset    = 0U;
 	rc = pmuSendPtcbCmd(mmio, superSurfaceCpu, &initWpr, 24U);
@@ -1820,7 +1820,7 @@ int HalGa10b::bootstrapLsPmuAndGrFalcons(
 	bootGr.hdr.function = GA10B_PMU_RPC_ACR_BOOT_GR;
 	bootGr.hdr.seqNumId = 2U;
 	bootGr.hdr.taskId   = GA10B_PMU_RPC_TASK_ID_ACR;
-	bootGr.hdr.rpcSize  = 36U;
+	bootGr.hdr.rpcSize  = 0U; // Per `PMU_RPC_EXECUTE` (`pmu_cmd.c:830-860`), outbound PTCB rpc_size is 0.
 	bootGr.falconIdMask = (1U << GA10B_FALCON_ID_FECS) | (1U << GA10B_FALCON_ID_GPCCS);
 	bootGr.flags        = 0U;
 	rc = pmuSendPtcbCmd(mmio, superSurfaceCpu, &bootGr, 36U);
@@ -1834,6 +1834,26 @@ int HalGa10b::bootstrapLsPmuAndGrFalcons(
 		*failSubstepOut = 7U;
 	}
 	return rc;
+}
+
+int HalGa10b::initFbHw(
+	const NvidiaMmioOps &mmio,
+	uint64_t sysmemFlushPhys,
+	uint64_t mmuDebugWrPhys,
+	uint64_t mmuDebugRdPhys) const {
+	if (!mmio.write32 || sysmemFlushPhys == 0ULL || mmuDebugWrPhys == 0ULL || mmuDebugRdPhys == 0ULL) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	if ((sysmemFlushPhys >> 40U) != 0ULL || (mmuDebugWrPhys >> 40U) != 0ULL || (mmuDebugRdPhys >> 40U) != 0ULL) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	// Match `gm20b_fb_init_hw` (`fb_gm20b_fusa.c:23-53`, `fb_ga10b_fusa.c:149`); do NOT write LTC_TSTG_SET_MGMT_3.
+	mmio.write32(mmio.ctx, 0U, GA10B_FB_NISO_FLUSH_SYSMEM_ADDR, static_cast<uint32_t>(sysmemFlushPhys >> 8U));
+	mmio.write32(mmio.ctx, 0U, GA10B_FB_MMU_DEBUG_WR,
+	             0x2U | ((static_cast<uint32_t>(mmuDebugWrPhys >> 12U) & 0x0FFFFFFFU) << 4U));
+	mmio.write32(mmio.ctx, 0U, GA10B_FB_MMU_DEBUG_RD,
+	             0x2U | ((static_cast<uint32_t>(mmuDebugRdPhys >> 12U) & 0x0FFFFFFFU) << 4U));
+	return NNV_OK;
 }
 
 int HalGa10b::postAcrLtcAndFlushInit(const NvidiaMmioOps &mmio, uint64_t sysmemFlushPhys) const {

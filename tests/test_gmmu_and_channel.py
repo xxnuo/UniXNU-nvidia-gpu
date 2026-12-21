@@ -699,6 +699,27 @@ static void testGr0GoldenCtxAndRouting() {
     MockMmio rm;
     NvidiaMmioOps rMmio{&rm, MockMmio::rd, MockMmio::wr, MockMmio::delay};
     assert(core.attach(&ga, rMmio, ptAlloc, boOps));
+    // Verify coherent mapBo sets GMMU_PTE_VOL_TRUE (bit 3 = 0x8U) on the leaf 4 KiB PTE.
+    uint32_t volBo = 0U;
+    uint64_t volVa = 0ULL;
+    assert(core.memory().allocBo(4096U, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &volBo, nullptr, nullptr) == NNV_OK);
+    assert(core.memory().mapBo(volBo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, NNV_MEM_FLAG_COHERENT, &volVa, nullptr) == NNV_OK);
+    auto readPdePa = [&](uint64_t tblPa, uint32_t idx) -> uint64_t {
+        auto *w = static_cast<const uint32_t *>(mctx.pages.at(tblPa).ptr) + idx * 2U;
+        return ((static_cast<uint64_t>(w[1]) << 24U) | ((w[0] >> 8U) & 0x00FFFFFFU)) << 12U;
+    };
+    uint64_t pde2Pa = readPdePa(core.gmmu().rootPdbPhys(), static_cast<uint32_t>((volVa >> 47U) & 0x3ULL));
+    uint64_t pde1Pa = readPdePa(pde2Pa, static_cast<uint32_t>((volVa >> 38U) & 0x1FFULL));
+    uint64_t pde0Pa = readPdePa(pde1Pa, static_cast<uint32_t>((volVa >> 29U) & 0x1FFULL));
+    auto *pde0W = static_cast<const uint32_t *>(mctx.pages.at(pde0Pa).ptr) + static_cast<uint32_t>((volVa >> 21U) & 0xFFULL) * 4U;
+    uint64_t ptPa = ((static_cast<uint64_t>(pde0W[3]) << 24U) | ((pde0W[2] >> 8U) & 0x00FFFFFFU)) << 12U;
+    auto *pteW = static_cast<const uint32_t *>(mctx.pages.at(ptPa).ptr) + static_cast<uint32_t>((volVa >> 12U) & 0x1FFULL) * 2U;
+    assert((pteW[0] & GMMU_PTE_VALID_TRUE) != 0U && (pteW[0] & GMMU_PTE_VOL_TRUE) != 0U);
+    assert(ga.initFbHw(rMmio, 0x12AD57000ULL, 0x10AE79000ULL, 0x10A731000ULL) == NNV_OK);
+    assert(rm.regs[GA10B_FB_NISO_FLUSH_SYSMEM_ADDR] == 0x012AD570U);
+    assert(rm.regs[GA10B_FB_MMU_DEBUG_WR] == (0x2U | (0x0010AE79U << 4U)));
+    assert(rm.regs[GA10B_FB_MMU_DEBUG_RD] == (0x2U | (0x0010A731U << 4U)));
+    assert(rm.regs.find(GA10B_LTC_TSTG_SET_MGMT_3) == rm.regs.end());
     NvidiaRunlistTarget grT{true, 0U, 0U, 0x00C00000U, 0x00C20000U, 31U};
     NvidiaRunlistTarget ceT{true, 1U, 0U, 0x00C00400U, 0x00C22000U, 31U};
     core.channels().configureRunlistTargets(grT, ceT);
@@ -854,11 +875,11 @@ static void testLsPmuNextCoreAndPtcb() {
                 if (req.function == GA10B_PMU_RPC_ACR_INIT_WPR) {
                     Ga10bPmuRpcAcrInitWprRegion r{};
                     std::memcpy(&r, m->ss + GA10B_PMU_SS_PTCB_CMDQ_OFF + slot * GA10B_PMU_FBQ_ELEMENT_BYTES, 24U);
-                    assert(req.rpcSize == 24U && r.wprRegionId == 1U && r.wprOffset == 0U);
+                    assert(req.rpcSize == 0U && r.wprRegionId == 1U && r.wprOffset == 0U);
                 } else if (req.function == GA10B_PMU_RPC_ACR_BOOT_GR) {
                     Ga10bPmuRpcAcrBootstrapGrFalcons r{};
                     std::memcpy(&r, m->ss + GA10B_PMU_SS_PTCB_CMDQ_OFF + slot * GA10B_PMU_FBQ_ELEMENT_BYTES, 36U);
-                    assert(req.rpcSize == 36U && r.falconIdMask == ((1U << 2U) | (1U << 3U)) && r.flags == 0U);
+                    assert(req.rpcSize == 0U && r.falconIdMask == ((1U << 2U) | (1U << 3U)) && r.flags == 0U);
                 }
                 // Post an unrelated event first, then the real response to verify MSGQ drain loop.
                 Ga10bPmuRpcHeader noise{};

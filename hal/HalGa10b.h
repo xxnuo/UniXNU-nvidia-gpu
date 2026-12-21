@@ -552,7 +552,7 @@ constexpr uint64_t GA10B_PMU_TRACE_BUF_VA           = 0x0000000000010000ULL;
 constexpr uint32_t GA10B_PMU_TRACE_BUF_BYTES        = 0x00004000U;
 constexpr uint64_t GA10B_PMU_SUPER_SURFACE_VA       = 0x0000000000100000ULL;
 constexpr uint32_t GA10B_PMU_SUPER_SURFACE_BYTES    = 1050112U; // 0x100600U
-constexpr uint32_t GA10B_PMU_SUPER_SURFACE_DMA_BYTES = 0x00101000U;
+constexpr uint32_t GA10B_PMU_SUPER_SURFACE_DMA_BYTES = 0x00104000U; // 16 KiB aligned (>= 0x100600U)
 constexpr uint32_t GA10B_PMU_SS_PTCB_CMDQ_OFF       = 0x00000800U; // fbq.cmd_queues.queue[0]
 constexpr uint32_t GA10B_PMU_SS_PTCB_MSGQ_OFF       = 0x00008800U; // fbq.cmd_queues.queue[1]
 constexpr uint32_t GA10B_PMU_SS_HDR_ADDR_OFF        = 0x00010C00U; // hdr.data.address.lo
@@ -664,9 +664,9 @@ struct Ga10bPmuPtcbDiag {
 	uint32_t initMsgHead;
 	uint32_t initMsgTail;
 	uint32_t popCount;
-	uint32_t popTail[2];
-	uint32_t popHead[2];
-	Ga10bPmuRpcHeader popHdr[2];
+	uint32_t popTail[4];
+	uint32_t popHead[4];
+	Ga10bPmuRpcHeader popHdr[4];
 };
 
 struct Ga10bNonSafetyLsfItem {
@@ -808,6 +808,13 @@ public:
 
 	// Point RAMIN engine_wfi_ptr (`raminW[132..133]`) at a virtual ctx_header GPU VA.
 	static void setRaminGrPtr(uint32_t *raminW, uint64_t ctxHeaderVa);
+
+	// Program FB NISO flush and MMU debug WR/RD buffers (`fb_gm20b_fusa.c:23-53`, `fb_ga10b_fusa.c:149`).
+	int initFbHw(
+		const NvidiaMmioOps &mmio,
+		uint64_t sysmemFlushPhys,
+		uint64_t mmuDebugWrPhys,
+		uint64_t mmuDebugRdPhys) const;
 
 	// Post-ACR LTC mgmt3 (`ltc_ga10b_fusa.c:79-95`) and FB sysmem flush page (`fb_gm20b_fusa.c:48`).
 	int postAcrLtcAndFlushInit(const NvidiaMmioOps &mmio, uint64_t sysmemFlushPhys) const;

@@ -43,7 +43,7 @@ constexpr uint32_t kGa10bIntidStall1   = kGa10bSpiBase + GA10B_IRQ_STALL1;   // 
 constexpr uint32_t kGa10bIntidStall2   = kGa10bSpiBase + GA10B_IRQ_STALL2;   // 103
 constexpr uint32_t kGa10bIntidNonStall = kGa10bSpiBase + GA10B_IRQ_NONSTALL; // 99
 
-constexpr uint64_t kGa10bDmaMask40 = 0x000000FFFFFFFFFFULL;
+constexpr uint64_t kGa10bDmaMask40 = 0x000000FFFFFFC000ULL;
 constexpr uint32_t kMaxGa10bFwItems = 17U;
 constexpr uint64_t kSelfTestSemValue   = 0xDECAFBAD12345678ULL;
 constexpr uint64_t kSelfTest3dSemValue = 0xCAFEBABE87654321ULL;
@@ -95,6 +95,12 @@ struct Ga10bXnuState {
 	IOBufferMemoryDescriptor *faultBufDesc = nullptr;
 	uint64_t faultBufPhys = 0ULL;
 	void *faultBufCpu = nullptr;
+	uint64_t sysmemFlushPhys = 0ULL;
+	void *sysmemFlushCpu = nullptr;
+	uint64_t mmuDebugWrPhys = 0ULL;
+	void *mmuDebugWrCpu = nullptr;
+	uint64_t mmuDebugRdPhys = 0ULL;
+	void *mmuDebugRdCpu = nullptr;
 
 	// Persistent LS-PMU runtime state (MUST stay allocated while LS-PMU RTOS runs).
 	NvidiaGmmu pmuGmmu;
@@ -245,9 +251,21 @@ static void ga10bNonStallIsr(void *ctx) {
 	__atomic_fetch_add(&st->nonStallIrqCount, 1U, __ATOMIC_RELAXED);
 }
 
+static inline void cleanInvCacheRange(const void *ptr, size_t bytes) {
+	if (!ptr || bytes == 0U) {
+		return;
+	}
+	uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~static_cast<uintptr_t>(63U);
+	uintptr_t end   = (reinterpret_cast<uintptr_t>(ptr) + bytes + 63U) & ~static_cast<uintptr_t>(63U);
+	for (uintptr_t addr = start; addr < end; addr += 64U) {
+		__asm__ volatile("dc civac, %0" :: "r"(addr) : "memory");
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
 static bool allocDma(void *ctx, size_t bytes, size_t, uint64_t *physOut, void **cpuOut) {
 	auto *st = static_cast<Ga10bXnuState *>(ctx);
-	size_t allocBytes = (bytes < 4096U) ? 4096U : ((bytes + 4095U) & ~4095ULL);
+	size_t allocBytes = (bytes < 16384U) ? 16384U : ((bytes + 16383U) & ~static_cast<size_t>(16383U));
 	int slot = -1;
 	for (size_t i = 0U; i < kMaxAllocRecs; ++i) {
 		if (!st->allocs[i].inUse) {
@@ -260,7 +278,9 @@ static bool allocDma(void *ctx, size_t bytes, size_t, uint64_t *physOut, void **
 	}
 	IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
 		kernel_task,
-		static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+		static_cast<IOOptionBits>(kIODirectionInOut) |
+			static_cast<IOOptionBits>(kIOMemoryMapperNone) |
+			static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
 		static_cast<mach_vm_size_t>(allocBytes),
 		kGa10bDmaMask40);
 	if (!desc) {
@@ -271,13 +291,15 @@ static bool allocDma(void *ctx, size_t bytes, size_t, uint64_t *physOut, void **
 		return false;
 	}
 	void *cpu = desc->getBytesNoCopy();
-	uint64_t phys = static_cast<uint64_t>(desc->getPhysicalAddress());
-	if (!cpu || phys == 0ULL) {
+	IOByteCount segLen = 0U;
+	uint64_t phys = static_cast<uint64_t>(desc->getPhysicalSegment(0U, &segLen, kIOMemoryMapperNone));
+	if (!cpu || phys == 0ULL || (phys & 0x3FFFULL) != 0ULL || segLen < allocBytes) {
 		desc->complete(kIODirectionInOut);
 		desc->release();
 		return false;
 	}
 	memset(cpu, 0, allocBytes);
+	cleanInvCacheRange(cpu, allocBytes);
 	st->allocs[slot] = {desc, phys, cpu, allocBytes, true, true};
 	*physOut = phys;
 	*cpuOut  = cpu;
@@ -951,6 +973,18 @@ extern "C" void nvidia_gpu_probe(void) {
 		gState.faultBufCpu = faultCpu;
 		(void)hal.initFaultBuffer(mmio, faultPhys, 4096U);
 	}
+	if (allocDma(&gState, 16384U, 16384U, &gState.sysmemFlushPhys, &gState.sysmemFlushCpu) &&
+	    allocDma(&gState, 16384U, 16384U, &gState.mmuDebugWrPhys, &gState.mmuDebugWrCpu) &&
+	    allocDma(&gState, 16384U, 16384U, &gState.mmuDebugRdPhys, &gState.mmuDebugRdCpu)) {
+		int fbrc = hal.initFbHw(mmio, gState.sysmemFlushPhys, gState.mmuDebugWrPhys, gState.mmuDebugRdPhys);
+		NVLOG("NvidiaGpu: initFbHw rc=%d flush=0x%llx wr=0x%llx rd=0x%llx\n",
+		      fbrc,
+		      static_cast<unsigned long long>(gState.sysmemFlushPhys),
+		      static_cast<unsigned long long>(gState.mmuDebugWrPhys),
+		      static_cast<unsigned long long>(gState.mmuDebugRdPhys));
+	} else {
+		NVLOG("NvidiaGpu: initFbHw DMA alloc failed\n");
+	}
 
 	Ga10bTopDevice devs[32]{};
 	size_t devCount = 0U;
@@ -1104,6 +1138,7 @@ extern "C" void nvidia_gpu_probe(void) {
 						// Allocate persistent LS-PMU VM + super-surface + trace buf + boot args + core dump (do NOT free).
 						GmmuMapAttrs pmuAttrs{};
 						pmuAttrs.coherent = true;
+						pmuAttrs.vol = true;
 						bool pmuReady =
 							gState.pmuGmmu.init(ptAlloc, true, GA10B_PMU_VA_START, GA10B_PMU_VA_END) &&
 							allocDma(&gState, NNV_RAMIN_SIZE_B, 4096U, &gState.pmuInstBlkPhys, &gState.pmuInstBlkCpu) &&
@@ -1142,6 +1177,12 @@ extern "C" void nvidia_gpu_probe(void) {
 							      mmioRead32(&gState, 0U, GA10B_PPWR_FALCON2_BASE + GA10B_PRISCV_CPUCTL),
 							      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_BAR0_ERR_STATUS));
 							if (pmurc == NNV_OK) {
+								NVLOG("NvidiaGpu: LS-PMU bootstrap PASS (pops=%u initMsg=(0x%x,0x%x) fecs_plm=(0x%08x,0x%08x) gpccs0_plm=(0x%08x,0x%08x))\n",
+								      ptcbDiag.popCount, ptcbDiag.initMsgHead, ptcbDiag.initMsgTail,
+								      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_IMEM_PLM),
+								      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_DMEM_PLM),
+								      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_BASE + GA10B_FALCON_IMEM_PLM),
+								      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_BASE + GA10B_FALCON_DMEM_PLM));
 								(void)initGr0GoldenContext(mmio, netFull, prc == NNV_OK);
 							} else {
 								auto *ss = static_cast<uint8_t *>(gState.pmuSuperSurfaceCpu);
@@ -1169,14 +1210,20 @@ extern "C" void nvidia_gpu_probe(void) {
 									}
 								}
 								uint32_t faultPut = mmioRead32(&gState, 0U, GA10B_FB_MMU_FAULT_BUF_PUT(0U)) & 0xFFFFFU;
-								NVLOG("NvidiaGpu: pmu_diag step=%u initMsg=(0x%x,0x%x) pops=%u pop0=(t=0x%x h=0x%x fl=0x%x u=0x%x fn=0x%x sq=0x%x sz=%u) pop1=(t=0x%x h=0x%x u=0x%x fn=0x%x) fault_put=%u\n",
+								NVLOG("NvidiaGpu: pmu_diag step=%u initMsg=(0x%x,0x%x) pops=%u pop0=(t=0x%x h=0x%x fl=0x%x u=0x%x fn=0x%x sq=0x%x sz=%u) pop1=(t=0x%x h=0x%x fl=0x%x u=0x%x fn=0x%x sq=0x%x sz=%u) pop2=(t=0x%x h=0x%x u=0x%x fn=0x%x) pop3=(t=0x%x h=0x%x u=0x%x fn=0x%x) fault_put=%u\n",
 								      failStep, ptcbDiag.initMsgHead, ptcbDiag.initMsgTail, ptcbDiag.popCount,
 								      ptcbDiag.popTail[0], ptcbDiag.popHead[0],
 								      ptcbDiag.popHdr[0].flags, ptcbDiag.popHdr[0].unitId,
 								      ptcbDiag.popHdr[0].function, ptcbDiag.popHdr[0].seqNumId,
 								      ptcbDiag.popHdr[0].rpcSize,
 								      ptcbDiag.popTail[1], ptcbDiag.popHead[1],
-								      ptcbDiag.popHdr[1].unitId, ptcbDiag.popHdr[1].function,
+								      ptcbDiag.popHdr[1].flags, ptcbDiag.popHdr[1].unitId,
+								      ptcbDiag.popHdr[1].function, ptcbDiag.popHdr[1].seqNumId,
+								      ptcbDiag.popHdr[1].rpcSize,
+								      ptcbDiag.popTail[2], ptcbDiag.popHead[2],
+								      ptcbDiag.popHdr[2].unitId, ptcbDiag.popHdr[2].function,
+								      ptcbDiag.popTail[3], ptcbDiag.popHead[3],
+								      ptcbDiag.popHdr[3].unitId, ptcbDiag.popHdr[3].function,
 								      faultPut);
 								if (faultPut > 0U && gState.faultBufCpu) {
 									uint32_t faultWords[8]{};
