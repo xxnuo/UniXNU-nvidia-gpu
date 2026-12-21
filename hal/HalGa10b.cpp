@@ -710,9 +710,70 @@ int HalGa10b::buildNonSafetyLsfWprBlob(
 
 	for (size_t i = 0U; i < itemCount; ++i) {
 		const Ga10bNonSafetyLsfItem &it = items[i];
+		if (!it.sigFw || it.sigFwSize < GA10B_LSF_UCODE_DESC_WRAPPER_B) {
+			return NNV_ERR_INVALID_ARG;
+		}
+		if (it.isNextCore) {
+			if (!it.nextCoreDesc || it.nextCoreDescSize < sizeof(Ga10bFalconNextCoreUcodeDesc) ||
+			    !it.nextCoreImage || it.nextCoreImageSize == 0U) {
+				return NNV_ERR_INVALID_ARG;
+			}
+			Ga10bFalconNextCoreUcodeDesc ndesc{};
+			memcpy(&ndesc, it.nextCoreDesc, sizeof(ndesc));
+			uint64_t ucodeSize64 = static_cast<uint64_t>(ndesc.bootloaderOffset) +
+			                       static_cast<uint64_t>(ndesc.bootloaderSize) +
+			                       static_cast<uint64_t>(ndesc.bootloaderParamSize);
+			uint64_t baseSize64 = ucodeSize64 + static_cast<uint64_t>(ndesc.nextCoreElfSize);
+			if (ucodeSize64 == 0ULL || baseSize64 > 0x0FFFFFFFULL ||
+			    baseSize64 > static_cast<uint64_t>(it.nextCoreImageSize)) {
+				return NNV_ERR_INVALID_ARG;
+			}
+			uint32_t ucodeSize = static_cast<uint32_t>(ucodeSize64);
+			uint32_t baseSize = static_cast<uint32_t>(baseSize64);
+			uint32_t padSize = alignUpU32(baseSize, 4096U) - baseSize;
+			uint32_t dataSize = ndesc.nextCoreElfSize + padSize;
+			uint32_t blDataSize = 256U;
+
+			cursor = alignUpU32(cursor, 256U);
+			uint32_t lsbOff = cursor;
+			cursor += static_cast<uint32_t>(sizeof(Ga10bLsfLsbHeaderV1));
+			cursor = alignUpU32(cursor, 4096U);
+			uint32_t ucodeOff = cursor;
+			uint32_t blDataOff = alignUpU32(ucodeOff + it.nextCoreImageSize, 256U);
+			uint32_t rsvd = (it.falconId == GA10B_FALCON_ID_PMU_NEXT_CORE) ? GA10B_PMU_NVRISCV_WPR_RSVD_BYTES : 0U;
+			uint32_t nextCursor = blDataOff + blDataSize + rsvd;
+			if (blDataOff < ucodeOff || nextCursor < blDataOff || nextCursor > outCapacity) {
+				return NNV_ERR_NO_MEMORY;
+			}
+			memset(outBuf + lsbOff, 0, nextCursor - lsbOff);
+
+			Ga10bLsfLsbHeaderV1 lsb{};
+			memcpy(lsb.signature, it.sigFw, GA10B_LSF_UCODE_DESC_WRAPPER_B);
+			memcpy(lsb.signature + 8U, &it.falconId, sizeof(it.falconId));
+			uint32_t binVersion = 0U;
+			memcpy(&binVersion, lsb.signature + 8U + 2168U, sizeof(binVersion));
+			lsb.ucodeOff   = ucodeOff;
+			lsb.ucodeSize  = ucodeSize;
+			lsb.dataSize   = dataSize;
+			lsb.blDataOff  = blDataOff;
+			lsb.blDataSize = blDataSize;
+			memcpy(outBuf + lsbOff, &lsb, sizeof(lsb));
+			memcpy(outBuf + ucodeOff, it.nextCoreImage, it.nextCoreImageSize);
+
+			Ga10bLsfWprHeader wh{};
+			wh.falconId       = it.falconId;
+			wh.lsbOffset      = lsbOff;
+			wh.bootstrapOwner = GA10B_FALCON_ID_GSPLITE;
+			wh.lazyBootstrap  = it.lazyBootstrap ? 1U : 0U;
+			wh.binVersion     = binVersion;
+			wh.status         = GA10B_LSF_IMAGE_STATUS_COPY;
+			memcpy(outBuf + i * sizeof(Ga10bLsfWprHeader), &wh, sizeof(wh));
+
+			cursor = nextCursor;
+			continue;
+		}
 		if (!it.blFw || it.blFwSize < sizeof(Ga10bCtxswBlDesc) ||
-		    !it.code || it.codeSize == 0U || !it.data || it.dataSize == 0U ||
-		    !it.sigFw || it.sigFwSize < GA10B_LSF_UCODE_DESC_WRAPPER_B) {
+		    !it.code || it.codeSize == 0U || !it.data || it.dataSize == 0U) {
 			return NNV_ERR_INVALID_ARG;
 		}
 		Ga10bCtxswBlDesc blDesc{};
@@ -1240,18 +1301,44 @@ static uint32_t buildScgTpcOrder(
 	return n;
 }
 
+static uint32_t getNonPesAwareTpc(const NvidiaMmioOps &mmio, uint32_t gpc, uint32_t tpc) {
+	// Exact `gv11b_gr_init_get_nonpes_aware_tpc` (`gr_init_gv11b_fusa.c:339-364`).
+	uint32_t gpcOff = gpc * GA10B_GR_GPC_STRIDE;
+	uint32_t pesMask[2] = {
+		mmio.read32(mmio.ctx, 0U, GA10B_GR_GPC0_GPM_PD_PES_TPC_ID_MASK(0U) + gpcOff) & 0xFFU,
+		mmio.read32(mmio.ctx, 0U, GA10B_GR_GPC0_GPM_PD_PES_TPC_ID_MASK(1U) + gpcOff) & 0xFFU,
+	};
+	if ((pesMask[0] | pesMask[1]) == 0U) {
+		pesMask[0] = 0x5U;
+		pesMask[1] = 0xAU;
+	}
+	uint32_t tpcNew = 0U;
+	uint32_t hitPes = 0U;
+	for (uint32_t pes = 0U; pes < 2U; ++pes) {
+		if ((pesMask[pes] & (1U << tpc)) != 0U) {
+			hitPes = pes;
+			break;
+		}
+		tpcNew += popcountU32(pesMask[pes]);
+	}
+	uint32_t priorMask = ((1U << tpc) - 1U) & pesMask[hitPes];
+	return tpcNew + popcountU32(priorMask);
+}
+
 static void programSmIdEarly(
 	const NvidiaMmioOps &mmio,
 	uint32_t numGpcs,
 	const ScgTpcSlot *order,
 	uint32_t count) {
-	// Pre-FECS `nvgpu_gr_init_sm_id_early_config` writes only `SM_CFG` and `GPM_PD_SM_ID`.
+	// Pre-FECS `nvgpu_gr_init_sm_id_early_config` writes only `SM_CFG` and `GPM_PD_SM_ID`
+	// using non-PES-aware physical TPC indices (`ga10b_gr_init_sm_id_numbering`).
 	(void)numGpcs;
 	for (uint32_t tpcId = 0U; tpcId < count; ++tpcId) {
-		uint32_t gpcOff = order[tpcId].gpc * GA10B_GR_GPC_STRIDE;
-		uint32_t t = order[tpcId].tpc;
-		mmio.write32(mmio.ctx, 0U, GA10B_GR_GPC0_TPC0_SM_CFG + gpcOff + t * GA10B_GR_TPC_IN_GPC_STRIDE, tpcId);
-		mmio.write32(mmio.ctx, 0U, GA10B_GR_GPC0_GPM_PD_SM_ID(t) + gpcOff, tpcId);
+		uint32_t gpc = order[tpcId].gpc;
+		uint32_t gpcOff = gpc * GA10B_GR_GPC_STRIDE;
+		uint32_t physTpc = getNonPesAwareTpc(mmio, gpc, order[tpcId].tpc);
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_GPC0_TPC0_SM_CFG + gpcOff + physTpc * GA10B_GR_TPC_IN_GPC_STRIDE, tpcId);
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_GPC0_GPM_PD_SM_ID(physTpc) + gpcOff, tpcId);
 	}
 }
 
@@ -1415,6 +1502,279 @@ static void programLivePesMask(const NvidiaMmioOps &mmio, uint32_t numGpcs) {
 	}
 }
 
+struct Ga10bGatingProdEntry {
+	uint32_t addr;
+	uint32_t prod;
+};
+
+// Exact `ga10b_slcg_gr[]` (53 entries) from `ga10b_gating_reglist.c:47-101`.
+static const Ga10bGatingProdEntry kGa10bSlcgGrProd[53] = {
+	{0x004041f4U, 0x00200000U}, {0x00409134U, 0x00000140U}, {0x00409894U, 0x00000000U},
+	{0x00406004U, 0x00000000U}, {0x00405864U, 0x00000000U}, {0x00405bf4U, 0x00000000U},
+	{0x004078c4U, 0x00000000U}, {0x00405910U, 0xfffffff0U}, {0x00408044U, 0x00000000U},
+	{0x00407004U, 0x00000002U}, {0x0041a134U, 0x00000140U}, {0x0041a894U, 0x00000000U},
+	{0x00418974U, 0x00000000U}, {0x00418e10U, 0xfffffffeU}, {0x0041889cU, 0x00000000U},
+	{0x0041949cU, 0x00000000U}, {0x00418504U, 0x00000000U}, {0x0041860cU, 0x00000000U},
+	{0x0041868cU, 0x00000000U}, {0x0041871cU, 0x00000000U}, {0x00418388U, 0x00000000U},
+	{0x0041882cU, 0x00000000U}, {0x00418bc0U, 0x00000000U}, {0x00418c74U, 0xffffff80U},
+	{0x00418cf4U, 0xfffffff0U}, {0x00418d74U, 0xffffffe0U}, {0x00418f10U, 0xffffffe0U},
+	{0x00419024U, 0x000001feU}, {0x00419d24U, 0x00000000U}, {0x0041986cU, 0x00000104U},
+	{0x00419c84U, 0x0003fffcU}, {0x00419c8cU, 0xff71f384U}, {0x00419c94U, 0x38f00340U},
+	{0x00419ca4U, 0x00003ffcU}, {0x00419cacU, 0x0001f800U}, {0x00419cb4U, 0x00001d00U},
+	{0x00419a44U, 0x00000008U}, {0x00419a4cU, 0x000001f8U}, {0x00419a54U, 0x0000003cU},
+	{0x00419a5cU, 0x0000000cU}, {0x00419a64U, 0x00000182U}, {0x00419a7cU, 0x0000003cU},
+	{0x00419a84U, 0x0000000cU}, {0x00419c74U, 0x0000001eU}, {0x0041be2cU, 0x04115fc0U},
+	{0x0041bfecU, 0xfffffff0U}, {0x0041bed4U, 0xfffffff8U}, {0x0041b81cU, 0x00000000U},
+	{0x0041b878U, 0x00000000U}, {0x0041b89cU, 0x00000000U}, {0x0041bc1cU, 0x00000000U},
+	{0x0041bc78U, 0x00000000U}, {0x0041bc9cU, 0x00000000U},
+};
+
+// Exact `ga10b_blcg_gr[]` (55 entries) from `ga10b_gating_reglist.c:223-279`.
+static const Ga10bGatingProdEntry kGa10bBlcgGrProd[55] = {
+	{0x004041f0U, 0x0000c646U}, {0x00409890U, 0x0000007fU}, {0x004098b0U, 0x0000007fU},
+	{0x00406000U, 0x0000c444U}, {0x00405860U, 0x0000c242U}, {0x00405bf0U, 0x0000c444U},
+	{0x004078c0U, 0x00004242U}, {0x0040590cU, 0x0000c444U}, {0x00408040U, 0x0000c444U},
+	{0x00407000U, 0x4000c242U}, {0x0041a890U, 0x0000427fU}, {0x0041a8b0U, 0x0000007fU},
+	{0x00418970U, 0x0000c242U}, {0x00418e0cU, 0x0000c444U}, {0x00418898U, 0x00004242U},
+	{0x00419498U, 0x00004242U}, {0x00418500U, 0x0000c244U}, {0x00418608U, 0x0000c242U},
+	{0x00418688U, 0x0000c242U}, {0x00418718U, 0x00000042U}, {0x00418828U, 0x00008444U},
+	{0x00418bbcU, 0x0000c242U}, {0x00418c70U, 0x0000c444U}, {0x00418cf0U, 0x0000c444U},
+	{0x00418d70U, 0x0000c444U}, {0x00418f0cU, 0x0000c444U}, {0x00419020U, 0x0000c242U},
+	{0x00419868U, 0x00008242U}, {0x00419c80U, 0x00004045U}, {0x00419c88U, 0x00004047U},
+	{0x00419c90U, 0x00004046U}, {0x00419c98U, 0x00000042U}, {0x00419ca0U, 0x00004047U},
+	{0x00419ca8U, 0x00000046U}, {0x00419cb0U, 0x00000045U}, {0x00419a40U, 0x00000242U},
+	{0x00419a48U, 0x00000242U}, {0x00419a50U, 0x00000242U}, {0x00419a58U, 0x00000242U},
+	{0x00419a60U, 0x00000244U}, {0x00419a68U, 0x00000242U}, {0x00419a78U, 0x00000242U},
+	{0x00419a80U, 0x00000242U}, {0x00419a70U, 0x00000545U}, {0x00419a88U, 0x00000545U},
+	{0x00419c70U, 0x0000c444U}, {0x0041be28U, 0x00008242U}, {0x0041bfe8U, 0x0000c444U},
+	{0x0041bed0U, 0x0000c444U}, {0x0041b818U, 0x0000c242U}, {0x0041b874U, 0x0000c242U},
+	{0x0041b898U, 0x0000c242U}, {0x0041bc18U, 0x0000c242U}, {0x0041bc74U, 0x0000c242U},
+	{0x0041bc98U, 0x0000c242U},
+};
+
+int HalGa10b::loadPmuClockGatingProd(const NvidiaMmioOps &mmio) const {
+	if (!mmio.write32) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	mmio.write32(mmio.ctx, 0U, 0x0010a134U, 0x00040140U);
+	mmio.write32(mmio.ctx, 0U, 0x0010aa74U, 0x00000400U);
+	mmio.write32(mmio.ctx, 0U, 0x0010ae74U, 0x00000000U);
+	mmio.write32(mmio.ctx, 0U, 0x0010aa70U, 0x00000045U);
+	return NNV_OK;
+}
+
+int HalGa10b::loadGrClockGatingProd(const NvidiaMmioOps &mmio) const {
+	if (!mmio.write32) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	for (const Ga10bGatingProdEntry &e : kGa10bSlcgGrProd) {
+		mmio.write32(mmio.ctx, 0U, e.addr, e.prod);
+	}
+	for (const Ga10bGatingProdEntry &e : kGa10bBlcgGrProd) {
+		mmio.write32(mmio.ctx, 0U, e.addr, e.prod);
+	}
+	return NNV_OK;
+}
+
+void HalGa10b::buildPmuBootParams(
+	Ga10bPmuBootParams *out,
+	uint64_t coreDumpPhys,
+	uint32_t coreDumpSize,
+	uint64_t superSurfaceGpuVa,
+	uint32_t superSurfaceBytes,
+	uint64_t pmuInstBlkPhys,
+	uint8_t *superSurfaceCpu) {
+	if (!out) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	out->bl.bootType = GA10B_PMU_BOOT_TYPE_NVRM;
+	out->bl.size     = static_cast<uint16_t>(sizeof(*out));
+	out->bl.version  = GA10B_PMU_BOOT_VERSION;
+	out->bl.pad      = 0U;
+
+	out->rtos.coreDumpPhys = coreDumpPhys;
+	out->rtos.coreDumpSize = coreDumpSize;
+	out->rtos.pad          = 0U;
+
+	uint64_t ssAddr = GA10B_PMU_AMAP_EXTMEM3_START + superSurfaceGpuVa;
+	out->cmdLineArgs.cpuFreqHz           = GA10B_PMU_CPU_FREQ_HZ;
+	out->cmdLineArgs.superSurface.lo     = static_cast<uint32_t>(ssAddr);
+	out->cmdLineArgs.superSurface.hi     = static_cast<uint32_t>(ssAddr >> 32U);
+	out->cmdLineArgs.superSurface.params = (superSurfaceBytes & 0x1FFFFFFFU) | GA10B_PMU_DMAIDX_VIRT_FLAG;
+	out->cmdLineArgs.flags               = 0U;
+	out->cmdLineArgs.ctxBindAddr         = ((static_cast<uint32_t>(pmuInstBlkPhys >> 12U)) & 0x0FFFFFFFU) | 0x60000000U;
+
+	if (superSurfaceCpu) {
+		uint32_t vaLo = static_cast<uint32_t>(superSurfaceGpuVa);
+		uint32_t vaHi = static_cast<uint32_t>(superSurfaceGpuVa >> 32U);
+		memcpy(superSurfaceCpu + GA10B_PMU_SS_HDR_ADDR_OFF, &vaLo, sizeof(vaLo));
+		memcpy(superSurfaceCpu + GA10B_PMU_SS_HDR_ADDR_OFF + 4U, &vaHi, sizeof(vaHi));
+	}
+}
+
+static bool pmuWaitPrivUnlocked(const NvidiaMmioOps &mmio, uint32_t maxPolls) {
+	for (uint32_t i = 0U; i < maxPolls; ++i) {
+		uint32_t hwcfg2 = mmio.read32(mmio.ctx, 0U, GA10B_PPWR_FALCON_BASE + GA10B_FALCON_HWCFG2);
+		if (((hwcfg2 >> 13U) & 0x1U) == 0U) {
+			return true;
+		}
+		if (mmio.delayUs) mmio.delayUs(mmio.ctx, 100U);
+	}
+	return false;
+}
+
+static int pmuWaitPtcbMsg(
+	const NvidiaMmioOps &mmio,
+	uint8_t *superSurfaceCpu,
+	uint32_t maxPolls,
+	bool expectInit,
+	uint8_t expectedSeqNumId,
+	uint32_t *statusOut) {
+	for (uint32_t i = 0U; i < maxPolls; ++i) {
+		if (!pmuWaitPrivUnlocked(mmio, 100U)) {
+			continue;
+		}
+		uint32_t irq = mmio.read32(mmio.ctx, 0U, GA10B_PPWR_FALCON_IRQSTAT);
+		if ((irq & GA10B_PPWR_FALCON_IRQSTAT_SWGEN0) != 0U) {
+			mmio.write32(mmio.ctx, 0U, GA10B_PPWR_FALCON_IRQSCLR, GA10B_PPWR_FALCON_IRQSTAT_SWGEN0);
+		}
+		if (!pmuWaitPrivUnlocked(mmio, 100U)) {
+			continue;
+		}
+		uint32_t msgHead = mmio.read32(mmio.ctx, 0U, GA10B_PPWR_PMU_MSGQ_HEAD);
+		uint32_t msgTail = mmio.read32(mmio.ctx, 0U, GA10B_PPWR_PMU_MSGQ_TAIL);
+		if (msgHead != msgTail) {
+			if (msgTail >= GA10B_PMU_FBQ_NUM_ELEMENTS) {
+				return NNV_ERR_HW_FAULT;
+			}
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			Ga10bPmuRpcHeader hdr{};
+			memcpy(&hdr,
+			       superSurfaceCpu + GA10B_PMU_SS_PTCB_MSGQ_OFF + msgTail * GA10B_PMU_FBQ_ELEMENT_BYTES,
+			       sizeof(hdr));
+			uint32_t nextTail = (msgTail + 1U) % GA10B_PMU_FBQ_NUM_ELEMENTS;
+			mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_MSGQ_TAIL, nextTail);
+			if (expectInit) {
+				if (hdr.unitId == GA10B_PMU_UNIT_INIT_DGPU && hdr.function == 0x00U) {
+					return NNV_OK;
+				}
+				continue;
+			}
+			if ((hdr.flags & GA10B_PMU_RPC_FLAG_RESPONSE) != 0U && hdr.seqNumId == expectedSeqNumId) {
+				if (statusOut) *statusOut = hdr.flcnStatus;
+				return (hdr.flcnStatus == 0U) ? NNV_OK : NNV_ERR_HW_FAULT;
+			}
+		}
+		if (mmio.delayUs) mmio.delayUs(mmio.ctx, 100U);
+	}
+	return NNV_ERR_TIMEOUT;
+}
+
+static int pmuSendPtcbCmd(
+	const NvidiaMmioOps &mmio,
+	uint8_t *superSurfaceCpu,
+	const void *rpcBytes,
+	uint32_t sendBytes) {
+	if (!pmuWaitPrivUnlocked(mmio, 1000U)) {
+		return NNV_ERR_TIMEOUT;
+	}
+	uint32_t cmdHead = mmio.read32(mmio.ctx, 0U, GA10B_PPWR_PMU_QUEUE_HEAD(0U));
+	if (cmdHead >= GA10B_PMU_FBQ_NUM_ELEMENTS) {
+		return NNV_ERR_HW_FAULT;
+	}
+	uint8_t *slot = superSurfaceCpu + GA10B_PMU_SS_PTCB_CMDQ_OFF + cmdHead * GA10B_PMU_FBQ_ELEMENT_BYTES;
+	memset(slot, 0, sendBytes);
+	memcpy(slot, rpcBytes, sendBytes);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	uint32_t nextHead = (cmdHead + 1U) % GA10B_PMU_FBQ_NUM_ELEMENTS;
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_QUEUE_HEAD(0U), nextHead);
+	return NNV_OK;
+}
+
+int HalGa10b::bootstrapLsPmuAndGrFalcons(
+	const NvidiaMmioOps &mmio,
+	uint64_t bootArgsPhys,
+	uint8_t *superSurfaceCpu,
+	uint32_t timeoutMs,
+	uint32_t *pmuBrOut,
+	uint32_t *lastRpcStatusOut) const {
+	if (!mmio.read32 || !mmio.write32 || !superSurfaceCpu || bootArgsPhys == 0ULL) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	uint32_t maxPolls = (timeoutMs == 0U ? 1000U : timeoutMs) * 10U;
+
+	(void)loadPmuClockGatingProd(mmio);
+
+	uint64_t mbAddr = GA10B_PMU_AMAP_EXTMEM2_START + bootArgsPhys;
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_FALCON_BASE + GA10B_FALCON_MAILBOX0, static_cast<uint32_t>(mbAddr));
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_FALCON_BASE + GA10B_FALCON_MAILBOX1, static_cast<uint32_t>(mbAddr >> 32U));
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_FALCON2_BASE + GA10B_PRISCV_CPUCTL, 0x1U);
+
+	uint32_t br = 0U;
+	bool bromOk = false;
+	for (uint32_t i = 0U; i < maxPolls; ++i) {
+		br = mmio.read32(mmio.ctx, 0U, GA10B_PPWR_FALCON2_BASE + GA10B_PRISCV_BR_RETCODE);
+		uint32_t res = br & 0x3U;
+		if (res == 3U) {
+			bromOk = true;
+			break;
+		}
+		if (res == 2U) {
+			if (pmuBrOut) *pmuBrOut = br;
+			return NNV_ERR_HW_FAULT;
+		}
+		if (mmio.delayUs) mmio.delayUs(mmio.ctx, 100U);
+	}
+	if (pmuBrOut) *pmuBrOut = br;
+	if (!bromOk) {
+		return NNV_ERR_TIMEOUT;
+	}
+	if (!pmuWaitPrivUnlocked(mmio, maxPolls)) {
+		return NNV_ERR_TIMEOUT;
+	}
+
+	int rc = pmuWaitPtcbMsg(mmio, superSurfaceCpu, maxPolls, true, 0U, lastRpcStatusOut);
+	if (rc != NNV_OK) {
+		return rc;
+	}
+
+	Ga10bPmuRpcAcrInitWprRegion initWpr{};
+	initWpr.hdr.flags    = 0U;
+	initWpr.hdr.unitId   = GA10B_PMU_UNIT_ACR;
+	initWpr.hdr.function = GA10B_PMU_RPC_ACR_INIT_WPR;
+	initWpr.hdr.seqNumId = 1U;
+	initWpr.hdr.taskId   = GA10B_PMU_RPC_TASK_ID_ACR;
+	initWpr.hdr.rpcSize  = 24U;
+	initWpr.wprRegionId  = 1U;
+	initWpr.wprOffset    = 0U;
+	rc = pmuSendPtcbCmd(mmio, superSurfaceCpu, &initWpr, 24U);
+	if (rc != NNV_OK) {
+		return rc;
+	}
+	if (mmio.delayUs) mmio.delayUs(mmio.ctx, 2000U);
+	rc = pmuWaitPtcbMsg(mmio, superSurfaceCpu, maxPolls, false, 1U, lastRpcStatusOut);
+	if (rc != NNV_OK) {
+		return rc;
+	}
+
+	Ga10bPmuRpcAcrBootstrapGrFalcons bootGr{};
+	bootGr.hdr.flags    = 0U;
+	bootGr.hdr.unitId   = GA10B_PMU_UNIT_ACR;
+	bootGr.hdr.function = GA10B_PMU_RPC_ACR_BOOT_GR;
+	bootGr.hdr.seqNumId = 2U;
+	bootGr.hdr.taskId   = GA10B_PMU_RPC_TASK_ID_ACR;
+	bootGr.hdr.rpcSize  = 36U;
+	bootGr.falconIdMask = (1U << GA10B_FALCON_ID_FECS) | (1U << GA10B_FALCON_ID_GPCCS);
+	bootGr.flags        = 0U;
+	rc = pmuSendPtcbCmd(mmio, superSurfaceCpu, &bootGr, 36U);
+	if (rc != NNV_OK) {
+		return rc;
+	}
+	if (mmio.delayUs) mmio.delayUs(mmio.ctx, 5000U);
+	return pmuWaitPtcbMsg(mmio, superSurfaceCpu, maxPolls, false, 2U, lastRpcStatusOut);
+}
+
 int HalGa10b::postAcrLtcAndFlushInit(const NvidiaMmioOps &mmio, uint64_t sysmemFlushPhys) const {
 	// Boot #14 regressed Stage 1 LCE2 when writing LTC_TSTG_SET_MGMT_3 / FB_NISO_FLUSH_SYSMEM_ADDR.
 	// Keep read-only no-op until GR0 is green.
@@ -1431,6 +1791,8 @@ int HalGa10b::prepareGrPreAcr(
 	if (!mmio.read32 || !mmio.write32) {
 		return NNV_ERR_INVALID_ARG;
 	}
+	// Match `gr.c:751` -> load GR SLCG/BLCG `.prod` tables before `gr_intr_en` / `gr_gpfifo_ctl`.
+	(void)loadGrClockGatingProd(mmio);
 	// Boot #13 sequence (`gr_init_prepare_hw_impl` before ACR); avoid GR_INTR_NOTIFY_CTRL write.
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_INTR_EN, 0x007901D3U);
 	uint32_t gpCtl = mmio.read32(mmio.ctx, 0U, GA10B_GR_GPFIFO_CTL);
@@ -1522,7 +1884,7 @@ int HalGa10b::buildAndSaveGoldenGrCtx(
 	(void)mmio.read32(mmio.ctx, 0U, GA10B_GR_FECS_CTXSW_RESET_CTL);
 	(void)mmio.read32(mmio.ctx, 0U, GA10B_GR_GPCCS_CTXSW_RESET_CTL);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_FECS_CTXSW_RESET_CTL, 0x00000110U);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCCS_CTXSW_RESET_CTL, 0x00000220U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCCS_CTXSW_RESET_CTL, 0x00000A20U); // preserve zcull_reset_disabled (0x800)
 	if (mmio.delayUs) mmio.delayUs(mmio.ctx, 20U);
 	(void)mmio.read32(mmio.ctx, 0U, GA10B_GR_FECS_CTXSW_RESET_CTL);
 	(void)mmio.read32(mmio.ctx, 0U, GA10B_GR_GPCCS_CTXSW_RESET_CTL);

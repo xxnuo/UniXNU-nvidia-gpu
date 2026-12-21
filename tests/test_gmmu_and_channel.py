@@ -651,6 +651,25 @@ static void testGr0GoldenCtxAndRouting() {
     assert(grMock.regs[GA10B_GR_GPCS_GPCCS_GPC_EXCEPTION_EN] == 0xFC0F6004U);
     assert(grMock.regs[GA10B_GR_GPCS_ROPS_ZROP_HWW_ESR] == 0xC0000000U);
     assert(grMock.regs[GA10B_GR_GPCS_ROPS_CROP_HWW_ESR] == 0xC0000000U);
+    assert(grMock.regs[0x00409134U] == 0x00000140U && grMock.regs[0x0041bc98U] == 0x0000c242U);
+    // Verify non-PES-aware TPC mapping with fallback {0x5, 0xA}:
+    // GPC0 phys [0,1,2,3] -> [7,3,5,1], GPC1 phys [0,1,2,3] -> [6,2,4,0].
+    assert(grMock.regs[GA10B_GR_GPC0_GPM_PD_SM_ID(0U)] == 7U);
+    assert(grMock.regs[GA10B_GR_GPC0_GPM_PD_SM_ID(1U)] == 3U);
+    assert(grMock.regs[GA10B_GR_GPC0_GPM_PD_SM_ID(2U)] == 5U);
+    assert(grMock.regs[GA10B_GR_GPC0_GPM_PD_SM_ID(3U)] == 1U);
+    assert(grMock.regs[GA10B_GR_GPC0_GPM_PD_SM_ID(0U) + GA10B_GR_GPC_STRIDE] == 6U);
+    assert(grMock.regs[GA10B_GR_GPC0_GPM_PD_SM_ID(1U) + GA10B_GR_GPC_STRIDE] == 2U);
+    assert(grMock.regs[GA10B_GR_GPC0_GPM_PD_SM_ID(2U) + GA10B_GR_GPC_STRIDE] == 4U);
+    assert(grMock.regs[GA10B_GR_GPC0_GPM_PD_SM_ID(3U) + GA10B_GR_GPC_STRIDE] == 0U);
+    assert(grMock.regs[GA10B_GR_GPC0_TPC0_SM_CFG + 0U * GA10B_GR_TPC_IN_GPC_STRIDE] == 7U);
+    assert(grMock.regs[GA10B_GR_GPC0_TPC0_SM_CFG + 1U * GA10B_GR_TPC_IN_GPC_STRIDE] == 3U);
+    assert(grMock.regs[GA10B_GR_GPC0_TPC0_SM_CFG + 2U * GA10B_GR_TPC_IN_GPC_STRIDE] == 5U);
+    assert(grMock.regs[GA10B_GR_GPC0_TPC0_SM_CFG + 3U * GA10B_GR_TPC_IN_GPC_STRIDE] == 1U);
+    assert(grMock.regs[GA10B_GR_GPC0_TPC0_SM_CFG + GA10B_GR_GPC_STRIDE + 0U * GA10B_GR_TPC_IN_GPC_STRIDE] == 6U);
+    assert(grMock.regs[GA10B_GR_GPC0_TPC0_SM_CFG + GA10B_GR_GPC_STRIDE + 1U * GA10B_GR_TPC_IN_GPC_STRIDE] == 2U);
+    assert(grMock.regs[GA10B_GR_GPC0_TPC0_SM_CFG + GA10B_GR_GPC_STRIDE + 2U * GA10B_GR_TPC_IN_GPC_STRIDE] == 4U);
+    assert(grMock.regs[GA10B_GR_GPC0_TPC0_SM_CFG + GA10B_GR_GPC_STRIDE + 3U * GA10B_GR_TPC_IN_GPC_STRIDE] == 0U);
     assert(grMock.regs.find(0x00400134U) == grMock.regs.end());
     assert(goldenSz == 0x20000U && zcullSz == 0x1000U);
     assert(grMock.regs[0x00402000U] == 0x48U && grMock.regs[0x0040200CU] == 0x51U);
@@ -666,6 +685,7 @@ static void testGr0GoldenCtxAndRouting() {
     gctx.goldenGrCtxVa = 0x100250000ULL;
     gctx.goldenGrCtxBytes = 0x20000U;
     assert(ga.buildAndSaveGoldenGrCtx(grMmio, net, gctx, nullptr) == NNV_OK);
+    assert(grMock.regs[GA10B_GR_GPCCS_CTXSW_RESET_CTL] == 0x00000A20U);
     assert(grMock.regs[0x00401000U] == 0xBBBB0001U);
     assert(grMock.regs[GA10B_GR_PIPE_BUNDLE_CONFIG] == 0U);
     assert(grMock.regs[GA10B_GR_MME_SHADOW_RAM_INDEX] == (0x80000000U | 0x0200U));
@@ -711,12 +731,168 @@ static void testGr0GoldenCtxAndRouting() {
     std::printf("[PASS] test_gr0_golden_ctx_and_routing\n");
 }
 
+static void testLsPmuNextCoreAndPtcb() {
+    HalGa10b ga;
+
+    // 1. 3-item [PMU_NEXT_CORE(13), GPCCS(3), FECS(2)] WPR blob layout.
+    Ga10bFalconNextCoreUcodeDesc nd{};
+    nd.version = 6U;
+    nd.bootloaderOffset = 0x7000U;
+    nd.bootloaderSize = 0x13f0U;
+    nd.bootloaderParamOffset = 0x83f0U;
+    nd.bootloaderParamSize = 0x10U;
+    nd.nextCoreElfOffset = 0x8400U;
+    nd.nextCoreElfSize = 0x21880U;
+    nd.isMonitorEnabled = 1U;
+    std::vector<uint8_t> pmuImg(0x2a000U, 0x33U);
+    std::vector<uint8_t> sig(GA10B_LSF_UCODE_DESC_WRAPPER_B, 0x00U);
+    uint32_t binVer = 0x42U;
+    std::memcpy(sig.data() + 8U + 2168U, &binVer, 4U);
+    std::vector<uint8_t> bl(272U, 0x44U);
+    uint32_t blDesc[4] = {0U, 256U, 0x3800U, 0x3800U};
+    std::memcpy(bl.data(), blDesc, sizeof(blDesc));
+    std::vector<uint8_t> code(512U, 0x55U);
+    std::vector<uint8_t> data(256U, 0x66U);
+
+    Ga10bNonSafetyLsfItem items[3]{};
+    items[0].falconId = GA10B_FALCON_ID_PMU_NEXT_CORE;
+    items[0].isPrivLoad = false;
+    items[0].lazyBootstrap = false;
+    items[0].sigFw = sig.data();
+    items[0].sigFwSize = static_cast<uint32_t>(sig.size());
+    items[0].isNextCore = true;
+    items[0].nextCoreDesc = reinterpret_cast<const uint8_t *>(&nd);
+    items[0].nextCoreDescSize = static_cast<uint32_t>(sizeof(nd));
+    items[0].nextCoreImage = pmuImg.data();
+    items[0].nextCoreImageSize = static_cast<uint32_t>(pmuImg.size());
+    items[1] = {GA10B_FALCON_ID_GPCCS, true, true, bl.data(), 272U, code.data(), 512U, data.data(), 256U, sig.data(), 2248U};
+    items[2] = {GA10B_FALCON_ID_FECS, false, true, bl.data(), 272U, code.data(), 512U, data.data(), 256U, sig.data(), 2248U};
+
+    std::vector<uint8_t> blob(512U * 1024U, 0U);
+    uint32_t blobSz = 0U;
+    assert(HalGa10b::buildNonSafetyLsfWprBlob(0x1049000000ULL, items, 3U, blob.data(), blob.size(), &blobSz) == NNV_OK);
+    Ga10bLsfWprHeader wh[4]{};
+    std::memcpy(wh, blob.data(), sizeof(wh));
+    assert(wh[0].falconId == 13U && wh[0].lazyBootstrap == 0U && wh[0].binVersion == 0x42U);
+    assert(wh[1].falconId == 3U  && wh[1].lazyBootstrap == 1U);
+    assert(wh[2].falconId == 2U  && wh[2].lazyBootstrap == 1U);
+    assert(wh[3].falconId == 0xFFFFFFFFU);
+    Ga10bLsfLsbHeaderV1 lsb0{};
+    std::memcpy(&lsb0, blob.data() + wh[0].lsbOffset, sizeof(lsb0));
+    uint32_t patchedFid = 0U;
+    std::memcpy(&patchedFid, lsb0.signature + 8U, 4U);
+    assert(patchedFid == 13U);
+    assert(lsb0.ucodeOff == 0x1000U);
+    assert(lsb0.ucodeSize == 0x8400U);
+    assert(lsb0.dataSize == 0x21c00U);
+    assert(lsb0.blDataOff == 0x2b000U && lsb0.blDataSize == 256U);
+    assert(lsb0.blCodeSize == 0U && lsb0.appCodeSize == 0U && lsb0.flags == 0U);
+    // Reserve 0x8000 bytes after PMU blData -> GPCCS LSB starts at 0x2b000 + 0x100 + 0x8000 = 0x33100.
+    assert(wh[1].lsbOffset == 0x33100U);
+    assert(blob[lsb0.ucodeOff] == 0x33U && blob[lsb0.ucodeOff + pmuImg.size() - 1U] == 0x33U);
+    assert(blobSz > wh[2].lsbOffset);
+
+    // 2. Ga10bPmuBootParams layout + super-surface header VA programming.
+    std::vector<uint8_t> ss(GA10B_PMU_SUPER_SURFACE_DMA_BYTES, 0U);
+    Ga10bPmuBootParams bp{};
+    HalGa10b::buildPmuBootParams(&bp, 0x90000000ULL, 8192U, GA10B_PMU_SUPER_SURFACE_VA,
+                                 GA10B_PMU_SUPER_SURFACE_BYTES, 0x80005000ULL, ss.data());
+    assert(bp.bl.bootType == 0x4E56524DU && bp.bl.size == 168U && bp.bl.version == 1U);
+    assert(bp.rtos.coreDumpPhys == 0x90000000ULL && bp.rtos.coreDumpSize == 8192U);
+    assert(bp.cmdLineArgs.cpuFreqHz == 204000000U);
+    assert(bp.cmdLineArgs.superSurface.lo == 0x00100000U);
+    assert(bp.cmdLineArgs.superSurface.hi == 0xA0000000U);
+    assert(bp.cmdLineArgs.superSurface.params == (GA10B_PMU_SUPER_SURFACE_BYTES | (1U << 29U)));
+    assert(bp.cmdLineArgs.ctxBindAddr == (0x00080005U | 0x60000000U));
+    uint32_t hdrVaLo = 0U, hdrVaHi = 0U;
+    std::memcpy(&hdrVaLo, ss.data() + GA10B_PMU_SS_HDR_ADDR_OFF, 4U);
+    std::memcpy(&hdrVaHi, ss.data() + GA10B_PMU_SS_HDR_ADDR_OFF + 4U, 4U);
+    assert(hdrVaLo == 0x00100000U && hdrVaHi == 0U);
+
+    // 3. Mock MMIO PTCB handshake: PMU_INIT -> ACR_INIT_WPR_REGION -> ACR_BOOTSTRAP_GR_FALCONS.
+    struct PmuMock {
+        uint8_t *ss = nullptr;
+        uint32_t cmdHead = 0U;
+        uint32_t msgHead = 1U;
+        uint32_t msgTail = 0U;
+        uint32_t irqStat = GA10B_PPWR_FALCON_IRQSTAT_SWGEN0;
+        uint32_t hwcfg2Toggle = 0U;
+        std::map<uint32_t, uint32_t> regs;
+        std::vector<uint32_t> sentFuncs;
+        static uint32_t rd(void *c, uint32_t, uint32_t off) {
+            auto *m = static_cast<PmuMock *>(c);
+            if (off == GA10B_PPWR_FALCON2_BASE + GA10B_PRISCV_BR_RETCODE) return 3U;
+            if (off == GA10B_PPWR_FALCON_BASE + GA10B_FALCON_HWCFG2) {
+                return ((m->hwcfg2Toggle++ % 3U) == 0U) ? (1U << 13U) : 0U;
+            }
+            if (off == GA10B_PPWR_FALCON_IRQSTAT) return m->irqStat;
+            if (off == GA10B_PPWR_PMU_MSGQ_HEAD) return m->msgHead;
+            if (off == GA10B_PPWR_PMU_MSGQ_TAIL) return m->msgTail;
+            if (off == GA10B_PPWR_PMU_QUEUE_HEAD(0U)) return m->cmdHead;
+            return m->regs[off];
+        }
+        static void wr(void *c, uint32_t, uint32_t off, uint32_t val) {
+            auto *m = static_cast<PmuMock *>(c);
+            m->regs[off] = val;
+            if (off == GA10B_PPWR_FALCON_IRQSCLR) m->irqStat &= ~val;
+            if (off == GA10B_PPWR_PMU_MSGQ_TAIL) m->msgTail = val;
+            if (off == GA10B_PPWR_PMU_QUEUE_HEAD(0U)) {
+                uint32_t slot = m->cmdHead;
+                m->cmdHead = val;
+                Ga10bPmuRpcHeader req{};
+                std::memcpy(&req, m->ss + GA10B_PMU_SS_PTCB_CMDQ_OFF + slot * GA10B_PMU_FBQ_ELEMENT_BYTES, sizeof(req));
+                assert(req.unitId == GA10B_PMU_UNIT_ACR && req.taskId == 0x19U);
+                m->sentFuncs.push_back(req.function);
+                if (req.function == GA10B_PMU_RPC_ACR_INIT_WPR) {
+                    Ga10bPmuRpcAcrInitWprRegion r{};
+                    std::memcpy(&r, m->ss + GA10B_PMU_SS_PTCB_CMDQ_OFF + slot * GA10B_PMU_FBQ_ELEMENT_BYTES, 24U);
+                    assert(req.rpcSize == 24U && r.wprRegionId == 1U && r.wprOffset == 0U);
+                } else if (req.function == GA10B_PMU_RPC_ACR_BOOT_GR) {
+                    Ga10bPmuRpcAcrBootstrapGrFalcons r{};
+                    std::memcpy(&r, m->ss + GA10B_PMU_SS_PTCB_CMDQ_OFF + slot * GA10B_PMU_FBQ_ELEMENT_BYTES, 36U);
+                    assert(req.rpcSize == 36U && r.falconIdMask == ((1U << 2U) | (1U << 3U)) && r.flags == 0U);
+                }
+                // Post an unrelated event first, then the real response to verify MSGQ drain loop.
+                Ga10bPmuRpcHeader noise{};
+                noise.unitId = 0x05U;
+                std::memcpy(m->ss + GA10B_PMU_SS_PTCB_MSGQ_OFF + m->msgHead * GA10B_PMU_FBQ_ELEMENT_BYTES, &noise, sizeof(noise));
+                m->msgHead = (m->msgHead + 1U) % GA10B_PMU_FBQ_NUM_ELEMENTS;
+                Ga10bPmuRpcHeader resp = req;
+                resp.flags = GA10B_PMU_RPC_FLAG_RESPONSE;
+                resp.flcnStatus = 0U;
+                std::memcpy(m->ss + GA10B_PMU_SS_PTCB_MSGQ_OFF + m->msgHead * GA10B_PMU_FBQ_ELEMENT_BYTES, &resp, sizeof(resp));
+                m->msgHead = (m->msgHead + 1U) % GA10B_PMU_FBQ_NUM_ELEMENTS;
+                m->irqStat |= GA10B_PPWR_FALCON_IRQSTAT_SWGEN0;
+            }
+        }
+    } pm;
+    pm.ss = ss.data();
+    // Seed PMU_INIT message in MSGQ[0] (offset 0x8800).
+    Ga10bPmuRpcHeader initMsg{};
+    initMsg.unitId = GA10B_PMU_UNIT_INIT_DGPU;
+    initMsg.function = 0x00U;
+    std::memcpy(ss.data() + GA10B_PMU_SS_PTCB_MSGQ_OFF, &initMsg, sizeof(initMsg));
+
+    NvidiaMmioOps pmMmio{&pm, PmuMock::rd, PmuMock::wr, MockMmio::delay};
+    uint32_t br = 0U, rpcSt = 0xFFU;
+    assert(ga.bootstrapLsPmuAndGrFalcons(pmMmio, 0x88001000ULL, ss.data(), 50U, &br, &rpcSt) == NNV_OK);
+    assert(br == 3U && rpcSt == 0U);
+    assert(pm.regs[0x0010a134U] == 0x00040140U && pm.regs[0x0010aa70U] == 0x00000045U);
+    assert(pm.regs[GA10B_PPWR_FALCON_BASE + GA10B_FALCON_MAILBOX0] == 0x88001000U);
+    assert(pm.regs[GA10B_PPWR_FALCON_BASE + GA10B_FALCON_MAILBOX1] == 0x80600000U);
+    assert(pm.regs[GA10B_PPWR_FALCON2_BASE + GA10B_PRISCV_CPUCTL] == 0x1U);
+    assert(pm.sentFuncs.size() == 2U && pm.sentFuncs[0] == 0x00U && pm.sentFuncs[1] == 0x03U);
+    assert(pm.msgTail == pm.msgHead && pm.irqStat == 0U);
+    std::printf("[PASS] test_ls_pmu_next_core_and_ptcb\n");
+}
+
 int main() {
     testGmmu5Level();
     testHalGa10bAndGspRm();
     testEndToEndClientAndChannel();
     testPhaseCPaths();
     testGr0GoldenCtxAndRouting();
+    testLsPmuNextCoreAndPtcb();
     std::printf("ALL UNIXNU-NVIDIA-GPU HOST TESTS PASSED\n");
     return 0;
 }

@@ -94,6 +94,17 @@ struct Ga10bXnuState {
 	IOBufferMemoryDescriptor *faultBufDesc = nullptr;
 	uint64_t faultBufPhys = 0ULL;
 
+	// Persistent LS-PMU runtime state (MUST stay allocated while LS-PMU RTOS runs).
+	NvidiaGmmu pmuGmmu;
+	uint64_t pmuInstBlkPhys = 0ULL;
+	void *pmuInstBlkCpu = nullptr;
+	uint64_t pmuSuperSurfacePhys = 0ULL;
+	void *pmuSuperSurfaceCpu = nullptr;
+	uint64_t pmuBootArgsPhys = 0ULL;
+	void *pmuBootArgsCpu = nullptr;
+	uint64_t pmuCoreDumpPhys = 0ULL;
+	void *pmuCoreDumpCpu = nullptr;
+
 	XnuAllocRec allocs[kMaxAllocRecs]{};
 
 	volatile uint32_t stallIrqCount = 0U;
@@ -560,6 +571,16 @@ static void logGrFalconDiag(const char *stage) {
 	logFalconTrace("fecs", stage, GA10B_GR_FECS_BASE);
 	logFalconTrace("gpccs0", stage, GA10B_GR_GPC0_GPCCS_BASE);
 	logFalconTrace("gpccs1", stage, GA10B_GR_GPC1_GPCCS_BASE);
+	NVLOG("NvidiaGpu: csb_plm[%s] fecs=(imem=0x%08x dmem=0x%08x irqtmr=0x%08x mthdctx=0x%08x) gpccs0=(imem=0x%08x dmem=0x%08x irqtmr=0x%08x mthdctx=0x%08x)\n",
+	      stage,
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_IMEM_PLM),
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_DMEM_PLM),
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_IRQTMR_PLM),
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_MTHDCTX_PLM),
+	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_BASE + GA10B_FALCON_IMEM_PLM),
+	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_BASE + GA10B_FALCON_DMEM_PLM),
+	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_BASE + GA10B_FALCON_IRQTMR_PLM),
+	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_BASE + GA10B_FALCON_MTHDCTX_PLM));
 }
 
 static bool initGr0GoldenContext(
@@ -984,30 +1005,43 @@ extern "C" void nvidia_gpu_probe(void) {
 		      netFull.swNonCtxLocalComputeCount, netFull.swNonCtxLocalGfxCount,
 		      netFull.swNonCtxGlobalComputeCount, netFull.swNonCtxGlobalGfxCount);
 		if (nrc == NNV_OK) {
-			Ga10bNonSafetyLsfItem items[2] = {
-				{GA10B_FALCON_ID_FECS, false, false, fw[3].data, fw[3].size,
-				 net.fecsCode, net.fecsCodeSize, net.fecsData, net.fecsDataSize,
-				 fw[4].data, fw[4].size},
-				{GA10B_FALCON_ID_GPCCS, true, false, fw[5].data, fw[5].size,
-				 net.gpccsCode, net.gpccsCodeSize, net.gpccsData, net.gpccsDataSize,
-				 fw[6].data, fw[6].size},
-			};
+			Ga10bNonSafetyLsfItem items[3]{};
+			items[0].falconId          = GA10B_FALCON_ID_PMU_NEXT_CORE;
+			items[0].isPrivLoad        = false;
+			items[0].lazyBootstrap     = false;
+			items[0].sigFw             = fw[13].data;
+			items[0].sigFwSize         = fw[13].size;
+			items[0].isNextCore        = true;
+			items[0].nextCoreDesc      = fw[7].data;
+			items[0].nextCoreDescSize  = fw[7].size;
+			items[0].nextCoreImage     = fw[8].data;
+			items[0].nextCoreImageSize = fw[8].size;
+
+			items[1] = {GA10B_FALCON_ID_GPCCS, true, true, fw[5].data, fw[5].size,
+			            net.gpccsCode, net.gpccsCodeSize, net.gpccsData, net.gpccsDataSize,
+			            fw[6].data, fw[6].size};
+			items[2] = {GA10B_FALCON_ID_FECS, false, true, fw[3].data, fw[3].size,
+			            net.fecsCode, net.fecsCodeSize, net.fecsData, net.fecsDataSize,
+			            fw[4].data, fw[4].size};
+
 			constexpr size_t kBlobCap = 1024U * 1024U;
-			uint64_t blobPhys = 0ULL, descPhys = 0ULL;
-			void *blobCpu = nullptr, *descCpu = nullptr;
+			uint64_t blobPhys = 0ULL, descPhys = 0ULL, lsPmuDescPhys = 0ULL;
+			void *blobCpu = nullptr, *descCpu = nullptr, *lsPmuDescCpu = nullptr;
 			if (allocDma(&gState, kBlobCap, 4096U, &blobPhys, &blobCpu) &&
-			    allocDma(&gState, 4096U, 4096U, &descPhys, &descCpu)) {
+			    allocDma(&gState, 4096U, 4096U, &descPhys, &descCpu) &&
+			    allocDma(&gState, 4096U, 4096U, &lsPmuDescPhys, &lsPmuDescCpu)) {
 				uint32_t blobSize = 0U;
 				int brc = HalGa10b::buildNonSafetyLsfWprBlob(
-					wprBase, items, 2U, static_cast<uint8_t *>(blobCpu), kBlobCap, &blobSize);
-				NVLOG("NvidiaGpu: LSF v1 blob rc=%d size=%u\n", brc, blobSize);
+					wprBase, items, 3U, static_cast<uint8_t *>(blobCpu), kBlobCap, &blobSize);
+				NVLOG("NvidiaGpu: LSF v1 blob (PMU+GPCCS+FECS) rc=%d size=%u\n", brc, blobSize);
 				if (brc == NNV_OK) {
+					memcpy(lsPmuDescCpu, fw[7].data, fw[7].size < 4096U ? fw[7].size : 4096U);
 					Ga10bFlcn2AcrDesc acrDesc{};
-					HalGa10b::buildFlcn2AcrDesc(&acrDesc, blobPhys, blobSize, 0ULL);
+					HalGa10b::buildFlcn2AcrDesc(&acrDesc, blobPhys, blobSize, lsPmuDescPhys);
 					memcpy(descCpu, &acrDesc, sizeof(acrDesc));
 					__asm__ volatile("dsb sy" ::: "memory");
 
-					// Match `nvgpu_init.c:975-978`: run `gr_init_prepare_hw_impl` (intr_en, gpfifo_ctl, sw_non_ctx_*) BEFORE ACR.
+					// Match `nvgpu_init.c:975-978`: run `gr_init_prepare_hw_impl` (cg, intr_en, gpfifo_ctl, sw_non_ctx_*) BEFORE ACR.
 					int prc = hal.prepareGrPreAcr(mmio, netFull);
 					NVLOG("NvidiaGpu: pre-ACR prepareGrPreAcr rc=%d pri_stat0=0x%08x\n",
 					      prc, mmioRead32(&gState, 0U, GA10B_PRI_RINGMASTER_INTR_STATUS0));
@@ -1035,11 +1069,55 @@ extern "C" void nvidia_gpu_probe(void) {
 						      mmioRead32(&gState, 0U, GA10B_LTC_TSTG_SET_MGMT_3),
 						      mmioRead32(&gState, 0U, GA10B_FB_NISO_FLUSH_SYSMEM_ADDR));
 						logPriErrorState("post_acr");
-						(void)initGr0GoldenContext(mmio, netFull, prc == NNV_OK);
+
+						// Allocate persistent LS-PMU VM + super-surface + boot args + core dump (do NOT free).
+						GmmuMapAttrs pmuAttrs{};
+						pmuAttrs.coherent = true;
+						bool pmuReady =
+							gState.pmuGmmu.init(ptAlloc, true, GA10B_PMU_VA_START, GA10B_PMU_VA_END) &&
+							allocDma(&gState, NNV_RAMIN_SIZE_B, 4096U, &gState.pmuInstBlkPhys, &gState.pmuInstBlkCpu) &&
+							allocDma(&gState, GA10B_PMU_SUPER_SURFACE_DMA_BYTES, 4096U, &gState.pmuSuperSurfacePhys, &gState.pmuSuperSurfaceCpu) &&
+							allocDma(&gState, 4096U, 4096U, &gState.pmuBootArgsPhys, &gState.pmuBootArgsCpu) &&
+							allocDma(&gState, GA10B_PMU_CORE_DUMP_BYTES, 4096U, &gState.pmuCoreDumpPhys, &gState.pmuCoreDumpCpu) &&
+							gState.pmuGmmu.mapRange(GA10B_PMU_SUPER_SURFACE_VA, gState.pmuSuperSurfacePhys,
+							                        GA10B_PMU_SUPER_SURFACE_DMA_BYTES, NNV_PAGE_SIZE_4K, pmuAttrs) == NNV_OK;
+						if (!pmuReady) {
+							NVLOG("NvidiaGpu: LS-PMU DMA/GMMU setup failed\n");
+						} else {
+							gState.pmuGmmu.encodeRaminPdb(static_cast<uint32_t *>(gState.pmuInstBlkCpu));
+							(void)hal.invalidateMmuTlb(mmio, gState.pmuGmmu.rootPdbPhys());
+							Ga10bPmuBootParams bootParams{};
+							HalGa10b::buildPmuBootParams(
+								&bootParams,
+								gState.pmuCoreDumpPhys, GA10B_PMU_CORE_DUMP_BYTES,
+								GA10B_PMU_SUPER_SURFACE_VA, GA10B_PMU_SUPER_SURFACE_BYTES,
+								gState.pmuInstBlkPhys,
+								static_cast<uint8_t *>(gState.pmuSuperSurfaceCpu));
+							memcpy(gState.pmuBootArgsCpu, &bootParams, sizeof(bootParams));
+							__asm__ volatile("dsb sy" ::: "memory");
+
+							uint32_t pmuBr = 0U, rpcStatus = 0U;
+							int pmurc = hal.bootstrapLsPmuAndGrFalcons(
+								mmio, gState.pmuBootArgsPhys,
+								static_cast<uint8_t *>(gState.pmuSuperSurfaceCpu),
+								1000U, &pmuBr, &rpcStatus);
+							NVLOG("NvidiaGpu: LS-PMU bootstrap rc=%d pmuBr=0x%08x rpcStatus=0x%08x cpuctl=0x%08x bar0_err=0x%08x\n",
+							      pmurc, pmuBr, rpcStatus,
+							      mmioRead32(&gState, 0U, GA10B_PPWR_FALCON2_BASE + GA10B_PRISCV_CPUCTL),
+							      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_BAR0_ERR_STATUS));
+							if (pmurc == NNV_OK) {
+								(void)initGr0GoldenContext(mmio, netFull, prc == NNV_OK);
+							}
+						}
 					}
 				}
+				freeDma(&gState, lsPmuDescPhys, lsPmuDescCpu, 4096U);
 				freeDma(&gState, descPhys, descCpu, 4096U);
 				freeDma(&gState, blobPhys, blobCpu, kBlobCap);
+			} else {
+				if (lsPmuDescCpu) freeDma(&gState, lsPmuDescPhys, lsPmuDescCpu, 4096U);
+				if (descCpu) freeDma(&gState, descPhys, descCpu, 4096U);
+				if (blobCpu) freeDma(&gState, blobPhys, blobCpu, kBlobCap);
 			}
 		}
 	}

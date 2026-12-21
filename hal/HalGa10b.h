@@ -61,6 +61,18 @@ constexpr uint32_t GA10B_CE_LCE_INTR_EN(uint32_t i)          { return 0x0010440c
 constexpr uint32_t GA10B_CE_INTR_STATUS(uint32_t i)          { return 0x00104410U + i * 128U; }
 constexpr uint32_t GA10B_CE_LCE_INTR_NOTIFY_CTRL(uint32_t i) { return 0x00104424U + i * 128U; }
 constexpr uint32_t GA10B_CE_LCE_INTR_CTRL(uint32_t i)        { return 0x0010442cU + i * 128U; }
+constexpr uint32_t GA10B_PPWR_FALCON_BASE           = 0x0010a000U;
+constexpr uint32_t GA10B_PPWR_FALCON_IRQSCLR        = 0x0010a004U;
+constexpr uint32_t GA10B_PPWR_FALCON_IRQSTAT        = 0x0010a008U;
+constexpr uint32_t GA10B_PPWR_FALCON_IRQSTAT_SWGEN0 = 0x00000040U;
+constexpr uint32_t GA10B_PPWR_FALCON_ENGINE         = 0x0010a3c0U;
+constexpr uint32_t GA10B_PPWR_PMU_NEW_INSTBLK       = 0x0010a480U;
+constexpr uint32_t GA10B_PPWR_PMU_MSGQ_HEAD         = 0x0010a4c8U;
+constexpr uint32_t GA10B_PPWR_PMU_MSGQ_TAIL         = 0x0010a4ccU;
+constexpr uint32_t GA10B_PPWR_PMU_BAR0_ERR_STATUS   = 0x0010a7b0U;
+constexpr uint32_t GA10B_PPWR_PMU_QUEUE_HEAD(uint32_t i) { return 0x0010a800U + i * 4U; }
+constexpr uint32_t GA10B_PPWR_PMU_QUEUE_TAIL(uint32_t i) { return 0x0010a820U + i * 4U; }
+constexpr uint32_t GA10B_PPWR_FALCON2_BASE          = 0x0010b000U;
 constexpr uint32_t GA10B_PGSP_FALCON_BASE           = 0x00110000U;
 constexpr uint32_t GA10B_PGSP_FALCON_ENGINE         = 0x001103c0U;
 constexpr uint32_t GA10B_PGSP_FBIF_TRANSCFG(uint32_t i) { return 0x00110600U + i * 4U; }
@@ -248,8 +260,12 @@ constexpr uint32_t GA10B_GR_GPC1_GPCCS_BASE         = 0x0050a000U;
 constexpr uint32_t GA10B_FALCON_IMEMC(uint32_t p)   { return 0x00000180U + p * 16U; }
 constexpr uint32_t GA10B_FALCON_IMEMD(uint32_t p)   { return 0x00000184U + p * 16U; }
 constexpr uint32_t GA10B_FALCON_IMEMT(uint32_t p)   { return 0x00000188U + p * 16U; }
+constexpr uint32_t GA10B_FALCON_IMEM_PLM            = 0x00000190U;
 constexpr uint32_t GA10B_FALCON_DMEMC(uint32_t p)   { return 0x000001c0U + p * 8U; }
 constexpr uint32_t GA10B_FALCON_DMEMD(uint32_t p)   { return 0x000001c4U + p * 8U; }
+constexpr uint32_t GA10B_FALCON_DMEM_PLM            = 0x000001f4U;
+constexpr uint32_t GA10B_FALCON_IRQTMR_PLM          = 0x00000290U;
+constexpr uint32_t GA10B_FALCON_MTHDCTX_PLM         = 0x00000294U;
 
 // PRISCV offsets relative to falcon/GSP base (`hw_priscv_ga10b.h`).
 constexpr uint32_t GA10B_PRISCV_BOOT_VEC_LO         = 0x00000380U;
@@ -515,6 +531,121 @@ struct Ga10bGrGlobalCtx {
 	uint32_t goldenGrCtxBytes;
 };
 
+// LS-PMU NVRISCV and PTCB Super-Surface constants & structs (`nv-tegra/drivers/linux-nvgpu`).
+constexpr uint32_t GA10B_PMU_NVRISCV_WPR_RSVD_BYTES = 0x00008000U;
+constexpr uint64_t GA10B_PMU_AMAP_EXTMEM2_START     = 0x8060000000000000ULL;
+constexpr uint64_t GA10B_PMU_AMAP_EXTMEM3_START     = 0xA000000000000000ULL;
+constexpr uint64_t GA10B_PMU_VA_START               = 0x0000000000010000ULL;
+constexpr uint64_t GA10B_PMU_VA_END                 = 0x0000000020000000ULL;
+constexpr uint64_t GA10B_PMU_SUPER_SURFACE_VA       = 0x0000000000100000ULL;
+constexpr uint32_t GA10B_PMU_SUPER_SURFACE_BYTES    = 1050112U; // 0x100600U
+constexpr uint32_t GA10B_PMU_SUPER_SURFACE_DMA_BYTES = 0x00101000U;
+constexpr uint32_t GA10B_PMU_SS_PTCB_CMDQ_OFF       = 0x00000800U; // fbq.cmd_queues.queue[0]
+constexpr uint32_t GA10B_PMU_SS_PTCB_MSGQ_OFF       = 0x00008800U; // fbq.cmd_queues.queue[1]
+constexpr uint32_t GA10B_PMU_SS_HDR_ADDR_OFF        = 0x00010C00U; // hdr.data.address.lo
+constexpr uint32_t GA10B_PMU_FBQ_NUM_ELEMENTS       = 16U;
+constexpr uint32_t GA10B_PMU_FBQ_ELEMENT_BYTES      = 2048U;
+constexpr uint32_t GA10B_PMU_CORE_DUMP_BYTES        = 8192U;
+constexpr uint32_t GA10B_PMU_BOOT_TYPE_NVRM         = 0x4E56524DU; // 'NVRM'
+constexpr uint32_t GA10B_PMU_BOOT_VERSION           = 1U;
+constexpr uint32_t GA10B_PMU_CPU_FREQ_HZ            = 204000000U;
+constexpr uint32_t GA10B_PMU_DMAIDX_VIRT_FLAG       = (1U << 29U);
+constexpr uint32_t GA10B_PMU_UNIT_ACR               = 0x0AU;
+constexpr uint32_t GA10B_PMU_UNIT_INIT_DGPU         = 0x0FU;
+constexpr uint32_t GA10B_PMU_RPC_ACR_INIT_WPR       = 0x00U;
+constexpr uint32_t GA10B_PMU_RPC_ACR_BOOT_GR        = 0x03U;
+constexpr uint32_t GA10B_PMU_RPC_TASK_ID_ACR        = 0x19U;
+constexpr uint32_t GA10B_PMU_RPC_FLAG_RESPONSE      = 0x04U;
+
+struct Ga10bFalconNextCoreUcodeDesc {
+	uint32_t version;
+	uint32_t bootloaderOffset;
+	uint32_t bootloaderSize;
+	uint32_t bootloaderParamOffset;
+	uint32_t bootloaderParamSize;
+	uint32_t nextCoreElfOffset;
+	uint32_t nextCoreElfSize;
+	uint32_t appVersion;
+	uint32_t manifestOffset;
+	uint32_t manifestSize;
+	uint32_t monitorDataOffset;
+	uint32_t monitorDataSize;
+	uint32_t monitorCodeOffset;
+	uint32_t monitorCodeSize;
+	uint8_t isMonitorEnabled;
+	uint8_t pad[3];
+};
+static_assert(sizeof(Ga10bFalconNextCoreUcodeDesc) == 60, "falcon_next_core_ucode_desc must be 60 bytes");
+
+struct Ga10bFlcnMemDescV0 {
+	uint32_t lo;
+	uint32_t hi;
+	uint32_t params;
+};
+static_assert(sizeof(Ga10bFlcnMemDescV0) == 12, "flcn_mem_desc_v0 must be 12 bytes");
+
+struct Ga10bPmuBootParams {
+	struct {
+		uint32_t bootType;
+		uint16_t size;
+		uint8_t version;
+		uint8_t pad;
+	} bl;
+	struct {
+		uint64_t coreDumpPhys;
+		uint32_t coreDumpSize;
+		uint32_t pad;
+	} rtos;
+	uint32_t dummy[24];
+	struct {
+		uint32_t cpuFreqHz;
+		Ga10bFlcnMemDescV0 gc6Ctx;
+		Ga10bFlcnMemDescV0 gc6BsodCtx;
+		Ga10bFlcnMemDescV0 superSurface;
+		uint32_t flags;
+		uint32_t ctxBindAddr;
+	} cmdLineArgs;
+};
+static_assert(sizeof(Ga10bPmuBootParams) == 168, "nv_pmu_boot_params must be 168 bytes");
+static_assert(offsetof(Ga10bPmuBootParams, rtos) == 8, "rtos offset must be 8");
+static_assert(offsetof(Ga10bPmuBootParams, dummy) == 24, "dummy offset must be 24");
+static_assert(offsetof(Ga10bPmuBootParams, cmdLineArgs) == 120, "cmdLineArgs offset must be 120");
+static_assert(offsetof(Ga10bPmuBootParams, cmdLineArgs.superSurface) == 148, "superSurface offset must be 148");
+static_assert(offsetof(Ga10bPmuBootParams, cmdLineArgs.ctxBindAddr) == 164, "ctxBindAddr offset must be 164");
+
+struct Ga10bPmuRpcHeader {
+	uint8_t flags;
+	uint8_t unitId;
+	uint8_t function;
+	uint8_t seqNumId;
+	uint8_t taskId;
+	uint8_t flcnStatus;
+	uint16_t rpcSize;
+	uint16_t seqNumber;
+	uint16_t checkSum;
+	uint32_t execPmuNs;
+};
+static_assert(sizeof(Ga10bPmuRpcHeader) == 16, "nv_pmu_rpc_header must be 16 bytes");
+
+struct Ga10bPmuRpcAcrInitWprRegion {
+	Ga10bPmuRpcHeader hdr;
+	uint32_t wprRegionId;
+	uint32_t wprOffset;
+	uint32_t scratch;
+};
+static_assert(sizeof(Ga10bPmuRpcAcrInitWprRegion) == 28, "acr_init_wpr_region must be 28 bytes");
+
+struct Ga10bPmuRpcAcrBootstrapGrFalcons {
+	Ga10bPmuRpcHeader hdr;
+	uint32_t falconIdMask;
+	uint32_t flags;
+	uint32_t falconVaMask;
+	uint32_t wprBaseVirtLo;
+	uint32_t wprBaseVirtHi;
+	uint32_t scratch;
+};
+static_assert(sizeof(Ga10bPmuRpcAcrBootstrapGrFalcons) == 40, "acr_bootstrap_gr_falcons must be 40 bytes");
+
 struct Ga10bNonSafetyLsfItem {
 	uint32_t falconId;
 	bool isPrivLoad;
@@ -527,6 +658,11 @@ struct Ga10bNonSafetyLsfItem {
 	uint32_t dataSize;
 	const uint8_t *sigFw;     // *_pkc_sig_encrypt.bin (2248B lsf_ucode_desc_wrapper)
 	uint32_t sigFwSize;
+	bool isNextCore = false;
+	const uint8_t *nextCoreDesc = nullptr;
+	uint32_t nextCoreDescSize = 0U;
+	const uint8_t *nextCoreImage = nullptr;
+	uint32_t nextCoreImageSize = 0U;
 };
 
 // Tegra234 BPMP power-domain, reset, and clock IDs (`TegraBpmp.h`).
@@ -653,7 +789,30 @@ public:
 	// Post-ACR LTC mgmt3 (`ltc_ga10b_fusa.c:79-95`) and FB sysmem flush page (`fb_gm20b_fusa.c:48`).
 	int postAcrLtcAndFlushInit(const NvidiaMmioOps &mmio, uint64_t sysmemFlushPhys) const;
 
-	// Pre-ACR GR0 preparation matching `nvgpu_init.c:975` (`gr_intr_en`, `gr_gpfifo_ctl`, `sw_non_ctx_*`).
+	// Program GA10B PMU/GR SLCG & BLCG `.prod` registers (`ga10b_gating_reglist.c`).
+	int loadPmuClockGatingProd(const NvidiaMmioOps &mmio) const;
+	int loadGrClockGatingProd(const NvidiaMmioOps &mmio) const;
+
+	// Populate NVRISCV LS-PMU boot parameters and super-surface header VA.
+	static void buildPmuBootParams(
+		Ga10bPmuBootParams *out,
+		uint64_t coreDumpPhys,
+		uint32_t coreDumpSize,
+		uint64_t superSurfaceGpuVa,
+		uint32_t superSurfaceBytes,
+		uint64_t pmuInstBlkPhys,
+		uint8_t *superSurfaceCpu);
+
+	// Boot LS-PMU NVRISCV and send PTCB ACR_INIT_WPR_REGION + ACR_BOOTSTRAP_GR_FALCONS RPCs.
+	int bootstrapLsPmuAndGrFalcons(
+		const NvidiaMmioOps &mmio,
+		uint64_t bootArgsPhys,
+		uint8_t *superSurfaceCpu,
+		uint32_t timeoutMs,
+		uint32_t *pmuBrOut = nullptr,
+		uint32_t *lastRpcStatusOut = nullptr) const;
+
+	// Pre-ACR GR0 preparation matching `nvgpu_init.c:975` (`gr_cg`, `gr_intr_en`, `gr_gpfifo_ctl`, `sw_non_ctx_*`).
 	int prepareGrPreAcr(
 		const NvidiaMmioOps &mmio,
 		const Ga10bNetlistRegions &net) const;
