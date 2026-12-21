@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Wire ABI between macOS userspace Metal plugin (NativeMetal) and
+// UniXNU-nvidia-gpu IOAccelerator kernel driver.
+//
+// Invariant: every MIG-marshaled request/response payload fits within 4080 bytes
+// so IOMethod dispatch never spills out of inline MIG descriptor buffers.
+
+#ifndef UNIXNU_NATIVE_NVIDIA_ABI_H
+#define UNIXNU_NATIVE_NVIDIA_ABI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define NATIVE_NV_ABI_VERSION           1U
+#define NATIVE_NV_MIG_MAX_BYTES         4080U
+#define NATIVE_NV_MAX_GPFIFO_BATCH      128U
+#define NATIVE_NV_MAX_MAP_PAGES         256U
+#define NATIVE_NV_FENCE_SLOTS           64U
+
+// Hardware chip IDs matching NativeMetal `air_to_nir_cabi.h` and `pushbuf-nvidia`.
+#define NATIVE_NV_CHIP_GA10B            0x0000017bU
+#define NATIVE_NV_CHIP_GB10B_SM100      0x000001abU
+#define NATIVE_NV_CHIP_GB10B_SM120      0x000001b0U
+
+// IOConnect selector numbers for NvidiaClient / NvidiaAccelerator.
+enum NativeNvidiaSelector {
+	NNV_SEL_QUERY_CAPS        = 0,
+	NNV_SEL_ALLOC_BO          = 1,
+	NNV_SEL_FREE_BO           = 2,
+	NNV_SEL_MAP_BO            = 3,
+	NNV_SEL_UNMAP_BO          = 4,
+	NNV_SEL_CREATE_CHANNEL    = 5,
+	NNV_SEL_DESTROY_CHANNEL   = 6,
+	NNV_SEL_SUBMIT_GPFIFO     = 7,
+	NNV_SEL_WAIT_FENCE        = 8,
+	NNV_SEL_MAX
+};
+
+// Error codes returned in response status (0 == OK).
+enum NativeNvidiaStatus {
+	NNV_OK                    = 0,
+	NNV_ERR_INVALID_ARG       = -1,
+	NNV_ERR_NO_MEMORY         = -2,
+	NNV_ERR_NOT_FOUND         = -3,
+	NNV_ERR_BUSY              = -4,
+	NNV_ERR_TIMEOUT           = -5,
+	NNV_ERR_HW_FAULT          = -6,
+	NNV_ERR_VERSION_MISMATCH  = -7,
+	NNV_ERR_UNSUPPORTED       = -8,
+};
+
+// Memory flags for BO allocation & GMMU mapping.
+#define NNV_MEM_FLAG_COHERENT     (1U << 0)
+#define NNV_MEM_FLAG_READ_ONLY    (1U << 1)
+#define NNV_MEM_FLAG_BIG_PAGE_64K (1U << 2)
+#define NNV_MEM_FLAG_VOLATILE     (1U << 3)
+#define NNV_MEM_FLAG_PRIVILEGED   (1U << 4)
+#define NNV_MEM_FLAG_USER_VISIBLE (1U << 5)
+
+// Page size selectors matching Ampere/Blackwell GMMU.
+#define NNV_PAGE_SIZE_4K          4096U
+#define NNV_PAGE_SIZE_16K_XNU     16384U
+#define NNV_PAGE_SIZE_64K         65536U
+#define NNV_PAGE_SIZE_2M          (2U * 1024U * 1024U)
+
+// Common request header (16 bytes).
+typedef struct NativeNvidiaHeader {
+	uint32_t abiVersion;
+	uint32_t selector;
+	uint32_t structSize;
+	uint32_t flags;
+} NativeNvidiaHeader;
+
+// Device capability query response (72 bytes).
+typedef struct NativeNvidiaCaps {
+	uint32_t abiVersion;
+	uint32_t chipId;
+	uint32_t smVersion;
+	uint32_t ioCoherent;
+	uint32_t classGpfifo;
+	uint32_t class3d;
+	uint32_t classCompute;
+	uint32_t classCopy;
+	uint32_t qmdSizeBytes;
+	uint32_t sphSizeBytes;
+	uint32_t numGpc;
+	uint32_t numTpcPerGpc;
+	uint32_t pageTableLevels;
+	uint32_t bigPageSize;
+	uint64_t vaRangeStart;
+	uint64_t vaRangeEnd;
+} NativeNvidiaCaps;
+
+// BO allocation request / response.
+typedef struct NativeNvidiaAllocBoReq {
+	NativeNvidiaHeader hdr;
+	uint64_t sizeBytes;
+	uint32_t memFlags;
+	uint32_t alignBytes;
+} NativeNvidiaAllocBoReq;
+
+typedef struct NativeNvidiaAllocBoResp {
+	int32_t  status;
+	uint32_t boHandle;
+	uint64_t allocatedBytes;
+	uint64_t physAddrHint;
+} NativeNvidiaAllocBoResp;
+
+typedef struct NativeNvidiaFreeBoReq {
+	NativeNvidiaHeader hdr;
+	uint32_t boHandle;
+	uint32_t reserved;
+} NativeNvidiaFreeBoReq;
+
+// GMMU map / unmap request / response.
+typedef struct NativeNvidiaMapBoReq {
+	NativeNvidiaHeader hdr;
+	uint32_t boHandle;
+	uint32_t pageSizeBytes;
+	uint64_t requestedGpuVa; // 0 = auto-allocate
+	uint64_t offsetBytes;
+	uint64_t lengthBytes;
+	uint32_t mapFlags;
+	uint32_t reserved;
+} NativeNvidiaMapBoReq;
+
+typedef struct NativeNvidiaMapBoResp {
+	int32_t  status;
+	uint32_t reserved;
+	uint64_t gpuVa;
+	uint64_t mappedBytes;
+} NativeNvidiaMapBoResp;
+
+typedef struct NativeNvidiaUnmapBoReq {
+	NativeNvidiaHeader hdr;
+	uint64_t gpuVa;
+	uint64_t lengthBytes;
+} NativeNvidiaUnmapBoReq;
+
+// Channel creation / destruction.
+typedef struct NativeNvidiaCreateChannelReq {
+	NativeNvidiaHeader hdr;
+	uint32_t engineClass;
+	uint32_t gpfifoEntries;
+	uint32_t fenceSlot;
+	uint32_t reserved;
+} NativeNvidiaCreateChannelReq;
+
+typedef struct NativeNvidiaCreateChannelResp {
+	int32_t  status;
+	uint32_t channelHandle;
+	uint32_t hwChannelId;
+	uint32_t fenceSlot;
+	uint64_t gpfifoGpuVa;
+	uint64_t userdGpuVa;
+} NativeNvidiaCreateChannelResp;
+
+typedef struct NativeNvidiaDestroyChannelReq {
+	NativeNvidiaHeader hdr;
+	uint32_t channelHandle;
+	uint32_t reserved;
+} NativeNvidiaDestroyChannelReq;
+
+// GPFIFO batch entry (matches hardware GP_ENTRY0/GP_ENTRY1, 8 bytes).
+typedef struct NativeNvidiaGpfifoEntry {
+	uint32_t entry0;
+	uint32_t entry1;
+} NativeNvidiaGpfifoEntry;
+
+// GPFIFO submit request (header + meta + up to 128 entries = 1072 bytes <= 4080B).
+typedef struct NativeNvidiaSubmitReq {
+	NativeNvidiaHeader hdr;
+	uint32_t channelHandle;
+	uint32_t entryCount;
+	uint64_t fenceValue;
+	uint32_t submitFlags;
+	uint32_t reserved;
+	NativeNvidiaGpfifoEntry entries[NATIVE_NV_MAX_GPFIFO_BATCH];
+} NativeNvidiaSubmitReq;
+
+typedef struct NativeNvidiaSubmitResp {
+	int32_t  status;
+	uint32_t gpPut;
+	uint64_t submittedFence;
+} NativeNvidiaSubmitResp;
+
+typedef struct NativeNvidiaWaitFenceReq {
+	NativeNvidiaHeader hdr;
+	uint32_t fenceSlot;
+	uint32_t timeoutMs;
+	uint64_t targetValue;
+} NativeNvidiaWaitFenceReq;
+
+typedef struct NativeNvidiaWaitFenceResp {
+	int32_t  status;
+	uint32_t reserved;
+	uint64_t completedValue;
+} NativeNvidiaWaitFenceResp;
+
+// Read-only shared fence page mapped into userspace clients (exact 4096 bytes).
+typedef struct NativeNvidiaFencePage {
+	volatile uint32_t magic;        // 'NVFN' = 0x4E46564E
+	volatile uint32_t abiVersion;
+	volatile uint32_t faultCount;
+	volatile uint32_t lastFaultCode;
+	volatile uint64_t lastFaultVa;
+	volatile uint64_t reserved[5];
+	volatile uint64_t completed[NATIVE_NV_FENCE_SLOTS];
+	volatile uint64_t timestamps[NATIVE_NV_FENCE_SLOTS];
+	uint8_t pad[4096 - 64 - (NATIVE_NV_FENCE_SLOTS * 16)];
+} NativeNvidiaFencePage;
+
+#define NATIVE_NV_FENCE_MAGIC           0x4E46564EU
+
+#ifdef __cplusplus
+static_assert(sizeof(NativeNvidiaHeader) == 16, "header size");
+static_assert(sizeof(NativeNvidiaCaps) == 72, "caps size");
+static_assert(sizeof(NativeNvidiaAllocBoReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
+static_assert(sizeof(NativeNvidiaMapBoReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
+static_assert(sizeof(NativeNvidiaCreateChannelReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
+static_assert(sizeof(NativeNvidiaSubmitReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
+static_assert(sizeof(NativeNvidiaWaitFenceReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
+static_assert(sizeof(NativeNvidiaFencePage) == 4096, "fence page must be 4 KiB");
+}
+#endif
+
+#endif /* UNIXNU_NATIVE_NVIDIA_ABI_H */

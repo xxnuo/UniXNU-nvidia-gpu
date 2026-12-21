@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Ampere/Blackwell RAMIN (4 KiB), RAMFC (512B), USERD (512B), GPFIFO ring,
+// 16-byte runlist entry encoder, and doorbell submission manager.
+
+#ifndef UNIXNU_NVIDIA_CHANNEL_H
+#define UNIXNU_NVIDIA_CHANNEL_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "../hal/NvidiaHal.h"
+#include "NvidiaGmmu.h"
+#include "NvidiaMemory.h"
+
+namespace unixnu::nv {
+
+constexpr uint32_t NNV_MAX_CHANNELS    = 16U;
+constexpr uint32_t NNV_RAMIN_SIZE_B    = 4096U;
+constexpr uint32_t NNV_RAMFC_SIZE_B    = 512U;
+constexpr uint32_t NNV_USERD_SIZE_B    = 512U;
+constexpr uint32_t NNV_RUNLIST_ENTRY_B = 16U;
+
+struct NvidiaRunlistEntry {
+	uint32_t w[4];
+};
+static_assert(sizeof(NvidiaRunlistEntry) == NNV_RUNLIST_ENTRY_B, "runlist entry must be 16B");
+
+struct NvidiaChannelSlot {
+	bool inUse = false;
+	uint32_t handle = 0U;
+	uint32_t hwChannelId = 0U;
+	uint32_t engineClass = 0U;
+	uint32_t fenceSlot = 0U;
+	uint32_t gpfifoEntries = 0U;
+	uint32_t gpPut = 0U;
+	uint64_t lastFence = 0ULL;
+
+	uint32_t raminBo = 0U;
+	uint32_t userdBo = 0U;
+	uint32_t gpfifoBo = 0U;
+	uint64_t gpfifoGpuVa = 0ULL;
+	uint64_t userdGpuVa = 0ULL;
+};
+
+class NvidiaChannelManager {
+public:
+	NvidiaChannelManager() = default;
+
+	bool init(NvidiaHal *hal, NvidiaGmmu *gmmu, NvidiaMemoryManager *mem, const NvidiaMmioOps &mmio);
+
+	int createChannel(uint32_t engineClass, uint32_t gpfifoEntries, uint32_t fenceSlot,
+	                  uint32_t *handleOut, uint32_t *hwIdOut, uint64_t *gpfifoVaOut, uint64_t *userdVaOut);
+	int destroyChannel(uint32_t channelHandle);
+	int submitGpfifo(uint32_t channelHandle, const NativeNvidiaGpfifoEntry *entries, uint32_t count,
+	                 uint64_t fenceValue, uint32_t *gpPutOut);
+	void signalFence(uint32_t fenceSlot, uint64_t completedValue, uint64_t timestampNs);
+
+	static void encodeRunlistChannelEntry(
+		NvidiaRunlistEntry *out,
+		uint32_t hwChannelId,
+		uint64_t raminPhys,
+		uint64_t userdPhys,
+		bool ioCoherent);
+
+	uint32_t liveChannelCount() const;
+
+private:
+	NvidiaHal *hal_ = nullptr;
+	NvidiaGmmu *gmmu_ = nullptr;
+	NvidiaMemoryManager *mem_ = nullptr;
+	NvidiaMmioOps mmio_{};
+	uint32_t nextHandle_ = 1U;
+	NvidiaChannelSlot channels_[NNV_MAX_CHANNELS]{};
+};
+
+} // namespace unixnu::nv
+
+#endif /* UNIXNU_NVIDIA_CHANNEL_H */

@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Buffer object manager, refcounted GMMU bindings, and RO shared fence page.
+
+#ifndef UNIXNU_NVIDIA_MEMORY_H
+#define UNIXNU_NVIDIA_MEMORY_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "../include/NativeNvidiaABI.h"
+#include "NvidiaGmmu.h"
+
+namespace unixnu::nv {
+
+constexpr uint32_t NNV_MAX_BOS      = 128U;
+constexpr uint32_t NNV_MAX_MAPPINGS = 256U;
+
+struct NvidiaBoBackingOps {
+	void *ctx;
+	bool (*allocBo)(void *ctx, size_t bytes, size_t alignBytes, uint64_t *physOut, void **cpuOut);
+	void (*freeBo)(void *ctx, uint64_t phys, void *cpu, size_t bytes);
+};
+
+struct NvidiaBoRecord {
+	bool inUse = false;
+	uint32_t handle = 0U;
+	uint32_t mapCount = 0U;
+	uint32_t memFlags = 0U;
+	uint64_t physAddr = 0ULL;
+	void *cpuVirt = nullptr;
+	uint64_t sizeBytes = 0ULL;
+};
+
+struct NvidiaMappingRecord {
+	bool inUse = false;
+	uint32_t boHandle = 0U;
+	uint64_t gpuVa = 0ULL;
+	uint64_t lengthBytes = 0ULL;
+};
+
+class NvidiaMemoryManager {
+public:
+	NvidiaMemoryManager() = default;
+	~NvidiaMemoryManager();
+
+	bool init(const NvidiaBoBackingOps &ops, NvidiaGmmu *gmmu);
+	void shutdown();
+
+	int allocBo(uint64_t sizeBytes, uint32_t memFlags, uint32_t alignBytes, uint32_t *handleOut, uint64_t *allocBytesOut, uint64_t *physHintOut);
+	int freeBo(uint32_t boHandle);
+	int mapBo(uint32_t boHandle, uint32_t pageSizeBytes, uint64_t requestedVa, uint64_t offsetBytes, uint64_t lengthBytes, uint32_t mapFlags, uint64_t *gpuVaOut, uint64_t *mappedBytesOut);
+	int unmapBo(uint64_t gpuVa, uint64_t lengthBytes);
+
+	const NvidiaBoRecord *findBo(uint32_t boHandle) const;
+	NativeNvidiaFencePage *fencePage() { return fencePage_; }
+	const NativeNvidiaFencePage *fencePage() const { return fencePage_; }
+	uint64_t fencePagePhys() const { return fencePagePhys_; }
+	uint32_t liveBoCount() const;
+	uint32_t liveMappingCount() const;
+
+private:
+	NvidiaBoBackingOps ops_{};
+	NvidiaGmmu *gmmu_ = nullptr;
+	uint32_t nextHandle_ = 1U;
+	NvidiaBoRecord bos_[NNV_MAX_BOS]{};
+	NvidiaMappingRecord maps_[NNV_MAX_MAPPINGS]{};
+	NativeNvidiaFencePage *fencePage_ = nullptr;
+	uint64_t fencePagePhys_ = 0ULL;
+};
+
+} // namespace unixnu::nv
+
+#endif /* UNIXNU_NVIDIA_MEMORY_H */

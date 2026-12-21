@@ -1,0 +1,54 @@
+{
+  "macos_build": "26C5035r",
+  "macos_version": "27.3",
+  "arch": "arm64e",
+  "bundle_id": "org.unixnu.driver.NativeNvidiaGPU",
+  "personality_class": "AGXAccelerator",
+  "parent_class": "IOAccelerator",
+  "wire_abi_version": 1,
+  "mig_max_bytes": 4080,
+  "supported_chips": [
+    {
+      "name": "ga10b",
+      "chip_id": "0x17b",
+      "sm": 87,
+      "compat": "nvidia,ga10b",
+      "io_coherent": true,
+      "pt_levels": 5,
+      "classes": {
+        "gpfifo": "0xC76F",
+        "eng3d": "0xC797",
+        "compute": "0xC7C0",
+        "copy": "0xC7B5"
+      }
+    },
+    {
+      "name": "gb10b-sm100",
+      "chip_id": "0x1ab",
+      "sm": 100,
+      "pci_id": "10de:2b00",
+      "io_coherent": true,
+      "pt_levels": 6,
+      "classes": {
+        "gpfifo": "0xCA6F",
+        "eng3d": "0xCD97",
+        "compute": "0xCDC0",
+        "copy": "0xCAB5"
+      }
+    },
+    {
+      "name": "gb10b-sm120",
+      "chip_id": "0x1b0",
+      "sm": 120,
+      "pci_id": "10de:2b00",
+      "io_coherent": true,
+      "pt_levels": 6,
+      "classes": {
+        "gpfifo": "0xCA6F",
+        "eng3d": "0xCE97",
+        "compute": "0xCEC0",
+        "copy": "0xCAB5"
+      }
+    }
+  ]
+}
