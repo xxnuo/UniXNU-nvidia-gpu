@@ -88,13 +88,8 @@ int HalGa10b::powerAndReset(const NvidiaMmioOps &mmio) {
 				return NNV_ERR_HW_FAULT;
 			}
 		}
-		if (bpmp_.resetAssert) {
-			int prc = bpmp_.resetAssert(bpmp_.ctx, GA10B_BPMP_RESET_GPU);
-			if (prc != 0) {
-				recordStep("reset_assert", prc, GA10B_BPMP_RESET_GPU);
-				return NNV_ERR_HW_FAULT;
-			}
-		}
+		// Match `linux-nvgpu` `ga10b_tegra_unrailgate`: unrailgate PD 0x23, enable clocks
+		// (`sysclk`, `gpc0clk`, `gpc1clk`), then release reset 0x13 without asserting it first.
 		if (bpmp_.clkEnable) {
 			const uint32_t clks[3] = {
 				GA10B_BPMP_CLK_GPU_SYS,
@@ -116,8 +111,9 @@ int HalGa10b::powerAndReset(const NvidiaMmioOps &mmio) {
 		if (bpmp_.resetDeassert) {
 			int prc = bpmp_.resetDeassert(bpmp_.ctx, GA10B_BPMP_RESET_GPU);
 			if (prc != 0) {
-				recordStep("reset_deassert", prc, GA10B_BPMP_RESET_GPU);
-				return NNV_ERR_HW_FAULT;
+				// On Tegra234 prod BPMP-FW, PD 0x23 may own GPU reset and reject MRQ_RESET
+				// remotely; keep going to verify clocks via MC_BOOT_0 readback.
+				recordStep("reset_deassert_warn", prc, GA10B_BPMP_RESET_GPU);
 			}
 		}
 	}

@@ -160,44 +160,52 @@ static void mmioWrite32(void *ctx, uint32_t bar, uint32_t offset, uint32_t value
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
-static void logBpmpDiag(Ga10bXnuState *st, const char *op, uint32_t id, int rc) {
+static void logBpmpDiag(Ga10bXnuState *st, const char *op, uint32_t id, int rc, int32_t bpmpErr) {
 	if (rc == 0) {
 		NVLOG("NvidiaGpu: BPMP %s id=0x%x OK\n", op, id);
 		return;
 	}
 	tegra_bpmp_diag_t d{};
 	tegra_bpmp_snapshot(&st->bpmp, &d);
-	NVLOG("NvidiaGpu: BPMP %s id=0x%x FAIL rc=%d db_raw=0x%x db_pend=0x%x tx=(w=%u st=%u r=%u) rx=(w=%u st=%u r=%u)\n",
-	      op, id, rc, d.db_raw, d.db_pending,
+	NVLOG("NvidiaGpu: BPMP %s id=0x%x FAIL rc=%d bpmp_err=%d db_raw=0x%x db_pend=0x%x tx=(w=%u st=%u r=%u) rx=(w=%u st=%u r=%u)\n",
+	      op, id, rc, static_cast<int>(bpmpErr), d.db_raw, d.db_pending,
 	      d.tx_w_count, d.tx_state, d.tx_r_count,
 	      d.rx_w_count, d.rx_state, d.rx_r_count);
 }
 
 static int bpmpPgSetStateCb(void *ctx, uint32_t pdId, uint32_t state) {
 	auto *st = static_cast<Ga10bXnuState *>(ctx);
-	int rc = tegra_bpmp_pg_set_state(&st->bpmp, pdId, state);
-	logBpmpDiag(st, "pg_set", pdId, rc);
+	struct { uint32_t cmd, id, state; } req = {BPMP_CMD_PG_SET_STATE, pdId, state};
+	int32_t bpmpErr = 0;
+	int rc = tegra_bpmp_transfer(&st->bpmp, BPMP_MRQ_PG, &req, sizeof(req), nullptr, 0U, &bpmpErr, 500000U);
+	logBpmpDiag(st, "pg_set", pdId, rc, bpmpErr);
 	return rc;
 }
 
 static int bpmpResetAssertCb(void *ctx, uint32_t resetId) {
 	auto *st = static_cast<Ga10bXnuState *>(ctx);
-	int rc = tegra_bpmp_reset_assert(&st->bpmp, resetId);
-	logBpmpDiag(st, "rst_assert", resetId, rc);
+	struct { uint32_t cmd, reset_id; } req = {BPMP_CMD_RESET_ASSERT, resetId};
+	int32_t bpmpErr = 0;
+	int rc = tegra_bpmp_transfer(&st->bpmp, BPMP_MRQ_RESET, &req, sizeof(req), nullptr, 0U, &bpmpErr, 500000U);
+	logBpmpDiag(st, "rst_assert", resetId, rc, bpmpErr);
 	return rc;
 }
 
 static int bpmpResetDeassertCb(void *ctx, uint32_t resetId) {
 	auto *st = static_cast<Ga10bXnuState *>(ctx);
-	int rc = tegra_bpmp_reset_deassert(&st->bpmp, resetId);
-	logBpmpDiag(st, "rst_deassert", resetId, rc);
+	struct { uint32_t cmd, reset_id; } req = {BPMP_CMD_RESET_DEASSERT, resetId};
+	int32_t bpmpErr = 0;
+	int rc = tegra_bpmp_transfer(&st->bpmp, BPMP_MRQ_RESET, &req, sizeof(req), nullptr, 0U, &bpmpErr, 500000U);
+	logBpmpDiag(st, "rst_deassert", resetId, rc, bpmpErr);
 	return rc;
 }
 
 static int bpmpClkEnableCb(void *ctx, uint32_t clkId) {
 	auto *st = static_cast<Ga10bXnuState *>(ctx);
-	int rc = tegra_bpmp_clk_enable(&st->bpmp, clkId);
-	logBpmpDiag(st, "clk_enable", clkId, rc);
+	struct { uint32_t cmd_and_id; } req = {((BPMP_CMD_CLK_ENABLE & 0xffU) << 24U) | (clkId & 0x00ffffffU)};
+	int32_t bpmpErr = 0;
+	int rc = tegra_bpmp_transfer(&st->bpmp, BPMP_MRQ_CLK, &req, sizeof(req), nullptr, 0U, &bpmpErr, 500000U);
+	logBpmpDiag(st, "clk_enable", clkId, rc, bpmpErr);
 	return rc;
 }
 

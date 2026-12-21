@@ -167,7 +167,7 @@ static void testHalGa10bAndGspRm() {
     assert(ga.barRegion(1).physBase == 0x18000000ULL);
     assert(ga.barRegion(2).physBase == 0x03b41000ULL);
     assert(ga.irqInfo().stall0Spi == 0x44U && ga.irqInfo().nonStallSpi == 0x43U);
-    assert(ga.powerAndReset(mmio) == NNV_OK && mmioState.bpmpCalls == 6);
+    assert(ga.powerAndReset(mmio) == NNV_OK && mmioState.bpmpCalls == 5);
     assert(ga.mcBoot0() == 0x17b000a1U);
 
     uint64_t wBase = 0, wSize = 0;
