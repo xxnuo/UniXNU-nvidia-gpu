@@ -171,7 +171,7 @@ typedef struct NativeNvidiaGpfifoEntry {
 	uint32_t entry1;
 } NativeNvidiaGpfifoEntry;
 
-// GPFIFO submit request (header + meta + up to 128 entries = 1072 bytes <= 4080B).
+// GPFIFO submit request (header + meta + up to 128 entries = 1064 bytes <= 4080B).
 typedef struct NativeNvidiaSubmitReq {
 	NativeNvidiaHeader hdr;
 	uint32_t channelHandle;

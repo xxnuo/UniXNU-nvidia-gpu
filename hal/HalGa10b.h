@@ -368,13 +368,25 @@ public:
 
 	uint32_t activeLtcs() const { return activeLtcs_; }
 	uint32_t mcBoot0() const { return mcBoot0_; }
+	const char *lastStep() const { return lastStep_; }
+	int lastRc() const { return lastRc_; }
+	uint32_t lastReg() const { return lastReg_; }
 
 private:
+	void recordStep(const char *step, int rc, uint32_t reg) {
+		lastStep_ = step;
+		lastRc_   = rc;
+		lastReg_  = reg;
+	}
+
 	NativeNvidiaCaps caps_{};
 	Ga10bBpmpOps bpmp_{};
 	bool hasBpmp_ = false;
 	uint32_t activeLtcs_ = 0U;
 	uint32_t mcBoot0_ = 0U;
+	const char *lastStep_ = "init";
+	int lastRc_ = 0;
+	uint32_t lastReg_ = 0U;
 };
 
 } // namespace unixnu::nv

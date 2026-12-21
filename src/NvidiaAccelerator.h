@@ -28,6 +28,8 @@ public:
 	NvidiaGmmu &gmmu() { return gmmu_; }
 	const NvidiaHal *hal() const { return hal_; }
 	bool isAttached() const { return attached_; }
+	const char *lastFailStep() const { return lastFailStep_; }
+	int lastFailRc() const { return lastFailRc_; }
 
 private:
 	NvidiaHal *hal_ = nullptr;
@@ -36,12 +38,15 @@ private:
 	NvidiaChannelManager channels_{};
 	NvidiaClient client_{};
 	bool attached_ = false;
+	const char *lastFailStep_ = "none";
+	int lastFailRc_ = 0;
 };
 
 } // namespace unixnu::nv
 
 #if defined(__APPLE__) && defined(KERNEL)
 #include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
 
 class AGXAccelerator final : public IOService {
 	OSDeclareDefaultStructors(AGXAccelerator)
@@ -49,8 +54,29 @@ public:
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
+	void attachExternalCore(unixnu::nv::NvidiaAcceleratorCore *core);
+	unixnu::nv::NvidiaAcceleratorCore *activeCore();
 private:
 	unixnu::nv::NvidiaAcceleratorCore core_{};
+	unixnu::nv::NvidiaAcceleratorCore *externalCore_ = nullptr;
+};
+
+class NvidiaUserClient final : public IOUserClient {
+	OSDeclareDefaultStructors(NvidiaUserClient)
+public:
+	bool initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) override;
+	bool start(IOService *provider) override;
+	void stop(IOService *provider) override;
+	IOReturn clientClose(void) override;
+	IOReturn externalMethod(
+		uint32_t selector,
+		IOExternalMethodArguments *args,
+		IOExternalMethodDispatch *dispatch,
+		OSObject *target,
+		void *reference) override;
+	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
+private:
+	AGXAccelerator *owner_ = nullptr;
 };
 #endif
 

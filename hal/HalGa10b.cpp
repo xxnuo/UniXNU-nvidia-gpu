@@ -76,30 +76,49 @@ const NvidiaFirmwareSpec *HalGa10b::firmwareList() const {
 
 int HalGa10b::powerAndReset(const NvidiaMmioOps &mmio) {
 	if (!mmio.read32 || !mmio.write32) {
+		recordStep("powerAndReset.args", NNV_ERR_INVALID_ARG, 0U);
 		return NNV_ERR_INVALID_ARG;
 	}
 
 	if (hasBpmp_) {
 		if (bpmp_.pgSetState) {
-			if (bpmp_.pgSetState(bpmp_.ctx, GA10B_BPMP_PD_GPU, 1U) != 0) {
+			int prc = bpmp_.pgSetState(bpmp_.ctx, GA10B_BPMP_PD_GPU, 1U);
+			if (prc != 0) {
+				recordStep("pg_on", prc, GA10B_BPMP_PD_GPU);
 				return NNV_ERR_HW_FAULT;
 			}
 		}
-		if (bpmp_.resetAssert && bpmp_.resetAssert(bpmp_.ctx, GA10B_BPMP_RESET_GPU) != 0) {
-			return NNV_ERR_HW_FAULT;
+		if (bpmp_.resetAssert) {
+			int prc = bpmp_.resetAssert(bpmp_.ctx, GA10B_BPMP_RESET_GPU);
+			if (prc != 0) {
+				recordStep("reset_assert", prc, GA10B_BPMP_RESET_GPU);
+				return NNV_ERR_HW_FAULT;
+			}
 		}
 		if (bpmp_.clkEnable) {
-			if (bpmp_.clkEnable(bpmp_.ctx, GA10B_BPMP_CLK_GPU_SYS) != 0 ||
-			    bpmp_.clkEnable(bpmp_.ctx, GA10B_BPMP_CLK_GPU_GPC0) != 0 ||
-			    bpmp_.clkEnable(bpmp_.ctx, GA10B_BPMP_CLK_GPU_GPC1) != 0) {
-				return NNV_ERR_HW_FAULT;
+			const uint32_t clks[3] = {
+				GA10B_BPMP_CLK_GPU_SYS,
+				GA10B_BPMP_CLK_GPU_GPC0,
+				GA10B_BPMP_CLK_GPU_GPC1,
+			};
+			const char *names[3] = {"clk_sys", "clk_gpc0", "clk_gpc1"};
+			for (size_t i = 0U; i < 3U; ++i) {
+				int prc = bpmp_.clkEnable(bpmp_.ctx, clks[i]);
+				if (prc != 0) {
+					recordStep(names[i], prc, clks[i]);
+					return NNV_ERR_HW_FAULT;
+				}
 			}
 		}
 		if (mmio.delayUs) {
 			mmio.delayUs(mmio.ctx, 20U);
 		}
-		if (bpmp_.resetDeassert && bpmp_.resetDeassert(bpmp_.ctx, GA10B_BPMP_RESET_GPU) != 0) {
-			return NNV_ERR_HW_FAULT;
+		if (bpmp_.resetDeassert) {
+			int prc = bpmp_.resetDeassert(bpmp_.ctx, GA10B_BPMP_RESET_GPU);
+			if (prc != 0) {
+				recordStep("reset_deassert", prc, GA10B_BPMP_RESET_GPU);
+				return NNV_ERR_HW_FAULT;
+			}
 		}
 	}
 
@@ -109,6 +128,7 @@ int HalGa10b::powerAndReset(const NvidiaMmioOps &mmio) {
 	if (mmio.delayUs) {
 		mmio.delayUs(mmio.ctx, 10U);
 	}
+	recordStep("mc_boot0", NNV_OK, mcBoot0_);
 	return NNV_OK;
 }
 
@@ -170,6 +190,7 @@ int HalGa10b::initFaultBuffer(const NvidiaMmioOps &mmio, uint64_t faultBufPhys, 
 
 int HalGa10b::initMemoryAndRings(const NvidiaMmioOps &mmio) {
 	if (!mmio.read32 || !mmio.write32) {
+		recordStep("initMemoryAndRings.args", NNV_ERR_INVALID_ARG, 0U);
 		return NNV_ERR_INVALID_ARG;
 	}
 	// Read active LTCs and enumerate+start PRI ring (`hw_pri_ringmaster_ga10b.h:49`).
@@ -180,10 +201,12 @@ int HalGa10b::initMemoryAndRings(const NvidiaMmioOps &mmio) {
 	}
 	int rc = configureFbAtomicMode(mmio);
 	if (rc != NNV_OK) {
+		recordStep("fb_atomic", rc, activeLtcs_);
 		return rc;
 	}
 	// Clear any pending bus interrupt status.
 	mmio.write32(mmio.ctx, 0U, GA10B_BUS_INTR_0, 0xFFFFFFFFU);
+	recordStep("initMemoryAndRings.ok", NNV_OK, activeLtcs_);
 	return NNV_OK;
 }
 

@@ -160,24 +160,45 @@ static void mmioWrite32(void *ctx, uint32_t bar, uint32_t offset, uint32_t value
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
+static void logBpmpDiag(Ga10bXnuState *st, const char *op, uint32_t id, int rc) {
+	if (rc == 0) {
+		NVLOG("NvidiaGpu: BPMP %s id=0x%x OK\n", op, id);
+		return;
+	}
+	tegra_bpmp_diag_t d{};
+	tegra_bpmp_snapshot(&st->bpmp, &d);
+	NVLOG("NvidiaGpu: BPMP %s id=0x%x FAIL rc=%d db_raw=0x%x db_pend=0x%x tx=(w=%u st=%u r=%u) rx=(w=%u st=%u r=%u)\n",
+	      op, id, rc, d.db_raw, d.db_pending,
+	      d.tx_w_count, d.tx_state, d.tx_r_count,
+	      d.rx_w_count, d.rx_state, d.rx_r_count);
+}
+
 static int bpmpPgSetStateCb(void *ctx, uint32_t pdId, uint32_t state) {
 	auto *st = static_cast<Ga10bXnuState *>(ctx);
-	return tegra_bpmp_pg_set_state(&st->bpmp, pdId, state);
+	int rc = tegra_bpmp_pg_set_state(&st->bpmp, pdId, state);
+	logBpmpDiag(st, "pg_set", pdId, rc);
+	return rc;
 }
 
 static int bpmpResetAssertCb(void *ctx, uint32_t resetId) {
 	auto *st = static_cast<Ga10bXnuState *>(ctx);
-	return tegra_bpmp_reset_assert(&st->bpmp, resetId);
+	int rc = tegra_bpmp_reset_assert(&st->bpmp, resetId);
+	logBpmpDiag(st, "rst_assert", resetId, rc);
+	return rc;
 }
 
 static int bpmpResetDeassertCb(void *ctx, uint32_t resetId) {
 	auto *st = static_cast<Ga10bXnuState *>(ctx);
-	return tegra_bpmp_reset_deassert(&st->bpmp, resetId);
+	int rc = tegra_bpmp_reset_deassert(&st->bpmp, resetId);
+	logBpmpDiag(st, "rst_deassert", resetId, rc);
+	return rc;
 }
 
 static int bpmpClkEnableCb(void *ctx, uint32_t clkId) {
 	auto *st = static_cast<Ga10bXnuState *>(ctx);
-	return tegra_bpmp_clk_enable(&st->bpmp, clkId);
+	int rc = tegra_bpmp_clk_enable(&st->bpmp, clkId);
+	logBpmpDiag(st, "clk_enable", clkId, rc);
+	return rc;
 }
 
 static void ga10bStallIsr(void *ctx) {
@@ -570,7 +591,10 @@ extern "C" void nvidia_gpu_probe(void) {
 	GmmuPageAllocator ptAlloc{&gState, allocPtPage, freePtPage};
 	NvidiaBoBackingOps boOps{&gState, allocDma, freeDma};
 	if (!gState.core.attach(&hal, mmio, ptAlloc, boOps)) {
-		NVLOG("NvidiaGpu: NvidiaAcceleratorCore::attach failed\n");
+		NVLOG("NvidiaGpu: NvidiaAcceleratorCore::attach failed step=%s rc=%d hal_step=%s hal_rc=%d hal_reg=0x%08x mcBoot0=0x%08x activeLtcs=%u\n",
+		      gState.core.lastFailStep(), gState.core.lastFailRc(),
+		      hal.lastStep(), hal.lastRc(), hal.lastReg(),
+		      hal.mcBoot0(), hal.activeLtcs());
 		return;
 	}
 	uint32_t boot0 = hal.mcBoot0();
@@ -670,9 +694,16 @@ extern "C" void nvidia_gpu_probe(void) {
 	// 8. Register AGXAccelerator service in IORegistry.
 	IOService *parent = IOService::getResourceService();
 	auto *accel = new AGXAccelerator;
-	if (accel && parent && accel->init() && accel->attach(parent) && accel->start(parent)) {
-		gState.service = accel;
-		NVLOG("NvidiaGpu: AGXAccelerator registered (GA10B SM87)\n");
+	if (accel && parent && accel->init() && accel->attach(parent)) {
+		accel->attachExternalCore(&gState.core);
+		if (accel->start(parent)) {
+			gState.service = accel;
+			NVLOG("NvidiaGpu: AGXAccelerator registered (GA10B SM87)\n");
+		} else {
+			NVLOG("NvidiaGpu: AGXAccelerator start failed\n");
+			accel->detach(parent);
+			accel->release();
+		}
 	} else {
 		NVLOG("NvidiaGpu: AGXAccelerator start failed\n");
 		if (accel) accel->release();
