@@ -915,6 +915,113 @@ static void testLsPmuNextCoreAndPtcb() {
     std::printf("[PASS] test_ls_pmu_next_core_and_ptcb\n");
 }
 
+static void testPhaseDImportSyncCleanupAndScale() {
+    MockMem mctx;
+    GmmuPageAllocator ptAlloc{&mctx, MockMem::allocPage, MockMem::freePage};
+    NvidiaBoBackingOps boOps{&mctx, MockMem::allocBo, MockMem::freeBo};
+    MockMmio rm;
+    NvidiaMmioOps rMmio{&rm, MockMmio::rd, MockMmio::wr, MockMmio::delay};
+    HalGa10b ga;
+    auto *core = new NvidiaAcceleratorCore();
+    assert(core->attach(&ga, rMmio, ptAlloc, boOps));
+    assert(NATIVE_NV_OPEN_TYPE_METAL == 0x4E56U);
+    assert(NATIVE_NV_BO_MEM_TYPE_FLAG == 0x80000000U);
+    assert(NNV_SEL_MAX == 11);
+
+    // 1. importExternalPages scatter-gather mapping (coherent + volatile) + releaseCb on freeBo.
+    uint32_t releaseCalls = 0U;
+    auto relCb = [](void *ctx, void *, uint64_t sz) {
+        assert(sz == 12288ULL);
+        ++(*static_cast<uint32_t *>(ctx));
+    };
+    std::vector<uint8_t> userBacking(12288U, 0xABU);
+    const uint64_t sgPages[3] = {0x0000000200010000ULL, 0x0000000200050000ULL, 0x0000000200090000ULL};
+    uint32_t impBo = 0U;
+    uint64_t impVa = 0ULL, impLen = 0ULL;
+    assert(core->memory().importExternalPages(sgPages, 3U, userBacking.data(), NNV_MEM_FLAG_USER_VISIBLE,
+                                              1U, &releaseCalls, relCb, &impBo, &impVa, &impLen) == NNV_OK);
+    assert(impLen == 12288ULL);
+    assert(core->gmmu().takeTlbDirty());
+    uint64_t pa = 0ULL;
+    bool coh = false;
+    assert(core->gmmu().translate(impVa + 0U, &pa, nullptr, &coh) && pa == sgPages[0] && coh);
+    assert(core->gmmu().translate(impVa + 4096ULL, &pa, nullptr, &coh) && pa == sgPages[1] && coh);
+    assert(core->gmmu().translate(impVa + 8192ULL, &pa, nullptr, &coh) && pa == sgPages[2] && coh);
+
+    // 2. Ownership enforcement + NNV_SEL_SYNC_BO + NNV_SEL_IMPORT_USER_RANGE host stub.
+    NativeNvidiaSyncBoReq sreq{};
+    sreq.hdr = {NATIVE_NV_ABI_VERSION, NNV_SEL_SYNC_BO, sizeof(sreq), 0U};
+    sreq.boHandle = impBo;
+    sreq.syncFlags = NNV_SYNC_FLAG_FOR_GPU | NNV_SYNC_FLAG_FOR_CPU;
+    sreq.offsetBytes = 0ULL;
+    sreq.lengthBytes = 4096ULL;
+    NativeNvidiaSyncBoResp sresp{};
+    size_t outLen = sizeof(sresp);
+    assert(core->client().dispatchForClient(2U, NNV_SEL_SYNC_BO, &sreq, sizeof(sreq), &sresp, &outLen) == NNV_ERR_NOT_FOUND);
+    outLen = sizeof(sresp);
+    assert(core->client().dispatchForClient(1U, NNV_SEL_SYNC_BO, &sreq, sizeof(sreq), &sresp, &outLen) == NNV_OK);
+    assert(sresp.status == NNV_OK);
+    sreq.syncFlags = 0U;
+    outLen = sizeof(sresp);
+    assert(core->client().dispatchForClient(1U, NNV_SEL_SYNC_BO, &sreq, sizeof(sreq), &sresp, &outLen) == NNV_ERR_INVALID_ARG);
+
+    NativeNvidiaImportUserRangeReq ireq{};
+    ireq.hdr = {NATIVE_NV_ABI_VERSION, NNV_SEL_IMPORT_USER_RANGE, sizeof(ireq), 0U};
+    NativeNvidiaImportUserRangeResp iresp{};
+    outLen = sizeof(iresp);
+    assert(core->client().dispatchForClient(1U, NNV_SEL_IMPORT_USER_RANGE, &ireq, sizeof(ireq), &iresp, &outLen) == NNV_ERR_UNSUPPORTED);
+    assert(iresp.status == NNV_ERR_UNSUPPORTED);
+
+    // Verify imported BO cannot be double-mapped via mapBo and frees cleanly with releaseCb.
+    uint64_t dummyVa = 0ULL;
+    assert(core->memory().mapBo(impBo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, 0U, &dummyVa, nullptr, 1U, true) == NNV_ERR_UNSUPPORTED);
+    assert(core->memory().freeBo(impBo, 2U, true) == NNV_ERR_NOT_FOUND);
+    assert(core->memory().freeBo(impBo, 1U, true) == NNV_OK);
+    assert(releaseCalls == 1U);
+    assert(!core->gmmu().translate(impVa, &pa));
+
+    // 3. Per-client channel + BO + imported BO cleanup leaves other client intact.
+    uint32_t c1Bo = 0U, c2Bo = 0U, c1Imp = 0U, c1Ch = 0U, c2Ch = 0U;
+    uint64_t c1ImpVa = 0ULL, c1Va = 0ULL, c2Va = 0ULL;
+    assert(core->memory().allocBo(4096U, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &c1Bo, nullptr, nullptr, 10U) == NNV_OK);
+    assert(core->memory().mapBo(c1Bo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, NNV_MEM_FLAG_COHERENT, &c1Va, nullptr, 10U, true) == NNV_OK);
+    assert(core->memory().importExternalPages(sgPages, 3U, userBacking.data(), 0U, 10U,
+                                              &releaseCalls, relCb, &c1Imp, &c1ImpVa, nullptr) == NNV_OK);
+    assert(core->channels().createChannel(0xC7B5U, 64U, 0U, &c1Ch, nullptr, nullptr, nullptr, 10U) == NNV_OK);
+    assert(core->memory().allocBo(4096U, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &c2Bo, nullptr, nullptr, 20U) == NNV_OK);
+    assert(core->memory().mapBo(c2Bo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, NNV_MEM_FLAG_COHERENT, &c2Va, nullptr, 20U, true) == NNV_OK);
+    assert(core->channels().createChannel(0xC7B5U, 64U, 1U, &c2Ch, nullptr, nullptr, nullptr, 20U) == NNV_OK);
+
+    core->channels().destroyAllForClient(10U);
+    core->memory().freeAllForClient(10U);
+    assert(releaseCalls == 2U);
+    assert(!core->channels().findChannel(c1Ch) && core->channels().findChannel(c2Ch));
+    assert(!core->memory().findBo(c1Bo) && !core->memory().findBo(c1Imp) && core->memory().findBo(c2Bo));
+    assert(!core->gmmu().translate(c1Va, &pa) && core->gmmu().translate(c2Va, &pa));
+
+    // 4. Verify 2048-BO capacity (allocate up to table full and free cleanly).
+    std::vector<uint32_t> bulkBos;
+    uint32_t liveBefore = core->memory().liveBoCount();
+    assert(NNV_MAX_BOS == 2048U && NNV_MAX_MAPPINGS == 2048U && NNV_MAX_CHANNELS == 64U);
+    for (uint32_t i = liveBefore; i < NNV_MAX_BOS; ++i) {
+        uint32_t h = 0U;
+        assert(core->memory().allocBo(4096U, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &h, nullptr, nullptr, 30U) == NNV_OK);
+        bulkBos.push_back(h);
+    }
+    uint32_t overflowBo = 0U;
+    assert(core->memory().allocBo(4096U, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &overflowBo, nullptr, nullptr, 30U) == NNV_ERR_NO_MEMORY);
+    assert(core->memory().liveBoCount() == NNV_MAX_BOS);
+    core->memory().freeAllForClient(30U);
+    assert(core->memory().liveBoCount() == liveBefore);
+
+    core->channels().destroyAllForClient(20U);
+    core->memory().freeAllForClient(20U);
+    core->detach();
+    delete core;
+    assert(mctx.pages.empty());
+    std::printf("[PASS] test_phase_d_import_sync_cleanup_and_scale\n");
+}
+
 int main() {
     testGmmu5Level();
     testHalGa10bAndGspRm();
@@ -922,6 +1029,7 @@ int main() {
     testPhaseCPaths();
     testGr0GoldenCtxAndRouting();
     testLsPmuNextCoreAndPtcb();
+    testPhaseDImportSyncCleanupAndScale();
     std::printf("ALL UNIXNU-NVIDIA-GPU HOST TESTS PASSED\n");
     return 0;
 }

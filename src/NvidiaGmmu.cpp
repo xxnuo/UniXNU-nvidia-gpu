@@ -155,6 +155,7 @@ NvidiaGmmu::TableNode *NvidiaGmmu::ensureNextDir(TableNode *parent, uint32_t idx
 	           GMMU_PDE_VOL_TRUE |
 	           ((static_cast<uint32_t>(shifted) & 0x00FFFFFFU) << 8U);
 	words[1] = static_cast<uint32_t>(shifted >> 24U);
+	nvCleanInvalidateRange(words, 8U);
 	return child;
 }
 
@@ -185,12 +186,14 @@ NvidiaGmmu::TableNode *NvidiaGmmu::ensurePteTable(TableNode *pde0Node, uint32_t 
 		           GMMU_PDE_VOL_TRUE |
 		           ((static_cast<uint32_t>(shifted) & 0x0FFFFFFFU) << 4U);
 		words[1] = static_cast<uint32_t>(shifted >> 28U);
+		nvCleanInvalidateRange(words, 8U);
 	} else {
 		uint64_t shifted = pteTbl->phys >> 12U;
 		words[2] = pdeAperture(ioCoherent_) |
 		           GMMU_PDE_VOL_TRUE |
 		           ((static_cast<uint32_t>(shifted) & 0x00FFFFFFU) << 8U);
 		words[3] = static_cast<uint32_t>(shifted >> 24U);
+		nvCleanInvalidateRange(words + 2U, 8U);
 	}
 	return pteTbl;
 }
@@ -219,6 +222,8 @@ int NvidiaGmmu::mapSingleLeaf(uint64_t gpuVa, uint64_t physAddr, bool big64k, co
 	uint32_t *pte = static_cast<uint32_t *>(pteTbl->cpu) + (pteIdx * 2U);
 	pte[0] = w0;
 	pte[1] = w1;
+	nvCleanInvalidateRange(pte, 8U);
+	tlbDirty_ = true;
 	return NNV_OK;
 }
 
@@ -281,6 +286,40 @@ int NvidiaGmmu::mapRange(
 	return NNV_OK;
 }
 
+int NvidiaGmmu::mapPages(
+	uint64_t gpuVa,
+	const uint64_t *physPages4K,
+	size_t pageCount,
+	const GmmuMapAttrs &attrs) {
+	if (!initialized_ || !physPages4K || pageCount == 0U || (gpuVa & 0xFFFULL) != 0ULL) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	if (pageCount > (UINT64_MAX / NNV_PAGE_SIZE_4K)) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	uint64_t lengthBytes = static_cast<uint64_t>(pageCount) * NNV_PAGE_SIZE_4K;
+	if (gpuVa < vaStart_ || gpuVa >= vaEnd_ || lengthBytes > (vaEnd_ - gpuVa)) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	for (size_t i = 0U; i < pageCount; ++i) {
+		uint64_t pa = physPages4K[i];
+		if (pa == 0ULL || (pa & 0xFFFULL) != 0ULL) {
+			if (i > 0U) {
+				(void)unmapRange(gpuVa, static_cast<uint64_t>(i) * NNV_PAGE_SIZE_4K);
+			}
+			return NNV_ERR_INVALID_ARG;
+		}
+		int rc = mapSingleLeaf(gpuVa + static_cast<uint64_t>(i) * NNV_PAGE_SIZE_4K, pa, false, attrs);
+		if (rc != NNV_OK) {
+			if (i > 0U) {
+				(void)unmapRange(gpuVa, static_cast<uint64_t>(i) * NNV_PAGE_SIZE_4K);
+			}
+			return rc;
+		}
+	}
+	return NNV_OK;
+}
+
 int NvidiaGmmu::unmapRange(uint64_t gpuVa, uint64_t lengthBytes) {
 	if (!initialized_ || lengthBytes == 0ULL || (gpuVa & 0xFFFULL) != 0ULL || (lengthBytes & 0xFFFULL) != 0ULL) {
 		return NNV_ERR_INVALID_ARG;
@@ -314,11 +353,15 @@ int NvidiaGmmu::unmapRange(uint64_t gpuVa, uint64_t lengthBytes) {
 			uint32_t *pte = static_cast<uint32_t *>(pteTbl->cpu) + (idxPteBig(va) * 2U);
 			pte[0] = 0U;
 			pte[1] = 0U;
+			nvCleanInvalidateRange(pte, 8U);
+			tlbDirty_ = true;
 			off += NNV_PAGE_SIZE_64K;
 		} else {
 			uint32_t *pte = static_cast<uint32_t *>(pteTbl->cpu) + (idxPteSmall(va) * 2U);
 			pte[0] = 0U;
 			pte[1] = 0U;
+			nvCleanInvalidateRange(pte, 8U);
+			tlbDirty_ = true;
 			off += NNV_PAGE_SIZE_4K;
 		}
 	}

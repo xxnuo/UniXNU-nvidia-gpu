@@ -2,6 +2,7 @@
 // IOAccelerator / AGXAccelerator core attach/detach + XNU IOKit hook.
 
 #include "NvidiaAccelerator.h"
+#include "../hal/HalGa10b.h"
 
 namespace unixnu::nv {
 
@@ -15,7 +16,8 @@ bool NvidiaAcceleratorCore::attach(
 		lastFailRc_   = NNV_ERR_INVALID_ARG;
 		return false;
 	}
-	hal_ = hal;
+	hal_  = hal;
+	mmio_ = mmio;
 	int rc = hal_->powerAndReset(mmio);
 	if (rc != NNV_OK) {
 		lastFailStep_ = "powerAndReset";
@@ -60,6 +62,12 @@ bool NvidiaAcceleratorCore::attach(
 	return true;
 }
 
+void NvidiaAcceleratorCore::invalidateTlbIfDirty() {
+	if (attached_ && hal_ && hal_->caps().chipId == NATIVE_NV_CHIP_GA10B && mmio_.write32 && gmmu_.takeTlbDirty()) {
+		(void)static_cast<HalGa10b *>(hal_)->invalidateMmuTlb(mmio_, gmmu_.rootPdbPhys());
+	}
+}
+
 void NvidiaAcceleratorCore::detach() {
 	if (!attached_) {
 		return;
@@ -67,6 +75,7 @@ void NvidiaAcceleratorCore::detach() {
 	memory_.shutdown();
 	gmmu_.destroy();
 	hal_      = nullptr;
+	mmio_     = {};
 	attached_ = false;
 }
 
@@ -75,9 +84,38 @@ void NvidiaAcceleratorCore::detach() {
 #if defined(__APPLE__) && defined(KERNEL)
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <pexpert/pexpert.h>
+#include <string.h>
+
+extern "C" void proc_selfname(char *buf, int size);
 
 namespace {
 constexpr UInt32 kNvFenceMemType = 0x4E46564EU; // 'NVFN'
+
+#define NVACC_LOG(fmt, ...) do { \
+	kprintf(fmt, ##__VA_ARGS__); \
+	IOLog(fmt, ##__VA_ARGS__); \
+} while (0)
+
+struct UserImportCtx {
+	IOMemoryDescriptor *desc;
+	IOMemoryMap *kmap;
+};
+
+static void releaseUserImport(void *ctx, void *, uint64_t) {
+	auto *ic = static_cast<UserImportCtx *>(ctx);
+	if (!ic) {
+		return;
+	}
+	if (ic->kmap) {
+		ic->kmap->release();
+	}
+	if (ic->desc) {
+		ic->desc->complete(kIODirectionInOut);
+		ic->desc->release();
+	}
+	IOFree(ic, sizeof(UserImportCtx));
+}
 
 static IOReturn nvStatusToIoReturn(int rc) {
 	switch (rc) {
@@ -95,19 +133,35 @@ static IOReturn nvStatusToIoReturn(int rc) {
 }
 } // namespace
 
-#define super IOService
-OSDefineMetaClassAndStructors(AGXAccelerator, IOService)
+#define super IOAccelerator
+OSDefineMetaClassAndStructors(AGXAccelerator, IOAccelerator)
 
 void AGXAccelerator::attachExternalCore(unixnu::nv::NvidiaAcceleratorCore *core) {
 	externalCore_ = core;
 }
 
 unixnu::nv::NvidiaAcceleratorCore *AGXAccelerator::activeCore() {
-	return externalCore_ ? externalCore_ : &core_;
+	return externalCore_;
+}
+
+void AGXAccelerator::lock() const {
+	if (ioLock_) {
+		IOLockLock(ioLock_);
+	}
+}
+
+void AGXAccelerator::unlock() const {
+	if (ioLock_) {
+		IOLockUnlock(ioLock_);
+	}
 }
 
 bool AGXAccelerator::start(IOService *provider) {
-	if (!super::start(provider)) {
+	if (!IOService::start(provider)) {
+		return false;
+	}
+	ioLock_ = IOLockAlloc();
+	if (!ioLock_) {
 		return false;
 	}
 	setProperty("IOGLBundleName", "NativeNvidiaMetal");
@@ -115,37 +169,126 @@ bool AGXAccelerator::start(IOService *provider) {
 	setProperty("MetalPluginClassName", "NativeNvidiaMetalDevice");
 	setProperty("IOAcceleratorFamily", "Metal3");
 	setProperty("UniXNU-GPU-Stack", "NativeMetal-NAK-BareMetal");
-	setProperty("NativeSandboxGrantProcess", "WindowServer,loginwindow,Dock,Finder,SystemUIServer,ControlCenter,WallpaperAgent");
+	setProperty("NativeSandboxGrantProcess",
+	            "WindowServer,loginwindow,Dock,Finder,SystemUIServer,ControlCenter,WallpaperAgent,"
+	            "NotificationCen,Spotlight,Safari,com.apple.WebKi,talagentd,replayd,iconservicesage,"
+	            "ViewBridgeAuxil,TextInputMenuAg,SystemSettings,CursorUIViewSer,universalaccess,"
+	            "MenuBarAgent,coreservicesd,lsd");
 	registerService();
 	return true;
 }
 
 void AGXAccelerator::stop(IOService *provider) {
-	if (!externalCore_) {
-		core_.detach();
+	if (ioLock_) {
+		IOLockFree(ioLock_);
+		ioLock_ = nullptr;
 	}
-	super::stop(provider);
+	IOService::stop(provider);
 }
 
-IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
+OSObject *AGXAccelerator::copyProperty(const OSSymbol *aKey) const {
+	if (aKey) {
+		char pname[17]{};
+		if (!pluginNameLogged_ && aKey->isEqualTo("MetalPluginName")) {
+			pluginNameLogged_ = true;
+			proc_selfname(pname, sizeof(pname));
+			NVACC_LOG("NvidiaGpu: copyProperty MetalPluginName proc=%s\n", pname);
+		} else if (!pluginClassLogged_ && aKey->isEqualTo("MetalPluginClassName")) {
+			pluginClassLogged_ = true;
+			proc_selfname(pname, sizeof(pname));
+			NVACC_LOG("NvidiaGpu: copyProperty MetalPluginClassName proc=%s\n", pname);
+		}
+	}
+	return IORegistryEntry::copyProperty(aKey);
+}
+
+OSObject *AGXAccelerator::copyProperty(const OSString *aKey) const {
+	if (aKey) {
+		char pname[17]{};
+		if (!pluginNameLogged_ && aKey->isEqualTo("MetalPluginName")) {
+			pluginNameLogged_ = true;
+			proc_selfname(pname, sizeof(pname));
+			NVACC_LOG("NvidiaGpu: copyProperty MetalPluginName proc=%s\n", pname);
+		} else if (!pluginClassLogged_ && aKey->isEqualTo("MetalPluginClassName")) {
+			pluginClassLogged_ = true;
+			proc_selfname(pname, sizeof(pname));
+			NVACC_LOG("NvidiaGpu: copyProperty MetalPluginClassName proc=%s\n", pname);
+		}
+	}
+	return IORegistryEntry::copyProperty(aKey);
+}
+
+OSObject *AGXAccelerator::copyProperty(const char *aKey) const {
+	if (aKey) {
+		char pname[17]{};
+		if (!pluginNameLogged_ && strcmp(aKey, "MetalPluginName") == 0) {
+			pluginNameLogged_ = true;
+			proc_selfname(pname, sizeof(pname));
+			NVACC_LOG("NvidiaGpu: copyProperty MetalPluginName proc=%s\n", pname);
+		} else if (!pluginClassLogged_ && strcmp(aKey, "MetalPluginClassName") == 0) {
+			pluginClassLogged_ = true;
+			proc_selfname(pname, sizeof(pname));
+			NVACC_LOG("NvidiaGpu: copyProperty MetalPluginClassName proc=%s\n", pname);
+		}
+	}
+	return IORegistryEntry::copyProperty(aKey);
+}
+
+IOReturn AGXAccelerator::newUserClient(
+	task_t owningTask,
+	void *securityID,
+	UInt32 type,
+	OSDictionary *properties,
+	IOUserClient **handler) {
 	if (!handler) {
 		return kIOReturnBadArgument;
 	}
 	*handler = nullptr;
+	char pname[17]{};
+	proc_selfname(pname, sizeof(pname));
+	if (type != NATIVE_NV_OPEN_TYPE_METAL) {
+		lock();
+		bool shouldLog = (foreignOpenLogCount_ < 8U);
+		if (shouldLog) {
+			++foreignOpenLogCount_;
+		}
+		unlock();
+		if (shouldLog) {
+			NVACC_LOG("NvidiaGpu: foreign open rejected type=0x%x proc=%s\n",
+			          static_cast<unsigned>(type), pname);
+		}
+		return kIOReturnUnsupported;
+	}
+
+	lock();
 	unixnu::nv::NvidiaAcceleratorCore *core = activeCore();
 	if (!core || !core->isAttached()) {
+		unlock();
 		return kIOReturnNotReady;
 	}
+	uint32_t cid = nextClientId_++;
+	if (cid == 0U) {
+		cid = nextClientId_++;
+	}
+	bool firstOpen = !openedLogged_;
+	openedLogged_ = true;
+	unlock();
+
 	auto *client = new AGXDeviceUserClient;
 	if (!client) {
 		return kIOReturnNoMemory;
 	}
-	if (!client->initWithTask(owningTask, securityID, type, nullptr) ||
+	client->setClientIdentity(cid, owningTask);
+	if (!client->initWithTask(owningTask, securityID, type, properties) ||
 	    !client->attach(this) ||
 	    !client->start(this)) {
 		client->detach(this);
 		client->release();
 		return kIOReturnError;
+	}
+	if (firstOpen) {
+		NVACC_LOG("NvidiaGpu: first AGXDeviceUserClient open cid=%u type=0x%x proc=%s\n",
+		          cid, static_cast<unsigned>(type), pname);
 	}
 	*handler = client;
 	return kIOReturnSuccess;
@@ -155,7 +298,13 @@ IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt
 #define super IOUserClient
 OSDefineMetaClassAndStructors(AGXDeviceUserClient, IOUserClient)
 
+void AGXDeviceUserClient::setClientIdentity(uint32_t clientId, task_t owningTask) {
+	clientId_   = clientId;
+	owningTask_ = owningTask;
+}
+
 bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) {
+	owningTask_ = owningTask;
 	return super::initWithTask(owningTask, securityToken, type, properties);
 }
 
@@ -173,6 +322,16 @@ void AGXDeviceUserClient::stop(IOService *provider) {
 }
 
 IOReturn AGXDeviceUserClient::clientClose(void) {
+	if (owner_ && clientId_ != 0U) {
+		owner_->lock();
+		unixnu::nv::NvidiaAcceleratorCore *core = owner_->activeCore();
+		if (core && core->isAttached()) {
+			core->channels().destroyAllForClient(clientId_);
+			core->memory().freeAllForClient(clientId_);
+			core->invalidateTlbIfDirty();
+		}
+		owner_->unlock();
+	}
 	if (!isInactive()) {
 		terminate();
 	}
@@ -188,10 +347,6 @@ IOReturn AGXDeviceUserClient::externalMethod(
 	if (!owner_ || !args) {
 		return kIOReturnBadArgument;
 	}
-	unixnu::nv::NvidiaAcceleratorCore *core = owner_->activeCore();
-	if (!core || !core->isAttached()) {
-		return kIOReturnNotReady;
-	}
 	if (selector >= NNV_SEL_MAX) {
 		return kIOReturnUnsupported;
 	}
@@ -199,13 +354,127 @@ IOReturn AGXDeviceUserClient::externalMethod(
 	    args->structureOutputSize > NATIVE_NV_MIG_MAX_BYTES) {
 		return kIOReturnBadArgument;
 	}
+
+	if (selector == NNV_SEL_IMPORT_USER_RANGE) {
+		if (!args->structureInput || args->structureInputSize != sizeof(NativeNvidiaImportUserRangeReq) ||
+		    !args->structureOutput || args->structureOutputSize < sizeof(NativeNvidiaImportUserRangeResp)) {
+			return kIOReturnBadArgument;
+		}
+		NativeNvidiaImportUserRangeReq req{};
+		NativeNvidiaImportUserRangeResp resp{};
+		memcpy(&req, args->structureInput, sizeof(req));
+		if (req.hdr.abiVersion != NATIVE_NV_ABI_VERSION) {
+			resp.status = NNV_ERR_VERSION_MISMATCH;
+		} else if (req.hdr.selector != selector || req.hdr.structSize != sizeof(req) ||
+		           !owningTask_ || req.userAddr == 0ULL || req.sizeBytes == 0ULL ||
+		           (req.userAddr & 0xFFFULL) != 0ULL || (req.sizeBytes & 0xFFFULL) != 0ULL ||
+		           req.sizeBytes > (256ULL << 20U)) {
+			resp.status = NNV_ERR_INVALID_ARG;
+		} else {
+			size_t pageCount = static_cast<size_t>(req.sizeBytes / NNV_PAGE_SIZE_4K);
+			auto *pages = static_cast<uint64_t *>(IOMalloc(pageCount * sizeof(uint64_t)));
+			auto *ic = static_cast<UserImportCtx *>(IOMalloc(sizeof(UserImportCtx)));
+			if (!pages || !ic) {
+				if (pages) IOFree(pages, pageCount * sizeof(uint64_t));
+				if (ic) IOFree(ic, sizeof(UserImportCtx));
+				resp.status = NNV_ERR_NO_MEMORY;
+			} else {
+				ic->desc = IOMemoryDescriptor::withAddressRange(
+					static_cast<mach_vm_address_t>(req.userAddr),
+					static_cast<mach_vm_size_t>(req.sizeBytes),
+					kIODirectionInOut,
+					owningTask_);
+				ic->kmap = nullptr;
+				bool ok = false;
+				if (ic->desc && ic->desc->prepare(kIODirectionInOut) == kIOReturnSuccess) {
+					ic->kmap = ic->desc->map(kIOMapDefaultCache);
+					ok = true;
+					for (size_t i = 0U; i < pageCount; ++i) {
+						IOByteCount segLen = 0U;
+						uint64_t pa = static_cast<uint64_t>(
+							ic->desc->getPhysicalSegment(static_cast<IOByteCount>(i * NNV_PAGE_SIZE_4K),
+							                             &segLen, kIOMemoryMapperNone));
+						if (pa == 0ULL || (pa & 0xFFFULL) != 0ULL || segLen < NNV_PAGE_SIZE_4K) {
+							ok = false;
+							break;
+						}
+						pages[i] = pa;
+					}
+					if (!ok) {
+						if (ic->kmap) { ic->kmap->release(); ic->kmap = nullptr; }
+						ic->desc->complete(kIODirectionInOut);
+					}
+				}
+				if (!ok) {
+					if (ic->desc) ic->desc->release();
+					IOFree(ic, sizeof(UserImportCtx));
+					IOFree(pages, pageCount * sizeof(uint64_t));
+					resp.status = NNV_ERR_NO_MEMORY;
+				} else {
+					void *cpuVirt = ic->kmap ? reinterpret_cast<void *>(ic->kmap->getVirtualAddress()) : nullptr;
+					owner_->lock();
+					unixnu::nv::NvidiaAcceleratorCore *core = owner_->activeCore();
+					if (!core || !core->isAttached()) {
+						resp.status = NNV_ERR_UNSUPPORTED;
+					} else {
+						resp.status = core->memory().importExternalPages(
+							pages, pageCount, cpuVirt, req.memFlags, clientId_,
+							ic, releaseUserImport,
+							&resp.boHandle, &resp.gpuVa, &resp.mappedBytes);
+						if (resp.status == NNV_OK) {
+							core->invalidateTlbIfDirty();
+							if (!firstImportLogged_) {
+								firstImportLogged_ = true;
+								NVACC_LOG("NvidiaGpu: first import cid=%u bo=%u bytes=%llu va=0x%llx\n",
+								          clientId_, resp.boHandle,
+								          static_cast<unsigned long long>(resp.mappedBytes),
+								          static_cast<unsigned long long>(resp.gpuVa));
+							}
+						}
+					}
+					owner_->unlock();
+					IOFree(pages, pageCount * sizeof(uint64_t));
+					if (resp.status != NNV_OK) {
+						releaseUserImport(ic, cpuVirt, req.sizeBytes);
+					}
+				}
+			}
+		}
+		memcpy(args->structureOutput, &resp, sizeof(resp));
+		args->structureOutputSize = sizeof(resp);
+		return kIOReturnSuccess;
+	}
+
+	owner_->lock();
+	unixnu::nv::NvidiaAcceleratorCore *core = owner_->activeCore();
+	if (!core || !core->isAttached()) {
+		owner_->unlock();
+		return kIOReturnNotReady;
+	}
 	size_t outLen = args->structureOutputSize;
-	int rc = core->client().dispatch(
+	int rc = core->client().dispatchForClient(
+		clientId_,
 		selector,
 		args->structureInput,
 		args->structureInputSize,
 		args->structureOutput,
 		&outLen);
+	if (selector == NNV_SEL_MAP_BO || selector == NNV_SEL_UNMAP_BO) {
+		core->invalidateTlbIfDirty();
+	}
+	bool logCh = (selector == NNV_SEL_CREATE_CHANNEL && rc == NNV_OK && !firstChannelLogged_);
+	bool logSub = (selector == NNV_SEL_SUBMIT_GPFIFO && rc == NNV_OK && !firstSubmitLogged_);
+	if (logCh) firstChannelLogged_ = true;
+	if (logSub) firstSubmitLogged_ = true;
+	owner_->unlock();
+
+	if (logCh) {
+		NVACC_LOG("NvidiaGpu: first channel create cid=%u\n", clientId_);
+	}
+	if (logSub) {
+		NVACC_LOG("NvidiaGpu: first submit cid=%u\n", clientId_);
+	}
+
 	args->structureOutputSize = static_cast<uint32_t>(outLen);
 	// When a structured response payload carrying resp.status was written, return
 	// kIOReturnSuccess so userspace reads the exact ABI status from the struct.
@@ -220,26 +489,50 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
 		return kIOReturnBadArgument;
 	}
 	*memory = nullptr;
-	if (type != kNvFenceMemType) {
-		return kIOReturnUnsupported;
-	}
+	owner_->lock();
 	unixnu::nv::NvidiaAcceleratorCore *core = owner_->activeCore();
 	if (!core || !core->isAttached()) {
+		owner_->unlock();
 		return kIOReturnNotReady;
 	}
-	uint64_t fencePhys = core->memory().fencePagePhys();
-	if (fencePhys == 0ULL) {
-		return kIOReturnNotReady;
+	if (type == kNvFenceMemType) {
+		uint64_t fencePhys = core->memory().fencePagePhys();
+		owner_->unlock();
+		if (fencePhys == 0ULL) {
+			return kIOReturnNotReady;
+		}
+		IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+			static_cast<IOPhysicalAddress>(fencePhys),
+			sizeof(NativeNvidiaFencePage),
+			kIODirectionIn);
+		if (!desc) {
+			return kIOReturnNoMemory;
+		}
+		*options = kIOMapReadOnly;
+		*memory = desc;
+		return kIOReturnSuccess;
 	}
-	IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
-		static_cast<IOPhysicalAddress>(fencePhys),
-		sizeof(NativeNvidiaFencePage),
-		kIODirectionIn);
-	if (!desc) {
-		return kIOReturnNoMemory;
+	if ((type & NATIVE_NV_BO_MEM_TYPE_FLAG) != 0U) {
+		uint32_t boHandle = type & ~NATIVE_NV_BO_MEM_TYPE_FLAG;
+		const unixnu::nv::NvidiaBoRecord *bo = core->memory().findBo(boHandle);
+		uint64_t phys = (bo && bo->ownerClientId == clientId_ && !bo->imported) ? bo->physAddr : 0ULL;
+		uint64_t sz = (bo && bo->ownerClientId == clientId_ && !bo->imported) ? bo->sizeBytes : 0ULL;
+		owner_->unlock();
+		if (phys == 0ULL || sz == 0ULL) {
+			return kIOReturnNotFound;
+		}
+		IOMemoryDescriptor *desc = IOMemoryDescriptor::withPhysicalAddress(
+			static_cast<IOPhysicalAddress>(phys),
+			static_cast<IOByteCount>(sz),
+			kIODirectionInOut);
+		if (!desc) {
+			return kIOReturnNoMemory;
+		}
+		*options = kIOMapInhibitCache;
+		*memory = desc;
+		return kIOReturnSuccess;
 	}
-	*options = kIOMapReadOnly;
-	*memory = desc;
-	return kIOReturnSuccess;
+	owner_->unlock();
+	return kIOReturnUnsupported;
 }
 #endif

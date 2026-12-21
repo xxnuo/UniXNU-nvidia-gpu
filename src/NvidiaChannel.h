@@ -14,7 +14,7 @@
 
 namespace unixnu::nv {
 
-constexpr uint32_t NNV_MAX_CHANNELS    = 16U;
+constexpr uint32_t NNV_MAX_CHANNELS    = 64U;
 constexpr uint32_t NNV_MAX_RUNLISTS    = 4U;
 constexpr uint32_t NNV_RAMIN_SIZE_B    = 4096U;
 constexpr uint32_t NNV_RAMFC_SIZE_B    = 512U;
@@ -53,6 +53,7 @@ struct NvidiaChannelSlot {
 	bool inUse = false;
 	bool runlistBound = false;
 	uint32_t handle = 0U;
+	uint32_t ownerClientId = 0U;
 	uint32_t hwChannelId = 0U;
 	uint32_t runlistId = 0U;
 	uint32_t chramBase = 0U;
@@ -86,11 +87,14 @@ public:
 	int rebuildAndSubmitRunlist(uint32_t runlistId);
 
 	int createChannel(uint32_t engineClass, uint32_t gpfifoEntries, uint32_t fenceSlot,
-	                  uint32_t *handleOut, uint32_t *hwIdOut, uint64_t *gpfifoVaOut, uint64_t *userdVaOut);
-	int destroyChannel(uint32_t channelHandle);
+	                  uint32_t *handleOut, uint32_t *hwIdOut, uint64_t *gpfifoVaOut, uint64_t *userdVaOut,
+	                  uint32_t ownerClientId = 0U);
+	int destroyChannel(uint32_t channelHandle, uint32_t ownerClientId = 0U, bool enforceOwner = false);
+	void destroyAllForClient(uint32_t ownerClientId);
 	bool setChannelRunlist(uint32_t channelHandle, uint32_t runlistId, uint32_t rlengId, uint32_t engIntrVector);
 	int submitGpfifo(uint32_t channelHandle, const NativeNvidiaGpfifoEntry *entries, uint32_t count,
-	                 uint64_t fenceValue, uint32_t *gpPutOut);
+	                 uint64_t fenceValue, uint32_t *gpPutOut,
+	                 uint32_t ownerClientId = 0U, bool enforceOwner = false);
 	void signalFence(uint32_t fenceSlot, uint64_t completedValue, uint64_t timestampNs);
 
 	static void encodeRunlistTsgEntry(

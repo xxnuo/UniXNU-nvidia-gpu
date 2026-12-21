@@ -64,7 +64,7 @@ struct XnuAllocRec {
 	bool prepared;
 };
 
-constexpr size_t kMaxAllocRecs = 512U;
+constexpr size_t kMaxAllocRecs = 4096U;
 
 struct Ga10bXnuState {
 	bool probed = false;

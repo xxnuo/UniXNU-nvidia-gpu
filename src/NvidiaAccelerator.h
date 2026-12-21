@@ -27,12 +27,14 @@ public:
 	NvidiaMemoryManager &memory() { return memory_; }
 	NvidiaGmmu &gmmu() { return gmmu_; }
 	const NvidiaHal *hal() const { return hal_; }
+	void invalidateTlbIfDirty();
 	bool isAttached() const { return attached_; }
 	const char *lastFailStep() const { return lastFailStep_; }
 	int lastFailRc() const { return lastFailRc_; }
 
 private:
 	NvidiaHal *hal_ = nullptr;
+	NvidiaMmioOps mmio_{};
 	NvidiaGmmu gmmu_{};
 	NvidiaMemoryManager memory_{};
 	NvidiaChannelManager channels_{};
@@ -45,20 +47,42 @@ private:
 } // namespace unixnu::nv
 
 #if defined(__APPLE__) && defined(KERNEL)
+#include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 
-class AGXAccelerator final : public IOService {
+class IOAccelerator : public IOService {
+	OSDeclareAbstractStructors(IOAccelerator)
+};
+static_assert(sizeof(IOService) == 136 && sizeof(IOAccelerator) == 136,
+              "IOAccelerator ABI size mismatch for macOS 27.3 26C5035r");
+
+class AGXAccelerator final : public IOAccelerator {
 	OSDeclareDefaultStructors(AGXAccelerator)
 public:
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
-	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) override;
+	OSObject *copyProperty(const OSSymbol *aKey) const APPLE_KEXT_OVERRIDE;
+	OSObject *copyProperty(const OSString *aKey) const APPLE_KEXT_OVERRIDE;
+	OSObject *copyProperty(const char *aKey) const APPLE_KEXT_OVERRIDE;
+	IOReturn newUserClient(
+		task_t owningTask,
+		void *securityID,
+		UInt32 type,
+		OSDictionary *properties,
+		IOUserClient **handler) APPLE_KEXT_OVERRIDE;
 	void attachExternalCore(unixnu::nv::NvidiaAcceleratorCore *core);
 	unixnu::nv::NvidiaAcceleratorCore *activeCore();
+	void lock() const;
+	void unlock() const;
 private:
-	unixnu::nv::NvidiaAcceleratorCore core_{};
 	unixnu::nv::NvidiaAcceleratorCore *externalCore_ = nullptr;
+	IOLock *ioLock_ = nullptr;
+	uint32_t nextClientId_ = 1U;
+	uint32_t foreignOpenLogCount_ = 0U;
+	bool openedLogged_ = false;
+	mutable bool pluginNameLogged_ = false;
+	mutable bool pluginClassLogged_ = false;
 };
 
 class AGXDeviceUserClient final : public IOUserClient {
@@ -75,8 +99,14 @@ public:
 		OSObject *target,
 		void *reference) override;
 	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
+	void setClientIdentity(uint32_t clientId, task_t owningTask);
 private:
 	AGXAccelerator *owner_ = nullptr;
+	task_t owningTask_ = nullptr;
+	uint32_t clientId_ = 0U;
+	bool firstChannelLogged_ = false;
+	bool firstImportLogged_ = false;
+	bool firstSubmitLogged_ = false;
 };
 #endif
 

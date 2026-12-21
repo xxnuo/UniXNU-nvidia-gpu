@@ -136,6 +136,9 @@ int NvidiaChannelManager::rebuildAndSubmitRunlist(uint32_t runlistId) {
 		encodeRunlistTsgEntry(&entries[n++], ch.hwChannelId, 1U, 128U);
 		encodeRunlistChannelEntry(&entries[n++], ch.hwChannelId, raminRec->physAddr, userdRec->physAddr, hal_->isIoCoherent());
 	}
+	if (n > 0U) {
+		nvCleanInvalidateRange(entries, static_cast<size_t>(n) * sizeof(NvidiaRunlistEntry));
+	}
 #if defined(__aarch64__) || defined(__arm64__)
 	__asm__ volatile("dsb sy" ::: "memory");
 #else
@@ -195,7 +198,8 @@ int NvidiaChannelManager::createChannel(
 	uint32_t *handleOut,
 	uint32_t *hwIdOut,
 	uint64_t *gpfifoVaOut,
-	uint64_t *userdVaOut) {
+	uint64_t *userdVaOut,
+	uint32_t ownerClientId) {
 	if (!hal_ || !gmmu_ || !mem_ || !handleOut || fenceSlot >= NATIVE_NV_FENCE_SLOTS) {
 		return NNV_ERR_INVALID_ARG;
 	}
@@ -274,9 +278,11 @@ int NvidiaChannelManager::createChannel(
 		const NvidiaBoRecord *grRec = mem_->findBo(grCtxBo);
 		const NvidiaBoRecord *hdrRec = mem_->findBo(ctxHeaderBo);
 		memcpy(grRec->cpuVirt, grGolden_.goldenCpu, grGolden_.goldenBytes);
+		nvCleanInvalidateRange(grRec->cpuVirt, grGolden_.goldenBytes);
 		HalGa10b::initGrCtxHeader(
 			static_cast<uint32_t *>(hdrRec->cpuVirt),
 			grCtxVa, patchCtxVa, grGolden_.privAccessMapVa);
+		nvCleanInvalidateRange(hdrRec->cpuVirt, 4096U);
 	}
 
 	// Populate RAMIN (RAMFC first, then PDB at words [128..129], plus GR ctx_header ptr if present).
@@ -299,11 +305,13 @@ int NvidiaChannelManager::createChannel(
 	if (ctxHeaderVa != 0ULL) {
 		HalGa10b::setRaminGrPtr(raminW, ctxHeaderVa);
 	}
+	nvCleanInvalidateRange(raminW, NNV_RAMIN_SIZE_B);
 
 	NvidiaChannelSlot &ch = channels_[slotIdx];
 	ch.inUse          = true;
 	ch.runlistBound   = hasTarget;
 	ch.handle         = nextHandle_++;
+	ch.ownerClientId  = ownerClientId;
 	ch.hwChannelId    = hwChid;
 	ch.runlistId      = hasTarget ? target.runlistId : 0U;
 	ch.chramBase      = hasTarget ? target.chramBase : 0U;
@@ -326,6 +334,7 @@ int NvidiaChannelManager::createChannel(
 
 	if (hasTarget && c.chipId == NATIVE_NV_CHIP_GA10B && mmio_.write32) {
 		auto *ga = static_cast<HalGa10b *>(hal_);
+		(void)gmmu_->takeTlbDirty();
 		(void)ga->invalidateMmuTlb(mmio_, gmmu_->rootPdbPhys());
 		(void)ga->enableChannel(mmio_, target.chramBase, hwChid, true);
 		int rrc = rebuildAndSubmitRunlist(target.runlistId);
@@ -342,9 +351,12 @@ int NvidiaChannelManager::createChannel(
 	return NNV_OK;
 }
 
-int NvidiaChannelManager::destroyChannel(uint32_t channelHandle) {
+int NvidiaChannelManager::destroyChannel(uint32_t channelHandle, uint32_t ownerClientId, bool enforceOwner) {
 	for (auto &ch : channels_) {
 		if (ch.inUse && ch.handle == channelHandle) {
+			if (enforceOwner && ch.ownerClientId != ownerClientId) {
+				return NNV_ERR_NOT_FOUND;
+			}
 			NvidiaChannelSlot saved = ch;
 			ch = NvidiaChannelSlot{};
 			if (saved.runlistBound && hal_ && hal_->caps().chipId == NATIVE_NV_CHIP_GA10B && mmio_.write32) {
@@ -367,6 +379,22 @@ int NvidiaChannelManager::destroyChannel(uint32_t channelHandle) {
 		}
 	}
 	return NNV_ERR_NOT_FOUND;
+}
+
+void NvidiaChannelManager::destroyAllForClient(uint32_t ownerClientId) {
+	if (ownerClientId == 0U) {
+		return;
+	}
+	uint32_t handles[NNV_MAX_CHANNELS]{};
+	size_t count = 0U;
+	for (const auto &ch : channels_) {
+		if (ch.inUse && ch.ownerClientId == ownerClientId) {
+			handles[count++] = ch.handle;
+		}
+	}
+	for (size_t i = 0U; i < count; ++i) {
+		(void)destroyChannel(handles[i], ownerClientId, true);
+	}
 }
 
 bool NvidiaChannelManager::setChannelRunlist(
@@ -395,6 +423,7 @@ bool NvidiaChannelManager::setChannelRunlist(
 		if (ch.ctxHeaderGpuVa != 0ULL) {
 			HalGa10b::setRaminGrPtr(raminW, ch.ctxHeaderGpuVa);
 		}
+		nvCleanInvalidateRange(raminW, NNV_RAMIN_SIZE_B);
 		return true;
 	}
 	return false;
@@ -405,7 +434,9 @@ int NvidiaChannelManager::submitGpfifo(
 	const NativeNvidiaGpfifoEntry *entries,
 	uint32_t count,
 	uint64_t fenceValue,
-	uint32_t *gpPutOut) {
+	uint32_t *gpPutOut,
+	uint32_t ownerClientId,
+	bool enforceOwner) {
 	if (!hal_ || !mem_ || !entries || count == 0U || count > NATIVE_NV_MAX_GPFIFO_BATCH) {
 		return NNV_ERR_INVALID_ARG;
 	}
@@ -419,6 +450,9 @@ int NvidiaChannelManager::submitGpfifo(
 	if (!ch) {
 		return NNV_ERR_NOT_FOUND;
 	}
+	if (enforceOwner && ch->ownerClientId != ownerClientId) {
+		return NNV_ERR_NOT_FOUND;
+	}
 	const NvidiaBoRecord *gpRec    = mem_->findBo(ch->gpfifoBo);
 	const NvidiaBoRecord *userdRec = mem_->findBo(ch->userdBo);
 	if (!gpRec || !userdRec) {
@@ -427,6 +461,7 @@ int NvidiaChannelManager::submitGpfifo(
 
 	auto *ring = static_cast<NativeNvidiaGpfifoEntry *>(gpRec->cpuVirt);
 	auto *userd = static_cast<volatile uint32_t *>(userdRec->cpuVirt);
+	nvCleanInvalidateRange(userdRec->cpuVirt, NNV_USERD_SIZE_B);
 	uint32_t mask = ch->gpfifoEntries - 1U;
 	uint32_t gpGet = userd[kRamUserdGpGetW] & mask;
 	uint32_t used = (ch->gpPut + ch->gpfifoEntries - gpGet) & mask;
@@ -435,17 +470,30 @@ int NvidiaChannelManager::submitGpfifo(
 		return NNV_ERR_BUSY;
 	}
 
+	uint32_t oldPut = ch->gpPut;
 	for (uint32_t i = 0U; i < count; ++i) {
 		// Validate each pushbuffer entry carries non-zero dword length in GP_ENTRY1[30:10].
 		uint32_t lenDw = (entries[i].entry1 >> 10U) & 0x001FFFFFU;
 		if (lenDw == 0U) {
 			return NNV_ERR_INVALID_ARG;
 		}
-		ring[(ch->gpPut + i) & mask] = entries[i];
+		ring[(oldPut + i) & mask] = entries[i];
 	}
-	ch->gpPut = (ch->gpPut + count) & mask;
+	if (oldPut + count <= ch->gpfifoEntries) {
+		nvCleanInvalidateRange(&ring[oldPut], static_cast<size_t>(count) * sizeof(NativeNvidiaGpfifoEntry));
+	} else {
+		uint32_t firstPart = ch->gpfifoEntries - oldPut;
+		uint32_t secondPart = count - firstPart;
+		nvCleanInvalidateRange(&ring[oldPut], static_cast<size_t>(firstPart) * sizeof(NativeNvidiaGpfifoEntry));
+		nvCleanInvalidateRange(&ring[0], static_cast<size_t>(secondPart) * sizeof(NativeNvidiaGpfifoEntry));
+	}
+	ch->gpPut = (oldPut + count) & mask;
 	ch->lastFence = fenceValue;
 	userd[kRamUserdGpPutW] = ch->gpPut;
+	nvCleanInvalidateRange(const_cast<const uint32_t *>(userd + kRamUserdGpPutW), sizeof(uint32_t));
+	if (hal_->caps().chipId == NATIVE_NV_CHIP_GA10B && gmmu_ && gmmu_->takeTlbDirty() && mmio_.write32) {
+		(void)static_cast<HalGa10b *>(hal_)->invalidateMmuTlb(mmio_, gmmu_->rootPdbPhys());
+	}
 #if defined(__aarch64__) || defined(__arm64__)
 	__asm__ volatile("dsb sy" ::: "memory");
 #else

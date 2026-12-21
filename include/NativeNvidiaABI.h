@@ -20,6 +20,10 @@ extern "C" {
 #define NATIVE_NV_MAX_GPFIFO_BATCH      128U
 #define NATIVE_NV_MAX_MAP_PAGES         256U
 #define NATIVE_NV_FENCE_SLOTS           64U
+#define NATIVE_NV_OPEN_TYPE_METAL       0x4E56U
+#define NATIVE_NV_BO_MEM_TYPE_FLAG      0x80000000U
+#define NNV_SYNC_FLAG_FOR_GPU           (1U << 0)
+#define NNV_SYNC_FLAG_FOR_CPU           (1U << 1)
 
 // Hardware chip IDs matching NativeMetal `air_to_nir_cabi.h` and `pushbuf-nvidia`.
 #define NATIVE_NV_CHIP_GA10B            0x0000017bU
@@ -37,6 +41,8 @@ enum NativeNvidiaSelector {
 	NNV_SEL_DESTROY_CHANNEL   = 6,
 	NNV_SEL_SUBMIT_GPFIFO     = 7,
 	NNV_SEL_WAIT_FENCE        = 8,
+	NNV_SEL_IMPORT_USER_RANGE = 9,
+	NNV_SEL_SYNC_BO           = 10,
 	NNV_SEL_MAX
 };
 
@@ -201,6 +207,36 @@ typedef struct NativeNvidiaWaitFenceResp {
 	uint64_t completedValue;
 } NativeNvidiaWaitFenceResp;
 
+// Zero-copy userspace page-range import request / response.
+typedef struct NativeNvidiaImportUserRangeReq {
+	NativeNvidiaHeader hdr;
+	uint64_t userAddr;
+	uint64_t sizeBytes;
+	uint32_t memFlags;
+	uint32_t pageSizeBytes;
+} NativeNvidiaImportUserRangeReq;
+
+typedef struct NativeNvidiaImportUserRangeResp {
+	int32_t  status;
+	uint32_t boHandle;
+	uint64_t gpuVa;
+	uint64_t mappedBytes;
+} NativeNvidiaImportUserRangeResp;
+
+// Explicit BO cache maintenance request / response.
+typedef struct NativeNvidiaSyncBoReq {
+	NativeNvidiaHeader hdr;
+	uint32_t boHandle;
+	uint32_t syncFlags;
+	uint64_t offsetBytes;
+	uint64_t lengthBytes;
+} NativeNvidiaSyncBoReq;
+
+typedef struct NativeNvidiaSyncBoResp {
+	int32_t  status;
+	uint32_t reserved;
+} NativeNvidiaSyncBoResp;
+
 // Read-only shared fence page mapped into userspace clients (exact 4096 bytes).
 typedef struct NativeNvidiaFencePage {
 	volatile uint32_t magic;        // 'NVFN' = 0x4E46564E
@@ -224,6 +260,10 @@ static_assert(sizeof(NativeNvidiaMapBoReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limi
 static_assert(sizeof(NativeNvidiaCreateChannelReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
 static_assert(sizeof(NativeNvidiaSubmitReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
 static_assert(sizeof(NativeNvidiaWaitFenceReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
+static_assert(sizeof(NativeNvidiaImportUserRangeReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
+static_assert(sizeof(NativeNvidiaImportUserRangeResp) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
+static_assert(sizeof(NativeNvidiaSyncBoReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
+static_assert(sizeof(NativeNvidiaSyncBoResp) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
 static_assert(sizeof(NativeNvidiaFencePage) == 4096, "fence page must be 4 KiB");
 }
 #endif

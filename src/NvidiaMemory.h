@@ -12,8 +12,8 @@
 
 namespace unixnu::nv {
 
-constexpr uint32_t NNV_MAX_BOS      = 128U;
-constexpr uint32_t NNV_MAX_MAPPINGS = 256U;
+constexpr uint32_t NNV_MAX_BOS      = 2048U;
+constexpr uint32_t NNV_MAX_MAPPINGS = 2048U;
 
 struct NvidiaBoBackingOps {
 	void *ctx;
@@ -23,12 +23,16 @@ struct NvidiaBoBackingOps {
 
 struct NvidiaBoRecord {
 	bool inUse = false;
+	bool imported = false;
 	uint32_t handle = 0U;
+	uint32_t ownerClientId = 0U;
 	uint32_t mapCount = 0U;
 	uint32_t memFlags = 0U;
 	uint64_t physAddr = 0ULL;
 	void *cpuVirt = nullptr;
 	uint64_t sizeBytes = 0ULL;
+	void *importCtx = nullptr;
+	void (*importRelease)(void *importCtx, void *cpuVirt, uint64_t sizeBytes) = nullptr;
 };
 
 struct NvidiaMappingRecord {
@@ -46,10 +50,23 @@ public:
 	bool init(const NvidiaBoBackingOps &ops, NvidiaGmmu *gmmu);
 	void shutdown();
 
-	int allocBo(uint64_t sizeBytes, uint32_t memFlags, uint32_t alignBytes, uint32_t *handleOut, uint64_t *allocBytesOut, uint64_t *physHintOut);
-	int freeBo(uint32_t boHandle);
-	int mapBo(uint32_t boHandle, uint32_t pageSizeBytes, uint64_t requestedVa, uint64_t offsetBytes, uint64_t lengthBytes, uint32_t mapFlags, uint64_t *gpuVaOut, uint64_t *mappedBytesOut);
-	int unmapBo(uint64_t gpuVa, uint64_t lengthBytes);
+	int allocBo(uint64_t sizeBytes, uint32_t memFlags, uint32_t alignBytes,
+	            uint32_t *handleOut, uint64_t *allocBytesOut, uint64_t *physHintOut,
+	            uint32_t ownerClientId = 0U);
+	int importExternalPages(const uint64_t *physPages4K, size_t pageCount, void *cpuVirt,
+	                        uint32_t memFlags, uint32_t ownerClientId,
+	                        void *importCtx, void (*releaseCb)(void *importCtx, void *cpuVirt, uint64_t sizeBytes),
+	                        uint32_t *handleOut, uint64_t *gpuVaOut, uint64_t *mappedBytesOut);
+	int freeBo(uint32_t boHandle, uint32_t ownerClientId = 0U, bool enforceOwner = false);
+	int mapBo(uint32_t boHandle, uint32_t pageSizeBytes, uint64_t requestedVa,
+	          uint64_t offsetBytes, uint64_t lengthBytes, uint32_t mapFlags,
+	          uint64_t *gpuVaOut, uint64_t *mappedBytesOut,
+	          uint32_t ownerClientId = 0U, bool enforceOwner = false);
+	int unmapBo(uint64_t gpuVa, uint64_t lengthBytes,
+	            uint32_t ownerClientId = 0U, bool enforceOwner = false);
+	int syncBo(uint32_t boHandle, uint32_t syncFlags, uint64_t offsetBytes, uint64_t lengthBytes,
+	           uint32_t ownerClientId = 0U, bool enforceOwner = false);
+	void freeAllForClient(uint32_t ownerClientId);
 
 	const NvidiaBoRecord *findBo(uint32_t boHandle) const;
 	NativeNvidiaFencePage *fencePage() { return fencePage_; }

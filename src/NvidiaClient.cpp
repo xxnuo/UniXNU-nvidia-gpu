@@ -33,9 +33,14 @@ int NvidiaClient::validateHeader(const void *inBuf, size_t inSize, uint32_t sele
 }
 
 int NvidiaClient::dispatch(uint32_t selector, const void *inBuf, size_t inSize, void *outBuf, size_t *outSizeInOut) {
+	return dispatchForClient(0U, selector, inBuf, inSize, outBuf, outSizeInOut);
+}
+
+int NvidiaClient::dispatchForClient(uint32_t clientId, uint32_t selector, const void *inBuf, size_t inSize, void *outBuf, size_t *outSizeInOut) {
 	if (!hal_ || !mem_ || !ch_ || selector >= NNV_SEL_MAX) {
 		return NNV_ERR_INVALID_ARG;
 	}
+	bool enforceOwner = (clientId != 0U);
 	size_t outCap = outSizeInOut ? *outSizeInOut : 0U;
 
 	switch (selector) {
@@ -56,7 +61,8 @@ int NvidiaClient::dispatch(uint32_t selector, const void *inBuf, size_t inSize, 
 		NativeNvidiaAllocBoResp resp{};
 		memcpy(&req, inBuf, sizeof(req));
 		resp.status = mem_->allocBo(req.sizeBytes, req.memFlags, req.alignBytes,
-		                            &resp.boHandle, &resp.allocatedBytes, &resp.physAddrHint);
+		                            &resp.boHandle, &resp.allocatedBytes, &resp.physAddrHint,
+		                            clientId);
 		memcpy(outBuf, &resp, sizeof(resp));
 		*outSizeInOut = sizeof(resp);
 		return resp.status;
@@ -67,7 +73,7 @@ int NvidiaClient::dispatch(uint32_t selector, const void *inBuf, size_t inSize, 
 		NativeNvidiaFreeBoReq req{};
 		memcpy(&req, inBuf, sizeof(req));
 		if (outSizeInOut) *outSizeInOut = 0U;
-		return mem_->freeBo(req.boHandle);
+		return mem_->freeBo(req.boHandle, clientId, enforceOwner);
 	}
 	case NNV_SEL_MAP_BO: {
 		int rc = validateHeader(inBuf, inSize, selector, sizeof(NativeNvidiaMapBoReq));
@@ -79,7 +85,7 @@ int NvidiaClient::dispatch(uint32_t selector, const void *inBuf, size_t inSize, 
 		memcpy(&req, inBuf, sizeof(req));
 		resp.status = mem_->mapBo(req.boHandle, req.pageSizeBytes, req.requestedGpuVa,
 		                          req.offsetBytes, req.lengthBytes, req.mapFlags,
-		                          &resp.gpuVa, &resp.mappedBytes);
+		                          &resp.gpuVa, &resp.mappedBytes, clientId, enforceOwner);
 		memcpy(outBuf, &resp, sizeof(resp));
 		*outSizeInOut = sizeof(resp);
 		return resp.status;
@@ -90,7 +96,7 @@ int NvidiaClient::dispatch(uint32_t selector, const void *inBuf, size_t inSize, 
 		NativeNvidiaUnmapBoReq req{};
 		memcpy(&req, inBuf, sizeof(req));
 		if (outSizeInOut) *outSizeInOut = 0U;
-		return mem_->unmapBo(req.gpuVa, req.lengthBytes);
+		return mem_->unmapBo(req.gpuVa, req.lengthBytes, clientId, enforceOwner);
 	}
 	case NNV_SEL_CREATE_CHANNEL: {
 		int rc = validateHeader(inBuf, inSize, selector, sizeof(NativeNvidiaCreateChannelReq));
@@ -103,7 +109,7 @@ int NvidiaClient::dispatch(uint32_t selector, const void *inBuf, size_t inSize, 
 		resp.fenceSlot = req.fenceSlot;
 		resp.status = ch_->createChannel(req.engineClass, req.gpfifoEntries, req.fenceSlot,
 		                                 &resp.channelHandle, &resp.hwChannelId,
-		                                 &resp.gpfifoGpuVa, &resp.userdGpuVa);
+		                                 &resp.gpfifoGpuVa, &resp.userdGpuVa, clientId);
 		memcpy(outBuf, &resp, sizeof(resp));
 		*outSizeInOut = sizeof(resp);
 		return resp.status;
@@ -114,7 +120,7 @@ int NvidiaClient::dispatch(uint32_t selector, const void *inBuf, size_t inSize, 
 		NativeNvidiaDestroyChannelReq req{};
 		memcpy(&req, inBuf, sizeof(req));
 		if (outSizeInOut) *outSizeInOut = 0U;
-		return ch_->destroyChannel(req.channelHandle);
+		return ch_->destroyChannel(req.channelHandle, clientId, enforceOwner);
 	}
 	case NNV_SEL_SUBMIT_GPFIFO: {
 		int rc = validateHeader(inBuf, inSize, selector, sizeof(NativeNvidiaSubmitReq));
@@ -125,7 +131,7 @@ int NvidiaClient::dispatch(uint32_t selector, const void *inBuf, size_t inSize, 
 		NativeNvidiaSubmitResp resp{};
 		memcpy(&req, inBuf, sizeof(req));
 		resp.status = ch_->submitGpfifo(req.channelHandle, req.entries, req.entryCount,
-		                                req.fenceValue, &resp.gpPut);
+		                                req.fenceValue, &resp.gpPut, clientId, enforceOwner);
 		resp.submittedFence = req.fenceValue;
 		memcpy(outBuf, &resp, sizeof(resp));
 		*outSizeInOut = sizeof(resp);
@@ -146,6 +152,32 @@ int NvidiaClient::dispatch(uint32_t selector, const void *inBuf, size_t inSize, 
 			resp.completedValue = fp->completed[req.fenceSlot];
 			resp.status = (resp.completedValue >= req.targetValue) ? NNV_OK : NNV_ERR_TIMEOUT;
 		}
+		memcpy(outBuf, &resp, sizeof(resp));
+		*outSizeInOut = sizeof(resp);
+		return resp.status;
+	}
+	case NNV_SEL_IMPORT_USER_RANGE: {
+		int rc = validateHeader(inBuf, inSize, selector, sizeof(NativeNvidiaImportUserRangeReq));
+		if (rc != NNV_OK) return rc;
+		if (!outBuf || outCap < sizeof(NativeNvidiaImportUserRangeResp)) {
+			return NNV_ERR_UNSUPPORTED;
+		}
+		NativeNvidiaImportUserRangeResp resp{};
+		resp.status = NNV_ERR_UNSUPPORTED;
+		memcpy(outBuf, &resp, sizeof(resp));
+		*outSizeInOut = sizeof(resp);
+		return NNV_ERR_UNSUPPORTED;
+	}
+	case NNV_SEL_SYNC_BO: {
+		int rc = validateHeader(inBuf, inSize, selector, sizeof(NativeNvidiaSyncBoReq));
+		if (rc != NNV_OK || !outBuf || outCap < sizeof(NativeNvidiaSyncBoResp)) {
+			return (rc != NNV_OK) ? rc : NNV_ERR_INVALID_ARG;
+		}
+		NativeNvidiaSyncBoReq req{};
+		NativeNvidiaSyncBoResp resp{};
+		memcpy(&req, inBuf, sizeof(req));
+		resp.status = mem_->syncBo(req.boHandle, req.syncFlags, req.offsetBytes, req.lengthBytes,
+		                           clientId, enforceOwner);
 		memcpy(outBuf, &resp, sizeof(resp));
 		*outSizeInOut = sizeof(resp);
 		return resp.status;

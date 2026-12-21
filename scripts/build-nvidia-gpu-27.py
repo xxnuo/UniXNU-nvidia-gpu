@@ -84,6 +84,7 @@ def compile_xnu_cpp(record: dict, src: pathlib.Path, dst: pathlib.Path, sdk: str
         "-Wno-unused-parameter", "-Wno-unnecessary-virtual-specifier",
         "-Wno-c99-designator", "-Wno-reorder-init-list",
         "-Wno-deprecated-enum-enum-conversion",
+        "-Wno-overloaded-virtual",
         *extra,
     ]
     subprocess.check_call(cmd, cwd=record["directory"])
@@ -197,6 +198,23 @@ def main() -> int:
     if xnu_osfmk.is_dir():
         extra += ["-I", str(xnu_osfmk)]
 
+    triple = "arm64e-apple-ios27.0"
+    rec_args = record["arguments"]
+    for idx, val in enumerate(rec_args):
+        if val in ("-target", "--target") and idx + 1 < len(rec_args):
+            triple = rec_args[idx + 1]
+            break
+        if val.startswith("--target="):
+            triple = val.split("=", 1)[1]
+            break
+
+    ioaccel_bindings = {
+        "__ZN13IOAccelerator10gMetaClassE": 0xFFFFFE000CC22B38,
+        "__ZN13IOAcceleratorC2EPK11OSMetaClass": 0xFFFFFE000AAE62E0,
+        "__ZN13IOAcceleratorD2Ev": 0xFFFFFE000AAE6350,
+    }
+    ioaccel_slide = 0x1F000000000
+
     objs = []
     for rel in CORE_SRCS + XNU_ONLY_SRCS:
         src = ROOT / rel
@@ -211,7 +229,34 @@ def main() -> int:
                 str(obj),
                 str(late),
             ])
-            objs.append(late)
+            nm_u = subprocess.check_output(["xcrun", "nm", "-u", str(late)], text=True)
+            ioaccel_undef = {
+                line.strip()
+                for line in nm_u.splitlines()
+                if "13IOAccelerator" in line
+            }
+            expected = set(ioaccel_bindings.keys())
+            if ioaccel_undef != expected:
+                raise SystemExit(
+                    f"build-nvidia-gpu-27.py: unexpected IOAccelerator imports: got {sorted(ioaccel_undef)}, expected {sorted(expected)}"
+                )
+            text_asm = ""
+            addr_asm = ""
+            for sym, addr in sorted(ioaccel_bindings.items()):
+                if sym.endswith("gMetaClassE"):
+                    addr_asm += f".globl {sym}\n.set {sym}, {addr + ioaccel_slide:#x}\n"
+                else:
+                    addr_asm += f".globl {sym}.original\n.set {sym}.original, {addr + ioaccel_slide:#x}\n"
+                    text_asm += f".globl {sym}\n{sym}:\n bti c\n b {sym}.original\n"
+            addr_s = out_dir / "original-addresses.S"
+            bind_s = out_dir / "original-bindings.S"
+            addr_o = out_dir / "original-addresses.o"
+            bind_o = out_dir / "original-bindings.o"
+            addr_s.write_text(addr_asm)
+            bind_s.write_text(text_asm)
+            subprocess.check_call(["xcrun", "clang", "-target", triple, "-mkernel", "-isysroot", sdk, "-c", str(addr_s), "-o", str(addr_o)])
+            subprocess.check_call(["xcrun", "clang", "-target", triple, "-mkernel", "-isysroot", sdk, "-c", str(bind_s), "-o", str(bind_o)])
+            objs.extend([late, addr_o, bind_o])
         else:
             objs.append(obj)
 

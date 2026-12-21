@@ -17,6 +17,7 @@ class NvidiaClient {
 public:
 	bool init(NvidiaHal *hal, NvidiaMemoryManager *mem, NvidiaChannelManager *ch);
 	int dispatch(uint32_t selector, const void *inBuf, size_t inSize, void *outBuf, size_t *outSizeInOut);
+	int dispatchForClient(uint32_t clientId, uint32_t selector, const void *inBuf, size_t inSize, void *outBuf, size_t *outSizeInOut);
 
 private:
 	int validateHeader(const void *inBuf, size_t inSize, uint32_t selector, size_t exactSize) const;
