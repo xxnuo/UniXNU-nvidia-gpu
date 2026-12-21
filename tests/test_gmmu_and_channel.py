@@ -623,6 +623,11 @@ static void testGr0GoldenCtxAndRouting() {
     uint32_t goldenSz = 0U, zcullSz = 0U;
     assert(ga.startFecsAndDiscoverGrCtxSize(grMmio, net, &goldenSz, &zcullSz, nullptr) == NNV_OK);
     assert(grMock.gpccsStartVal == 0x2U && grMock.fecsStartVal == 0x2U);
+    assert(grMock.regs[GA10B_GR_GPFIFO_CTL] == 0x00010001U);
+    assert(grMock.regs[GA10B_GR_INTR_EN] == 0x007901D3U);
+    assert(grMock.regs[GA10B_GR_PD_NUM_TPC_PER_GPC(0U)] == 0x44U);
+    assert(grMock.regs[GA10B_GR_CWD_FS] == 0x0802U);
+    assert(grMock.regs.find(0x00400134U) == grMock.regs.end());
     assert(goldenSz == 0x20000U && zcullSz == 0x1000U);
     assert(grMock.regs[0x00402000U] == 0x48U && grMock.regs[0x0040200CU] == 0x51U);
 

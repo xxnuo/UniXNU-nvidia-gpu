@@ -457,11 +457,38 @@ static void logGrFalconDiag(const char *stage) {
 	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_CTXSW_MAILBOX(1U)),
 	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_CTXSW_MAILBOX(2U)),
 	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_CTXSW_MAILBOX(3U)));
+	NVLOG("NvidiaGpu: fecs_flcn[%s] cpuctl=0x%08x bootvec=0x%08x dmactl=0x%08x hwcfg=0x%08x hwcfg2=0x%08x irq=0x%08x os=0x%08x sctl=0x%08x ctxsw_st1=0x%08x cur_ctx=0x%08x\n",
+	      stage,
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_CPUCTL),
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_BOOTVEC),
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_DMACTL),
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_HWCFG),
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_HWCFG2),
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_IRQSTAT),
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_OS),
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_SCTL),
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_CTXSW_STATUS_1),
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_CURRENT_CTX));
+	NVLOG("NvidiaGpu: gpccs_flcn[%s] bcast=(cpuctl=0x%08x bootvec=0x%08x dmactl=0x%08x hwcfg2=0x%08x irq=0x%08x sctl=0x%08x) gpc0=(cpuctl=0x%08x bootvec=0x%08x dmactl=0x%08x hwcfg2=0x%08x irq=0x%08x sctl=0x%08x)\n",
+	      stage,
+	      mmioRead32(&gState, 0U, GA10B_GR_GPCCS_BASE + GA10B_FALCON_CPUCTL),
+	      mmioRead32(&gState, 0U, GA10B_GR_GPCCS_BASE + GA10B_FALCON_BOOTVEC),
+	      mmioRead32(&gState, 0U, GA10B_GR_GPCCS_BASE + GA10B_FALCON_DMACTL),
+	      mmioRead32(&gState, 0U, GA10B_GR_GPCCS_BASE + GA10B_FALCON_HWCFG2),
+	      mmioRead32(&gState, 0U, GA10B_GR_GPCCS_BASE + GA10B_FALCON_IRQSTAT),
+	      mmioRead32(&gState, 0U, GA10B_GR_GPCCS_BASE + GA10B_FALCON_SCTL),
+	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_BASE + GA10B_FALCON_CPUCTL),
+	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_BASE + GA10B_FALCON_BOOTVEC),
+	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_BASE + GA10B_FALCON_DMACTL),
+	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_BASE + GA10B_FALCON_HWCFG2),
+	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_BASE + GA10B_FALCON_IRQSTAT),
+	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_BASE + GA10B_FALCON_SCTL));
 }
 
 static bool initGr0GoldenContext(
 	const NvidiaMmioOps &mmio,
 	const Ga10bNetlistRegions &netFull) {
+	logGrFalconDiag("pre_fecs");
 	uint32_t goldenSize = 0U, zcullSize = 0U, mb0 = 0U;
 	int frc = gState.hal->startFecsAndDiscoverGrCtxSize(mmio, netFull, &goldenSize, &zcullSize, &mb0);
 	NVLOG("NvidiaGpu: FECS start rc=%d golden=%u zcull=%u mb0=0x%08x\n", frc, goldenSize, zcullSize, mb0);

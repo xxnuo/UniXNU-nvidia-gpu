@@ -1196,6 +1196,37 @@ static uint32_t popcountU32(uint32_t v) {
 	return n;
 }
 
+static void programSmIdTopology(const NvidiaMmioOps &mmio, uint32_t numGpcs) {
+	uint32_t cwdSmId[16]{};
+	uint32_t cwdGpcTpc[4]{};
+	uint32_t tpcId = 0U;
+	uint32_t pdTpc = 0U;
+	for (uint32_t g = 0U; g < numGpcs && g < 2U; ++g) {
+		uint32_t gpcOff = g * GA10B_GR_GPC_STRIDE;
+		uint32_t gpcTpcs = mmio.read32(mmio.ctx, 0U, GA10B_GR_GPC0_FS_GPC + gpcOff) & 0x1FU;
+		if (gpcTpcs == 0U || gpcTpcs > 4U) gpcTpcs = 4U;
+		pdTpc |= (gpcTpcs & 0xFU) << (g * 4U);
+		for (uint32_t t = 0U; t < gpcTpcs; ++t) {
+			uint32_t regIdx = tpcId / 4U;
+			uint32_t shift = (tpcId % 4U) * 8U;
+			cwdGpcTpc[regIdx] |= (((g & 0xFU) << 4U) | (t & 0xFU)) << shift;
+			uint32_t smIdx = g + numGpcs * ((t & 4U) >> 2U);
+			cwdSmId[smIdx] |= (tpcId & 0xFFU) << ((t & 3U) * 8U);
+			mmio.write32(mmio.ctx, 0U, GA10B_GR_GPC0_TPC0_SM_CFG + gpcOff + t * GA10B_GR_TPC_IN_GPC_STRIDE, tpcId);
+			mmio.write32(mmio.ctx, 0U, GA10B_GR_GPC0_GPM_PD_SM_ID(t) + gpcOff, tpcId);
+			++tpcId;
+		}
+	}
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_PD_NUM_TPC_PER_GPC(0U), pdTpc);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_CWD_FS, (numGpcs & 0xFFU) | ((tpcId & 0xFFU) << 8U));
+	for (uint32_t i = 0U; i < (tpcId + 3U) / 4U; ++i) {
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_CWD_GPC_TPC_ID(i), cwdGpcTpc[i]);
+	}
+	for (uint32_t i = 0U; i < 16U; ++i) {
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_CWD_SM_ID(i), cwdSmId[i]);
+	}
+}
+
 int HalGa10b::startFecsAndDiscoverGrCtxSize(
 	const NvidiaMmioOps &mmio,
 	const Ga10bNetlistRegions &net,
@@ -1208,7 +1239,11 @@ int HalGa10b::startFecsAndDiscoverGrCtxSize(
 	*goldenSizeOut = 0U;
 	if (zcullSizeOut) *zcullSizeOut = 0U;
 
-	// 1. Pre-boot non-ctx register lists (`gr.c:586-587`).
+	// 1. Enable GR interrupts + FIFO/semaphore access + pre-boot non-ctx lists (`gr.c:563-595`).
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_INTR_EN, 0x007901D3U);
+	uint32_t gpCtl = mmio.read32(mmio.ctx, 0U, GA10B_GR_GPFIFO_CTL);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPFIFO_CTL, gpCtl | 0x00010001U);
+
 	writeNetlistAvList(mmio, net.swNonCtxLocalCompute, net.swNonCtxLocalComputeCount);
 	writeNetlistAvList(mmio, net.swNonCtxLocalGfx, net.swNonCtxLocalGfxCount);
 	writeNetlistAvList(mmio, net.swNonCtxGlobalCompute, net.swNonCtxGlobalComputeCount);
@@ -1225,7 +1260,8 @@ int HalGa10b::startFecsAndDiscoverGrCtxSize(
 	}
 	(void)grWaitIdle(mmio, false);
 
-	// 3. Configure engine capabilities (compute + i2m + 2d + 3d) and GPC MMU (`gr_init_ga10b_fusa.c:126-152,369-382`).
+	// 3. Configure early SM ID topology (`gr.c:905`), engine config, and GPC MMU (`gr_init_ga10b_fusa.c`).
+	programSmIdTopology(mmio, caps_.numGpc);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_ENGINE_CONFIG, 0x0000000FU);
 	uint32_t mmuCtrl = mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_CTRL) & 0x0300087DU;
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PRI_MMU_CTRL, mmuCtrl);
@@ -1236,7 +1272,7 @@ int HalGa10b::startFecsAndDiscoverGrCtxSize(
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PRI_MMU_DEBUG_RD, mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_DEBUG_RD));
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_MMU_NUM_ACTIVE_LTCS, activeLtcs_ ? activeLtcs_ : 2U);
 
-	// 4. Enable FECS host interrupts & GR HWW exceptions (`gr_falcon_gv11b_fusa.c:164`, `gr_intr_gv11b_fusa.c:794`).
+	// 4. Enable FECS host interrupts & GA10B GR HWW exceptions (`gr_intr_ga10b_fusa.c:376-412`; no exception2_en on GA10B).
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_FECS_HOST_INT_ENABLE, 0x007F0003U);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_FE_HWW_ESR, 0xC0000000U);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_MEMFMT_HWW_ESR, 0xC0000000U);
@@ -1245,7 +1281,6 @@ int HalGa10b::startFecsAndDiscoverGrCtxSize(
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_DS_HWW_ESR, 0xC0000000U);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_SSYNC_HWW_ESR, 0xC0000000U);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_MME_HWW_ESR, 0xC0000000U);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_EXCEPTION2_EN, 0x1U);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_EXCEPTION1_EN, (1U << caps_.numGpc) - 1U);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_EXCEPTION_EN, 0x010003BFU);
 
