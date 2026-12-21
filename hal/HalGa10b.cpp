@@ -516,7 +516,9 @@ int HalGa10b::initCeAndRunlistHw(
 			uint32_t vcfg = mmio.read32(mmio.ctx, 0U, d.rlPriBase + GA10B_RUNLIST_VIRTUAL_CHANNEL_CFG(0U));
 			vcfg |= 0x800007FFU;
 			mmio.write32(mmio.ctx, 0U, d.rlPriBase + GA10B_RUNLIST_VIRTUAL_CHANNEL_CFG(0U), vcfg);
-			// Enable runlist scheduling (`0` = enabled) and tree 0 error/pbdma interrupts.
+			// Enable runlist scheduling (`0` = enabled), 100us USERD writeback (`fifo_ga10b_fusa.c:98-102`),
+			// and tree 0 error/pbdma interrupts.
+			mmio.write32(mmio.ctx, 0U, d.rlPriBase + GA10B_RUNLIST_USERD_WRITEBACK, 0x00000064U);
 			mmio.write32(mmio.ctx, 0U, d.rlPriBase + GA10B_RUNLIST_SCHED_DISABLE, 0U);
 			mmio.write32(mmio.ctx, 0U, d.rlPriBase + GA10B_RUNLIST_INTR_0_EN_SET_TREE(0U), 0x00031007U);
 		}
@@ -853,11 +855,8 @@ int HalGa10b::bootstrapGspRiscvAcr(
 		return NNV_ERR_INVALID_ARG;
 	}
 
-	// 3. Configure FBIF transaction aperture (physical + coherent/noncoherent sysmem).
-	uint32_t transcfg = (isIoCoherent() ? 1U : 2U) | (1U << 2U); // physical=4
-	mmio.write32(mmio.ctx, 0U, GA10B_PGSP_FBIF_TRANSCFG(0U), transcfg);
-
-	// 4. Write ACR sysmem descriptor physical address into MAILBOX_0/1 (`riscv.c:66-71`).
+	// 3. Write ACR sysmem descriptor physical address into MAILBOX_0/1 (`riscv.c:66-85`).
+	// Note: do NOT write `PGSP_FBIF_TRANSCFG(0)` (`0x110600`); RISC-V BROM/ACR locks it down (`0xbadf5620`).
 	mmio.write32(mmio.ctx, 0U, GA10B_PGSP_FALCON_BASE + GA10B_FALCON_MAILBOX0,
 	             static_cast<uint32_t>(acrDescPhys & 0xFFFFFFFFULL));
 	mmio.write32(mmio.ctx, 0U, GA10B_PGSP_FALCON_BASE + GA10B_FALCON_MAILBOX1,
@@ -940,6 +939,7 @@ void HalGa10b::setupGa10bRamfc(
 	raminW[43U]  = (rlengId & 0x3U) | (1U << 16U) | (1U << 17U); // eng_ctx_valid | ce_ctx_valid
 	raminW[62U]  = (engIntrVector & 0xFFFU) | (1U << 31U); // CPU enable, GSP disable
 	raminW[63U]  = ((subctxId & 0x3FU) << 8U) | ((chid & 0xFFFU) << 16U); // set_channel_info
+	raminW[131U] = 0xCAFECA11U; // ram_in_engine_fw_magic_value (`ramin_ga10b_fusa.c:54-58`)
 	raminW[134U] = subctxId & 0x3FU; // ram_in_engine_wfi_veid_w
 
 	uint32_t cfg = (1U << 12U); // userd_writeback_enable

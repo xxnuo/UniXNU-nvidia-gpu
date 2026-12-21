@@ -125,6 +125,7 @@ constexpr uint32_t GA10B_PRISCV_BCR_FMCDATA_HI      = 0x00000684U;
 constexpr uint32_t GA10B_RUNLIST_CH_CONFIG          = 0x00000004U;
 constexpr uint32_t GA10B_RUNLIST_DB_CONFIG          = 0x00000008U;
 constexpr uint32_t GA10B_RUNLIST_PBDMA_CONFIG(uint32_t i) { return 0x00000010U + i * 4U; }
+constexpr uint32_t GA10B_RUNLIST_USERD_WRITEBACK    = 0x00000028U;
 constexpr uint32_t GA10B_RUNLIST_ENGINE_STATUS1(uint32_t i) { return 0x00000038U + i * 8U; }
 constexpr uint32_t GA10B_RUNLIST_SUBMIT_BASE_LO     = 0x00000080U;
 constexpr uint32_t GA10B_RUNLIST_SUBMIT_BASE_HI     = 0x00000084U;
@@ -133,7 +134,20 @@ constexpr uint32_t GA10B_RUNLIST_SUBMIT_INFO        = 0x0000008cU;
 constexpr uint32_t GA10B_RUNLIST_SCHED_DISABLE      = 0x00000094U;
 constexpr uint32_t GA10B_RUNLIST_INTR_0             = 0x00000100U;
 constexpr uint32_t GA10B_RUNLIST_INTR_0_EN_SET_TREE(uint32_t i) { return 0x00000120U + i * 8U; }
+constexpr uint32_t GA10B_RUNLIST_ENGINE_STATUS0(uint32_t i) { return 0x00000200U + i * 64U; }
 constexpr uint32_t GA10B_RUNLIST_VIRTUAL_CHANNEL_CFG(uint32_t i) { return 0x00000300U + i * 4U; }
+
+// PBDMA registers relative to `pbdma_bar0_offset` (`hw_pbdma_ga10b.h`).
+constexpr uint32_t GA10B_PBDMA_GP_PUT               = 0x00000000U;
+constexpr uint32_t GA10B_PBDMA_GP_GET               = 0x00000014U;
+constexpr uint32_t GA10B_PBDMA_GP_FETCH             = 0x00000050U;
+constexpr uint32_t GA10B_PBDMA_PB_HEADER            = 0x00000084U;
+constexpr uint32_t GA10B_PBDMA_METHOD0              = 0x000000c0U;
+constexpr uint32_t GA10B_PBDMA_INTR_0               = 0x00000108U;
+constexpr uint32_t GA10B_PBDMA_GP_SHADOW_0          = 0x00000110U;
+constexpr uint32_t GA10B_PBDMA_GP_SHADOW_1          = 0x00000114U;
+constexpr uint32_t GA10B_PBDMA_INTR_1               = 0x00000148U;
+constexpr uint32_t GA10B_PBDMA_STATUS_SCHED         = 0x0000015cU;
 
 // Channel RAM offsets relative to CHRAM BAR0 base (`hw_runlist_ga10b.h:84-121`).
 constexpr uint32_t GA10B_CHRAM_CHANNEL(uint32_t i)  { return i * 4U; }

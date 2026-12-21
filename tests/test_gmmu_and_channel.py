@@ -144,6 +144,7 @@ static void testGmmu5Level() {
     assert((ramin[128] & 0x3U) == RAMIN_PDB_TARGET_SYSMEM_COH);
     assert((ramin[128] & RAMIN_PDB_USE_VER2_PT_FORMAT) != 0U);
     assert((ramin[128] & RAMIN_PDB_BIG_PAGE_64KB) != 0U);
+    assert(ramin[166] == 1U && ramin[168] == ramin[128] && ramin[169] == ramin[129]);
 
     // 8. Fault buffer decode
     uint32_t fw[8] = {0x00123000U, 0x00000001U, 0x00456000U, 0x00000002U, 0x5566U, 0x77U, 0x40U, 0x80000202U};
@@ -317,6 +318,7 @@ static void testEndToEndClientAndChannel() {
     NativeNvidiaCreateChannelResp cResp{};
     outSz = sizeof(cResp);
     assert(core.client().dispatch(NNV_SEL_CREATE_CHANNEL, &cReq, sizeof(cReq), &cResp, &outSz) == NNV_OK);
+    assert(core.channels().setChannelRunlist(cResp.channelHandle, 1U, 0U, 31U));
 
     NvidiaRunlistEntry rle{};
     NvidiaChannelManager::encodeRunlistChannelEntry(&rle, cResp.hwChannelId, 0x10000000ULL, 0x10001000ULL, true);
@@ -333,6 +335,7 @@ static void testEndToEndClientAndChannel() {
     outSz = sizeof(sResp);
     assert(core.client().dispatch(NNV_SEL_SUBMIT_GPFIFO, &sReq, sizeof(sReq), &sResp, &outSz) == NNV_OK);
     assert(sResp.gpPut == 2 && mmioState.doorbellCount == 1);
+    assert(mmioState.lastDoorbell == ((1U << 16U) | cResp.hwChannelId));
 
     // Wait before signal -> TIMEOUT; after signal -> OK
     NativeNvidiaWaitFenceReq wReq{{NATIVE_NV_ABI_VERSION, NNV_SEL_WAIT_FENCE, sizeof(NativeNvidiaWaitFenceReq), 0}, 3, 10, 42};
@@ -447,6 +450,7 @@ static void testPhaseCPaths() {
     assert(mm.regs[GA10B_GR_GPCS_GPCCS_ENGINE_RESET_CTL] == 1U);
     assert(ga.initCeAndRunlistHw(mmio, devs, dc) == NNV_OK);
     assert((mm.regs[0x00800000U + GA10B_RUNLIST_VIRTUAL_CHANNEL_CFG(0)] & 0x800007FFU) == 0x800007FFU);
+    assert(mm.regs[0x00800000U + GA10B_RUNLIST_USERD_WRITEBACK] == 0x64U);
     assert(mm.regs[GA10B_CE_LCE_INTR_EN(0)] == 0x6U);
     assert(ga.enableChannel(mmio, 0x00820000U, 5U, true) == NNV_OK);
     assert(mm.regs[0x00820000U + GA10B_CHRAM_CHANNEL(5)] == GA10B_CHRAM_UPDATE_ENABLE);
@@ -495,7 +499,7 @@ static void testPhaseCPaths() {
     HalGa10b::setupGa10bRamfc(ramin, 0x100000000ULL, 64U, 7U, 0U, 0U, 2U, false);
     assert(ramin[18] == 0U && ramin[19] == ((6U << 16U) | 1U));
     assert(ramin[61] == (1U << 12U) && ramin[63] == (7U << 16U));
-    assert(ramin[62] == ((1U << 31U) | 2U));
+    assert(ramin[62] == ((1U << 31U) | 2U) && ramin[131] == 0xCAFECA11U);
 
     uint32_t pb[32]{};
     uint32_t pbLen = 0U;

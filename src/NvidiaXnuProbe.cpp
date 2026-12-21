@@ -407,33 +407,52 @@ static void logPriErrorState(const char *tag) {
 }
 
 static void runSelfTest(const NvidiaMmioOps &mmio, const Ga10bTopDevice *devs, size_t devCount) {
-	// Select first LCE (preferred for NVC7B5 copy) or GR engine discovered from `top_device_info2`.
+	// Prefer standalone async LCE (rlengId == 0, e.g., LCE2 on rlId=1) to avoid sharing rlId=0 with GR0.
 	uint32_t rlPriBase = 0U;
 	uint32_t chramBase = 0U;
 	uint32_t lceInst = 0U;
 	uint32_t rlId = 0U;
+	uint32_t rlengId = 0U;
+	uint32_t intrId = 0U;
+	bool foundStandaloneLce = false;
 	bool foundLce = false;
 	for (size_t i = 0U; i < devCount; ++i) {
 		if (!devs[i].isEngine || devs[i].rlPriBase == 0U) {
 			continue;
 		}
 		if (devs[i].typeEnum == GA10B_DEVTYPE_LCE) {
-			rlPriBase = devs[i].rlPriBase;
-			chramBase = devs[i].chramBar0Offset;
-			lceInst = devs[i].instId;
-			rlId = devs[i].runlistId;
-			foundLce = true;
-			if (rlId == 0U) break;
+			if (devs[i].rlengId == 0U && !foundStandaloneLce) {
+				rlPriBase = devs[i].rlPriBase;
+				chramBase = devs[i].chramBar0Offset;
+				lceInst = devs[i].instId;
+				rlId = devs[i].runlistId;
+				rlengId = devs[i].rlengId;
+				intrId = devs[i].intrId;
+				foundStandaloneLce = true;
+				foundLce = true;
+			} else if (!foundLce) {
+				rlPriBase = devs[i].rlPriBase;
+				chramBase = devs[i].chramBar0Offset;
+				lceInst = devs[i].instId;
+				rlId = devs[i].runlistId;
+				rlengId = devs[i].rlengId;
+				intrId = devs[i].intrId;
+				foundLce = true;
+			}
 		} else if (!foundLce && devs[i].typeEnum == GA10B_DEVTYPE_GRAPHICS) {
 			rlPriBase = devs[i].rlPriBase;
 			chramBase = devs[i].chramBar0Offset;
 			rlId = devs[i].runlistId;
+			rlengId = devs[i].rlengId;
+			intrId = devs[i].intrId;
 		}
 	}
 	if (rlPriBase == 0U || chramBase == 0U) {
 		NVLOG("NvidiaGpu: self-test SKIP (no active runlist/chram from top_device_info2)\n");
 		return;
 	}
+	NVLOG("NvidiaGpu: self-test target rlId=%u lce=%u rleng=%u intr=%u rlPri=0x%06x chram=0x%06x\n",
+	      rlId, lceInst, rlengId, intrId, rlPriBase, chramBase);
 
 	NvidiaMemoryManager &mem = gState.core.memory();
 	NvidiaChannelManager &chm = gState.core.channels();
@@ -485,6 +504,10 @@ static void runSelfTest(const NvidiaMmioOps &mmio, const Ga10bTopDevice *devs, s
 		return;
 	}
 
+	if (!chm.setChannelRunlist(chHandle, rlId, rlengId, intrId)) {
+		NVLOG("NvidiaGpu: self-test FAIL (setChannelRunlist)\n");
+		return;
+	}
 	// Build 2-entry TSG+Channel runlist (`runlist_ram_gv11b_fusa.c`: Ampere Host requires TSG header).
 	auto *rlEntries = static_cast<NvidiaRunlistEntry *>(rlRec->cpuVirt);
 	NvidiaChannelManager::encodeRunlistTsgEntry(&rlEntries[0], 0U, 1U, 128U);
@@ -498,6 +521,14 @@ static void runSelfTest(const NvidiaMmioOps &mmio, const Ga10bTopDevice *devs, s
 	(void)gState.hal->invalidateMmuTlb(mmio, gState.core.gmmu().rootPdbPhys());
 	(void)gState.hal->enableChannel(mmio, chramBase, hwChid, true);
 	(void)gState.hal->submitRunlist(mmio, rlPriBase, rlRec->physAddr, 2U);
+	uint32_t subInfo = 0U;
+	for (uint32_t i = 0U; i < 1000U; ++i) {
+		subInfo = mmioRead32(&gState, 0U, rlPriBase + GA10B_RUNLIST_SUBMIT_INFO);
+		if ((subInfo & 0x8000U) == 0U) {
+			break;
+		}
+		IODelay(10);
+	}
 
 	// Build NVC7B5 copy + 64-bit semaphore release pushbuffer.
 	uint32_t pbWords = 0U;
@@ -571,6 +602,31 @@ static void runSelfTest(const NvidiaMmioOps &mmio, const Ga10bTopDevice *devs, s
 		        userdW[35U],
 		        mb0,
 		        mb1);
+		uint32_t rlSched = mmioRead32(&gState, 0U, rlPriBase + GA10B_RUNLIST_SCHED_DISABLE);
+		uint32_t rlVcfg = mmioRead32(&gState, 0U, rlPriBase + GA10B_RUNLIST_VIRTUAL_CHANNEL_CFG(0U));
+		uint32_t rlDbCfg = mmioRead32(&gState, 0U, rlPriBase + GA10B_RUNLIST_DB_CONFIG);
+		uint32_t rlEngSt0 = mmioRead32(&gState, 0U, rlPriBase + GA10B_RUNLIST_ENGINE_STATUS0(rlengId));
+		uint32_t chramSt = mmioRead32(&gState, 0U, chramBase + GA10B_CHRAM_CHANNEL(hwChid));
+		uint32_t pbdmaCfg = mmioRead32(&gState, 0U, rlPriBase + GA10B_RUNLIST_PBDMA_CONFIG(0U));
+		NVLOG("NvidiaGpu: rl_diag sub_info=0x%08x sched_dis=0x%08x vcfg=0x%08x db_cfg=0x%08x eng_st0=0x%08x chram=0x%08x pbdma_cfg=0x%08x\n",
+		      subInfo, rlSched, rlVcfg, rlDbCfg, rlEngSt0, chramSt, pbdmaCfg);
+		if ((pbdmaCfg >> 31U) != 0U) {
+			uint32_t pbBase = ((pbdmaCfg >> 10U) & 0xFFFFU) << 10U;
+			if (pbBase + GA10B_PBDMA_STATUS_SCHED <= GA10B_BAR0_SIZE - 4U) {
+				NVLOG("NvidiaGpu: pbdma_diag base=0x%06x gp_put=0x%x gp_get=0x%x fetch=0x%x pbh=0x%08x intr0=0x%08x intr1=0x%08x sched=0x%08x m0=0x%08x sh0=0x%08x sh1=0x%08x\n",
+				      pbBase,
+				      mmioRead32(&gState, 0U, pbBase + GA10B_PBDMA_GP_PUT),
+				      mmioRead32(&gState, 0U, pbBase + GA10B_PBDMA_GP_GET),
+				      mmioRead32(&gState, 0U, pbBase + GA10B_PBDMA_GP_FETCH),
+				      mmioRead32(&gState, 0U, pbBase + GA10B_PBDMA_PB_HEADER),
+				      mmioRead32(&gState, 0U, pbBase + GA10B_PBDMA_INTR_0),
+				      mmioRead32(&gState, 0U, pbBase + GA10B_PBDMA_INTR_1),
+				      mmioRead32(&gState, 0U, pbBase + GA10B_PBDMA_STATUS_SCHED),
+				      mmioRead32(&gState, 0U, pbBase + GA10B_PBDMA_METHOD0),
+				      mmioRead32(&gState, 0U, pbBase + GA10B_PBDMA_GP_SHADOW_0),
+				      mmioRead32(&gState, 0U, pbBase + GA10B_PBDMA_GP_SHADOW_1));
+			}
+		}
 		logPriErrorState("selftest_fail");
 	}
 	(void)gState.hal->enableChannel(mmio, chramBase, hwChid, false);
@@ -776,6 +832,7 @@ extern "C" void nvidia_gpu_probe(void) {
 					} else {
 						int frc = hal.configureFbAtomicMode(mmio);
 						NVLOG("NvidiaGpu: post-ACR configureFbAtomicMode rc=%d\n", frc);
+						logPriErrorState("post_acr");
 					}
 				}
 				freeDma(&gState, descPhys, descCpu, 4096U);

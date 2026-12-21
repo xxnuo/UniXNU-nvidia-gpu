@@ -385,12 +385,18 @@ bool NvidiaGmmu::translate(
 
 void NvidiaGmmu::encodeRaminPdb(uint32_t *raminWords) const {
 	uint32_t target = ioCoherent_ ? RAMIN_PDB_TARGET_SYSMEM_COH : RAMIN_PDB_TARGET_SYSMEM_NCOH;
-	raminWords[128] = target |
-	                  RAMIN_PDB_VOL_TRUE |
-	                  RAMIN_PDB_USE_VER2_PT_FORMAT |
-	                  RAMIN_PDB_BIG_PAGE_64KB |
-	                  (static_cast<uint32_t>(rootPhys_ >> 12U) << 12U);
-	raminWords[129] = static_cast<uint32_t>(rootPhys_ >> 32U);
+	uint32_t lo = target |
+	              RAMIN_PDB_VOL_TRUE |
+	              RAMIN_PDB_USE_VER2_PT_FORMAT |
+	              RAMIN_PDB_BIG_PAGE_64KB |
+	              (static_cast<uint32_t>(rootPhys_ >> 12U) << 12U);
+	uint32_t hi = static_cast<uint32_t>(rootPhys_ >> 32U);
+	raminWords[128] = lo;
+	raminWords[129] = hi;
+	// Subcontext 0 PDB valid mask + entry (`ramin_gv11b_fusa.c:48-131`).
+	raminWords[166] = 1U;
+	raminWords[168] = lo;
+	raminWords[169] = hi;
 }
 
 GmmuFaultInfo NvidiaGmmu::decodeFaultEntry(const uint32_t words[8]) {

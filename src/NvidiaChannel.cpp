@@ -152,6 +152,7 @@ int NvidiaChannelManager::createChannel(
 	ch.inUse         = true;
 	ch.handle        = nextHandle_++;
 	ch.hwChannelId   = static_cast<uint32_t>(slotIdx);
+	ch.runlistId     = 0U;
 	ch.engineClass   = engineClass;
 	ch.fenceSlot     = fenceSlot;
 	ch.gpfifoEntries = gpfifoEntries;
@@ -183,6 +184,34 @@ int NvidiaChannelManager::destroyChannel(uint32_t channelHandle) {
 		}
 	}
 	return NNV_ERR_NOT_FOUND;
+}
+
+bool NvidiaChannelManager::setChannelRunlist(
+	uint32_t channelHandle,
+	uint32_t runlistId,
+	uint32_t rlengId,
+	uint32_t engIntrVector) {
+	if (!hal_ || !gmmu_ || !mem_) {
+		return false;
+	}
+	for (auto &ch : channels_) {
+		if (!ch.inUse || ch.handle != channelHandle) {
+			continue;
+		}
+		ch.runlistId = runlistId;
+		const NvidiaBoRecord *raminRec = mem_->findBo(ch.raminBo);
+		if (!raminRec || !raminRec->cpuVirt) {
+			return false;
+		}
+		auto *raminW = static_cast<uint32_t *>(raminRec->cpuVirt);
+		if (hal_->caps().chipId == NATIVE_NV_CHIP_GA10B) {
+			HalGa10b::setupGa10bRamfc(
+				raminW, ch.gpfifoGpuVa, ch.gpfifoEntries, ch.hwChannelId, 0U, rlengId, engIntrVector, false);
+		}
+		gmmu_->encodeRaminPdb(raminW);
+		return true;
+	}
+	return false;
 }
 
 int NvidiaChannelManager::submitGpfifo(
@@ -231,8 +260,13 @@ int NvidiaChannelManager::submitGpfifo(
 	ch->gpPut = (ch->gpPut + count) & mask;
 	ch->lastFence = fenceValue;
 	userd[kRamUserdGpPutW] = ch->gpPut;
+#if defined(__aarch64__) || defined(__arm64__)
+	__asm__ volatile("dsb sy" ::: "memory");
+#else
+	__sync_synchronize();
+#endif
 
-	int rc = hal_->ringDoorbell(mmio_, 0U, ch->hwChannelId);
+	int rc = hal_->ringDoorbell(mmio_, ch->runlistId, ch->hwChannelId);
 	if (rc != NNV_OK) {
 		return rc;
 	}

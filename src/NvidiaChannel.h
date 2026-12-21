@@ -29,6 +29,7 @@ struct NvidiaChannelSlot {
 	bool inUse = false;
 	uint32_t handle = 0U;
 	uint32_t hwChannelId = 0U;
+	uint32_t runlistId = 0U;
 	uint32_t engineClass = 0U;
 	uint32_t fenceSlot = 0U;
 	uint32_t gpfifoEntries = 0U;
@@ -51,6 +52,7 @@ public:
 	int createChannel(uint32_t engineClass, uint32_t gpfifoEntries, uint32_t fenceSlot,
 	                  uint32_t *handleOut, uint32_t *hwIdOut, uint64_t *gpfifoVaOut, uint64_t *userdVaOut);
 	int destroyChannel(uint32_t channelHandle);
+	bool setChannelRunlist(uint32_t channelHandle, uint32_t runlistId, uint32_t rlengId, uint32_t engIntrVector);
 	int submitGpfifo(uint32_t channelHandle, const NativeNvidiaGpfifoEntry *entries, uint32_t count,
 	                 uint64_t fenceValue, uint32_t *gpPutOut);
 	void signalFence(uint32_t fenceSlot, uint64_t completedValue, uint64_t timestampNs);
