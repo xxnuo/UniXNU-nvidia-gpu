@@ -41,6 +41,116 @@ bool NvidiaChannelManager::init(
 	return true;
 }
 
+void NvidiaChannelManager::configureRunlistTargets(
+	const NvidiaRunlistTarget &grTarget,
+	const NvidiaRunlistTarget &ceTarget) {
+	grTarget_ = grTarget;
+	ceTarget_ = ceTarget;
+}
+
+void NvidiaChannelManager::setGrGoldenContext(
+	const void *goldenCpu,
+	uint32_t goldenBytes,
+	uint64_t privAccessMapVa) {
+	grGolden_.ready = (goldenCpu != nullptr && goldenBytes > 0U && privAccessMapVa != 0ULL);
+	grGolden_.goldenCpu = goldenCpu;
+	grGolden_.goldenBytes = goldenBytes;
+	grGolden_.privAccessMapVa = privAccessMapVa;
+}
+
+bool NvidiaChannelManager::targetForClass(uint32_t engineClass, NvidiaRunlistTarget *out) const {
+	if (!hal_ || !out) {
+		return false;
+	}
+	const auto &c = hal_->caps();
+	if ((engineClass == c.class3d || engineClass == c.classCompute) && grTarget_.configured) {
+		*out = grTarget_;
+		return true;
+	}
+	if (engineClass == c.classCopy && ceTarget_.configured) {
+		*out = ceTarget_;
+		return true;
+	}
+	return false;
+}
+
+int NvidiaChannelManager::rebuildAndSubmitRunlist(uint32_t runlistId) {
+	if (!hal_ || !mem_ || !mmio_.write32 || hal_->caps().chipId != NATIVE_NV_CHIP_GA10B) {
+		return NNV_OK;
+	}
+	const NvidiaRunlistTarget *tgt = nullptr;
+	if (grTarget_.configured && grTarget_.runlistId == runlistId) {
+		tgt = &grTarget_;
+	} else if (ceTarget_.configured && ceTarget_.runlistId == runlistId) {
+		tgt = &ceTarget_;
+	}
+	if (!tgt || tgt->rlPriBase == 0U) {
+		return NNV_ERR_NOT_FOUND;
+	}
+
+	NvidiaRunlistBuffer *rb = nullptr;
+	for (auto &b : runlistBufs_) {
+		if (b.inUse && b.runlistId == runlistId) {
+			rb = &b;
+			break;
+		}
+	}
+	if (!rb) {
+		for (auto &b : runlistBufs_) {
+			if (!b.inUse) {
+				uint32_t bo = 0U;
+				if (mem_->allocBo(4096U, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &bo, nullptr, nullptr) != NNV_OK) {
+					return NNV_ERR_NO_MEMORY;
+				}
+				b.runlistId = runlistId;
+				b.boHandle = bo;
+				b.capEntries = 4096U / NNV_RUNLIST_ENTRY_B;
+				b.inUse = true;
+				rb = &b;
+				break;
+			}
+		}
+	}
+	if (!rb) {
+		return NNV_ERR_NO_MEMORY;
+	}
+	const NvidiaBoRecord *rlRec = mem_->findBo(rb->boHandle);
+	if (!rlRec || !rlRec->cpuVirt) {
+		return NNV_ERR_HW_FAULT;
+	}
+
+	auto *entries = static_cast<NvidiaRunlistEntry *>(rlRec->cpuVirt);
+	uint32_t n = 0U;
+	for (const auto &ch : channels_) {
+		if (!ch.inUse || !ch.runlistBound || ch.runlistId != runlistId) {
+			continue;
+		}
+		if (n + 2U > rb->capEntries) {
+			return NNV_ERR_NO_MEMORY;
+		}
+		const NvidiaBoRecord *raminRec = mem_->findBo(ch.raminBo);
+		const NvidiaBoRecord *userdRec = mem_->findBo(ch.userdBo);
+		if (!raminRec || !userdRec) {
+			return NNV_ERR_HW_FAULT;
+		}
+		encodeRunlistTsgEntry(&entries[n++], ch.hwChannelId, 1U, 128U);
+		encodeRunlistChannelEntry(&entries[n++], ch.hwChannelId, raminRec->physAddr, userdRec->physAddr, hal_->isIoCoherent());
+	}
+#if defined(__aarch64__) || defined(__arm64__)
+	__asm__ volatile("dsb sy" ::: "memory");
+#else
+	__sync_synchronize();
+#endif
+	if (n == 0U) {
+		mmio_.write32(mmio_.ctx, 0U, tgt->rlPriBase + GA10B_RUNLIST_SUBMIT_BASE_LO, 0U);
+		mmio_.write32(mmio_.ctx, 0U, tgt->rlPriBase + GA10B_RUNLIST_SUBMIT_BASE_HI, 0U);
+		mmio_.write32(mmio_.ctx, 0U, tgt->rlPriBase + GA10B_RUNLIST_SUBMIT, 0U);
+		return NNV_OK;
+	}
+	auto *ga = static_cast<HalGa10b *>(hal_);
+	return ga->submitRunlist(mmio_, tgt->rlPriBase, rlRec->physAddr, n);
+}
+
 void NvidiaChannelManager::encodeRunlistTsgEntry(
 	NvidiaRunlistEntry *out,
 	uint32_t tsgId,
@@ -134,12 +244,51 @@ int NvidiaChannelManager::createChannel(
 		return NNV_ERR_NO_MEMORY;
 	}
 
-	// Populate RAMIN (RAMFC first, then PDB at words [128..129]).
+	NvidiaRunlistTarget target{};
+	bool hasTarget = targetForClass(engineClass, &target);
+	bool isGrClass = (engineClass == c.class3d || engineClass == c.classCompute);
+
+	uint32_t grCtxBo = 0U, patchCtxBo = 0U, ctxHeaderBo = 0U;
+	uint64_t grCtxVa = 0ULL, patchCtxVa = 0ULL, ctxHeaderVa = 0ULL;
+	if (isGrClass && c.chipId == NATIVE_NV_CHIP_GA10B && grGolden_.ready) {
+		uint64_t grSz = (static_cast<uint64_t>(grGolden_.goldenBytes) + 4095ULL) & ~4095ULL;
+		if (mem_->allocBo(grSz, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &grCtxBo, nullptr, nullptr) != NNV_OK ||
+		    mem_->allocBo(4096U, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &patchCtxBo, nullptr, nullptr) != NNV_OK ||
+		    mem_->allocBo(4096U, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &ctxHeaderBo, nullptr, nullptr) != NNV_OK ||
+		    mem_->mapBo(grCtxBo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, NNV_MEM_FLAG_COHERENT, &grCtxVa, nullptr) != NNV_OK ||
+		    mem_->mapBo(patchCtxBo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, NNV_MEM_FLAG_COHERENT, &patchCtxVa, nullptr) != NNV_OK ||
+		    mem_->mapBo(ctxHeaderBo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, NNV_MEM_FLAG_COHERENT, &ctxHeaderVa, nullptr) != NNV_OK) {
+			if (grCtxVa) (void)mem_->unmapBo(grCtxVa, 0ULL);
+			if (patchCtxVa) (void)mem_->unmapBo(patchCtxVa, 0ULL);
+			if (ctxHeaderVa) (void)mem_->unmapBo(ctxHeaderVa, 0ULL);
+			if (grCtxBo) (void)mem_->freeBo(grCtxBo);
+			if (patchCtxBo) (void)mem_->freeBo(patchCtxBo);
+			if (ctxHeaderBo) (void)mem_->freeBo(ctxHeaderBo);
+			(void)mem_->unmapBo(gpfifoVa, 0ULL);
+			(void)mem_->unmapBo(userdVa, 0ULL);
+			(void)mem_->freeBo(gpfifoBo);
+			(void)mem_->freeBo(userdBo);
+			(void)mem_->freeBo(raminBo);
+			return NNV_ERR_NO_MEMORY;
+		}
+		const NvidiaBoRecord *grRec = mem_->findBo(grCtxBo);
+		const NvidiaBoRecord *hdrRec = mem_->findBo(ctxHeaderBo);
+		memcpy(grRec->cpuVirt, grGolden_.goldenCpu, grGolden_.goldenBytes);
+		HalGa10b::initGrCtxHeader(
+			static_cast<uint32_t *>(hdrRec->cpuVirt),
+			grCtxVa, patchCtxVa, grGolden_.privAccessMapVa);
+	}
+
+	// Populate RAMIN (RAMFC first, then PDB at words [128..129], plus GR ctx_header ptr if present).
 	const NvidiaBoRecord *raminRec = mem_->findBo(raminBo);
 	auto *raminW = static_cast<uint32_t *>(raminRec->cpuVirt);
 	uint32_t hwChid = static_cast<uint32_t>(slotIdx);
 	if (c.chipId == NATIVE_NV_CHIP_GA10B) {
-		HalGa10b::setupGa10bRamfc(raminW, gpfifoVa, gpfifoEntries, hwChid, 0U, 0U, 0U, false);
+		HalGa10b::setupGa10bRamfc(
+			raminW, gpfifoVa, gpfifoEntries, hwChid, 0U,
+			hasTarget ? target.rlengId : 0U,
+			hasTarget ? target.intrId : 0U,
+			false);
 	} else {
 		raminW[kRamFcGpBaseLoW] = static_cast<uint32_t>(gpfifoVa & 0xFFFFFFFCULL);
 		raminW[kRamFcGpBaseHiW] = static_cast<uint32_t>(gpfifoVa >> 32U) | (log2U32(gpfifoEntries) << 16U);
@@ -147,22 +296,44 @@ int NvidiaChannelManager::createChannel(
 		raminW[kRamFcConfigW]   = 1U; // Enable GPFIFO fetch
 	}
 	gmmu_->encodeRaminPdb(raminW);
+	if (ctxHeaderVa != 0ULL) {
+		HalGa10b::setRaminGrPtr(raminW, ctxHeaderVa);
+	}
 
 	NvidiaChannelSlot &ch = channels_[slotIdx];
-	ch.inUse         = true;
-	ch.handle        = nextHandle_++;
-	ch.hwChannelId   = static_cast<uint32_t>(slotIdx);
-	ch.runlistId     = 0U;
-	ch.engineClass   = engineClass;
-	ch.fenceSlot     = fenceSlot;
-	ch.gpfifoEntries = gpfifoEntries;
-	ch.gpPut         = 0U;
-	ch.lastFence     = 0ULL;
-	ch.raminBo       = raminBo;
-	ch.userdBo       = userdBo;
-	ch.gpfifoBo      = gpfifoBo;
-	ch.gpfifoGpuVa   = gpfifoVa;
-	ch.userdGpuVa    = userdVa;
+	ch.inUse          = true;
+	ch.runlistBound   = hasTarget;
+	ch.handle         = nextHandle_++;
+	ch.hwChannelId    = hwChid;
+	ch.runlistId      = hasTarget ? target.runlistId : 0U;
+	ch.chramBase      = hasTarget ? target.chramBase : 0U;
+	ch.engineClass    = engineClass;
+	ch.fenceSlot      = fenceSlot;
+	ch.gpfifoEntries  = gpfifoEntries;
+	ch.gpPut          = 0U;
+	ch.lastFence      = 0ULL;
+	ch.raminBo        = raminBo;
+	ch.userdBo        = userdBo;
+	ch.gpfifoBo       = gpfifoBo;
+	ch.grCtxBo        = grCtxBo;
+	ch.patchCtxBo     = patchCtxBo;
+	ch.ctxHeaderBo    = ctxHeaderBo;
+	ch.gpfifoGpuVa    = gpfifoVa;
+	ch.userdGpuVa     = userdVa;
+	ch.grCtxGpuVa     = grCtxVa;
+	ch.patchCtxGpuVa  = patchCtxVa;
+	ch.ctxHeaderGpuVa = ctxHeaderVa;
+
+	if (hasTarget && c.chipId == NATIVE_NV_CHIP_GA10B && mmio_.write32) {
+		auto *ga = static_cast<HalGa10b *>(hal_);
+		(void)ga->invalidateMmuTlb(mmio_, gmmu_->rootPdbPhys());
+		(void)ga->enableChannel(mmio_, target.chramBase, hwChid, true);
+		int rrc = rebuildAndSubmitRunlist(target.runlistId);
+		if (rrc != NNV_OK) {
+			(void)destroyChannel(ch.handle);
+			return rrc;
+		}
+	}
 
 	*handleOut = ch.handle;
 	if (hwIdOut)     *hwIdOut     = ch.hwChannelId;
@@ -174,12 +345,24 @@ int NvidiaChannelManager::createChannel(
 int NvidiaChannelManager::destroyChannel(uint32_t channelHandle) {
 	for (auto &ch : channels_) {
 		if (ch.inUse && ch.handle == channelHandle) {
-			(void)mem_->unmapBo(ch.gpfifoGpuVa, 0ULL);
-			(void)mem_->unmapBo(ch.userdGpuVa, 0ULL);
-			(void)mem_->freeBo(ch.gpfifoBo);
-			(void)mem_->freeBo(ch.userdBo);
-			(void)mem_->freeBo(ch.raminBo);
+			NvidiaChannelSlot saved = ch;
 			ch = NvidiaChannelSlot{};
+			if (saved.runlistBound && hal_ && hal_->caps().chipId == NATIVE_NV_CHIP_GA10B && mmio_.write32) {
+				auto *ga = static_cast<HalGa10b *>(hal_);
+				(void)ga->enableChannel(mmio_, saved.chramBase, saved.hwChannelId, false);
+				(void)rebuildAndSubmitRunlist(saved.runlistId);
+			}
+			if (saved.ctxHeaderGpuVa) (void)mem_->unmapBo(saved.ctxHeaderGpuVa, 0ULL);
+			if (saved.patchCtxGpuVa)  (void)mem_->unmapBo(saved.patchCtxGpuVa, 0ULL);
+			if (saved.grCtxGpuVa)     (void)mem_->unmapBo(saved.grCtxGpuVa, 0ULL);
+			if (saved.ctxHeaderBo)    (void)mem_->freeBo(saved.ctxHeaderBo);
+			if (saved.patchCtxBo)     (void)mem_->freeBo(saved.patchCtxBo);
+			if (saved.grCtxBo)        (void)mem_->freeBo(saved.grCtxBo);
+			(void)mem_->unmapBo(saved.gpfifoGpuVa, 0ULL);
+			(void)mem_->unmapBo(saved.userdGpuVa, 0ULL);
+			(void)mem_->freeBo(saved.gpfifoBo);
+			(void)mem_->freeBo(saved.userdBo);
+			(void)mem_->freeBo(saved.raminBo);
 			return NNV_OK;
 		}
 	}
@@ -209,6 +392,9 @@ bool NvidiaChannelManager::setChannelRunlist(
 				raminW, ch.gpfifoGpuVa, ch.gpfifoEntries, ch.hwChannelId, 0U, rlengId, engIntrVector, false);
 		}
 		gmmu_->encodeRaminPdb(raminW);
+		if (ch.ctxHeaderGpuVa != 0ULL) {
+			HalGa10b::setRaminGrPtr(raminW, ch.ctxHeaderGpuVa);
+		}
 		return true;
 	}
 	return false;

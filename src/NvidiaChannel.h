@@ -15,10 +15,34 @@
 namespace unixnu::nv {
 
 constexpr uint32_t NNV_MAX_CHANNELS    = 16U;
+constexpr uint32_t NNV_MAX_RUNLISTS    = 4U;
 constexpr uint32_t NNV_RAMIN_SIZE_B    = 4096U;
 constexpr uint32_t NNV_RAMFC_SIZE_B    = 512U;
 constexpr uint32_t NNV_USERD_SIZE_B    = 512U;
 constexpr uint32_t NNV_RUNLIST_ENTRY_B = 16U;
+
+struct NvidiaRunlistTarget {
+	bool configured = false;
+	uint32_t runlistId = 0U;
+	uint32_t rlengId = 0U;
+	uint32_t rlPriBase = 0U;
+	uint32_t chramBase = 0U;
+	uint32_t intrId = 0U;
+};
+
+struct NvidiaRunlistBuffer {
+	uint32_t runlistId = 0U;
+	uint32_t boHandle = 0U;
+	uint32_t capEntries = 0U;
+	bool inUse = false;
+};
+
+struct NvidiaGrGoldenCtxTemplate {
+	bool ready = false;
+	const void *goldenCpu = nullptr;
+	uint32_t goldenBytes = 0U;
+	uint64_t privAccessMapVa = 0ULL;
+};
 
 struct NvidiaRunlistEntry {
 	uint32_t w[4];
@@ -27,9 +51,11 @@ static_assert(sizeof(NvidiaRunlistEntry) == NNV_RUNLIST_ENTRY_B, "runlist entry 
 
 struct NvidiaChannelSlot {
 	bool inUse = false;
+	bool runlistBound = false;
 	uint32_t handle = 0U;
 	uint32_t hwChannelId = 0U;
 	uint32_t runlistId = 0U;
+	uint32_t chramBase = 0U;
 	uint32_t engineClass = 0U;
 	uint32_t fenceSlot = 0U;
 	uint32_t gpfifoEntries = 0U;
@@ -39,8 +65,14 @@ struct NvidiaChannelSlot {
 	uint32_t raminBo = 0U;
 	uint32_t userdBo = 0U;
 	uint32_t gpfifoBo = 0U;
+	uint32_t grCtxBo = 0U;
+	uint32_t patchCtxBo = 0U;
+	uint32_t ctxHeaderBo = 0U;
 	uint64_t gpfifoGpuVa = 0ULL;
 	uint64_t userdGpuVa = 0ULL;
+	uint64_t grCtxGpuVa = 0ULL;
+	uint64_t patchCtxGpuVa = 0ULL;
+	uint64_t ctxHeaderGpuVa = 0ULL;
 };
 
 class NvidiaChannelManager {
@@ -48,6 +80,10 @@ public:
 	NvidiaChannelManager() = default;
 
 	bool init(NvidiaHal *hal, NvidiaGmmu *gmmu, NvidiaMemoryManager *mem, const NvidiaMmioOps &mmio);
+	void configureRunlistTargets(const NvidiaRunlistTarget &grTarget, const NvidiaRunlistTarget &ceTarget);
+	void setGrGoldenContext(const void *goldenCpu, uint32_t goldenBytes, uint64_t privAccessMapVa);
+	bool targetForClass(uint32_t engineClass, NvidiaRunlistTarget *out) const;
+	int rebuildAndSubmitRunlist(uint32_t runlistId);
 
 	int createChannel(uint32_t engineClass, uint32_t gpfifoEntries, uint32_t fenceSlot,
 	                  uint32_t *handleOut, uint32_t *hwIdOut, uint64_t *gpfifoVaOut, uint64_t *userdVaOut);
@@ -79,6 +115,10 @@ private:
 	NvidiaMemoryManager *mem_ = nullptr;
 	NvidiaMmioOps mmio_{};
 	uint32_t nextHandle_ = 1U;
+	NvidiaRunlistTarget grTarget_{};
+	NvidiaRunlistTarget ceTarget_{};
+	NvidiaGrGoldenCtxTemplate grGolden_{};
+	NvidiaRunlistBuffer runlistBufs_[NNV_MAX_RUNLISTS]{};
 	NvidiaChannelSlot channels_[NNV_MAX_CHANNELS]{};
 };
 

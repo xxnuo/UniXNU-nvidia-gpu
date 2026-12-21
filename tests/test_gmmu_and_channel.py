@@ -511,11 +511,183 @@ static void testPhaseCPaths() {
     std::printf("[PASS] test_phase_c_paths\n");
 }
 
+static void testGr0GoldenCtxAndRouting() {
+    // 1. parseNetlistRegions with AV, AIV, AV64 + unaligned-size rejection.
+    std::vector<uint8_t> netBuf;
+    auto pushU32 = [&](uint32_t v) {
+        const uint8_t *p = reinterpret_cast<const uint8_t *>(&v);
+        netBuf.insert(netBuf.end(), p, p + 4);
+    };
+    struct RegSpec { uint32_t id; std::vector<uint8_t> data; };
+    std::vector<RegSpec> specs;
+    auto mkU32Vec = [](std::initializer_list<uint32_t> vals) {
+        std::vector<uint8_t> b;
+        for (uint32_t v : vals) {
+            const uint8_t *p = reinterpret_cast<const uint8_t *>(&v);
+            b.insert(b.end(), p, p + 4);
+        }
+        return b;
+    };
+    specs.push_back({0U, mkU32Vec({0x10U})});
+    specs.push_back({1U, mkU32Vec({0x11U})});
+    specs.push_back({2U, mkU32Vec({0x12U})});
+    specs.push_back({3U, mkU32Vec({0x13U})});
+    specs.push_back({4U, mkU32Vec({0x0100U, 0xAAAAU})});
+    specs.push_back({5U, mkU32Vec({0x00401000U, 0U, 0xBBBB0001U})});
+    specs.push_back({7U, mkU32Vec({0x0200U, 0xCCCCU})});
+    specs.push_back({28U, mkU32Vec({0x0300U, 0xDDDDU})});
+    specs.push_back({34U, mkU32Vec({0x0400U, 0x1111U, 0x2222U})});
+    specs.push_back({48U, mkU32Vec({0x00402000U, 0x48U})});
+    specs.push_back({49U, mkU32Vec({0x00402004U, 0x49U})});
+    specs.push_back({50U, mkU32Vec({0x00402008U, 0x50U})});
+    specs.push_back({51U, mkU32Vec({0x0040200CU, 0x51U})});
+
+    pushU32(0U);
+    pushU32(static_cast<uint32_t>(specs.size()));
+    uint32_t dataOff = static_cast<uint32_t>(8U + specs.size() * 12U);
+    for (const auto &s : specs) {
+        pushU32(s.id);
+        pushU32(static_cast<uint32_t>(s.data.size()));
+        pushU32(dataOff);
+        dataOff += static_cast<uint32_t>(s.data.size());
+    }
+    for (const auto &s : specs) {
+        netBuf.insert(netBuf.end(), s.data.begin(), s.data.end());
+    }
+    Ga10bNetlistRegions net{};
+    assert(HalGa10b::parseNetlistRegions(netBuf.data(), netBuf.size(), &net) == NNV_OK);
+    assert(net.swBundleInitCount == 1U && net.swCtxLoadCount == 1U && net.swMethodInitCount == 1U);
+    assert(net.swVeidBundleInitCount == 1U && net.swBundle64InitCount == 1U);
+    assert(net.swNonCtxLocalComputeCount == 1U && net.swNonCtxLocalGfxCount == 1U);
+    assert(net.swNonCtxGlobalComputeCount == 1U && net.swNonCtxGlobalGfxCount == 1U);
+
+    // 2. Priv access map bitmap exact bit positions.
+    std::vector<uint32_t> privMap(GA10B_GR_PRIV_ACCESS_MAP_SIZE / 4U, 0U);
+    HalGa10b::buildPrivAccessMap(privMap.data(), GA10B_GR_PRIV_ACCESS_MAP_SIZE);
+    auto hasReg = [&](uint32_t addr) {
+        uint32_t bit = addr >> 2U;
+        uint32_t byte = bit >> 3U;
+        uint32_t shift = bit & 7U;
+        return (privMap[byte / 4U] & (1U << (((byte % 4U) * 8U) + shift))) != 0U;
+    };
+    assert(hasReg(0x418380U) && hasReg(0x419eacU) && !hasReg(0x418384U));
+
+    // 3. ctx_header + RAMIN GR pointer + NVC797 64-bit report semaphore pushbuf.
+    uint32_t hdr[0x300U / 4U]{};
+    HalGa10b::initGrCtxHeader(hdr, 0x100008000ULL, 0x100009000ULL, 0x10000A000ULL);
+    assert(hdr[0x0cU / 4U] == 0x21U && hdr[0x1cU / 4U] == 1U && hdr[0xa0U / 4U] == 2U);
+    assert(hdr[0x78U / 4U] == 1U && hdr[0x7cU / 4U] == 0x00008000U);
+    assert(hdr[0xa4U / 4U] == 0x0000A000U && hdr[0xa8U / 4U] == 1U);
+
+    uint32_t ramin[256]{};
+    HalGa10b::setRaminGrPtr(ramin, 0x10000B000ULL);
+    assert(ramin[132U] == 0x0000B004U && ramin[133U] == 1U);
+
+    uint32_t pb3d[16]{};
+    uint32_t pb3dLen = 0U;
+    assert(HalGa10b::build3dSem64Pushbuf(pb3d, 16U, 0x100004000ULL, 0xCAFEBABE87654321ULL, &pb3dLen) == NNV_OK);
+    assert(pb3dLen == 14U && pb3d[1] == 0xC797U);
+    assert(pb3d[3] == 0xCAFEBABEU && pb3d[5] == 0x00004004U);
+    assert(pb3d[9] == 0x87654321U && pb3d[11] == 0x00004000U);
+
+    // 4. Mock GR0 FECS handshake + golden ctx sequence (assert startcpu bit 1 = 0x2U!).
+    struct GrMock {
+        std::map<uint32_t, uint32_t> regs;
+        uint32_t lastMethod = 0U;
+        uint32_t fecsStartVal = 0U;
+        uint32_t gpccsStartVal = 0U;
+        static uint32_t rd(void *c, uint32_t, uint32_t off) {
+            auto *g = static_cast<GrMock *>(c);
+            if (off == GA10B_GR_FECS_BASE + GA10B_FALCON_HWCFG2 || off == GA10B_GR_GPCCS_BASE + GA10B_FALCON_HWCFG2) return 0U;
+            if (off == GA10B_GR_STATUS || off == GA10B_GR_FE_PWR_MODE) return 0U;
+            if (off == GA10B_GR_GPC0_FS_GPC || off == GA10B_GR_GPC0_FS_GPC + GA10B_GR_GPC_STRIDE) return 4U;
+            if (off == GA10B_GR_FECS_CTXSW_MAILBOX(0U)) {
+                if (g->lastMethod == 0x10U) return 0x20000U;
+                if (g->lastMethod == 0x16U) return 0x1000U;
+                if (g->lastMethod == 0x03U) return 0x10U;
+                if (g->lastMethod == 0x09U) return 0x1U;
+                return 1U;
+            }
+            return g->regs[off];
+        }
+        static void wr(void *c, uint32_t, uint32_t off, uint32_t val) {
+            auto *g = static_cast<GrMock *>(c);
+            g->regs[off] = val;
+            if (off == GA10B_GR_FECS_CPUCTL_ALIAS) g->fecsStartVal = val;
+            if (off == GA10B_GR_GPCCS_CPUCTL_ALIAS) g->gpccsStartVal = val;
+            if (off == GA10B_GR_FECS_METHOD_PUSH) g->lastMethod = val;
+        }
+    } grMock;
+    NvidiaMmioOps grMmio{&grMock, GrMock::rd, GrMock::wr, MockMmio::delay};
+    HalGa10b ga;
+    uint32_t goldenSz = 0U, zcullSz = 0U;
+    assert(ga.startFecsAndDiscoverGrCtxSize(grMmio, net, &goldenSz, &zcullSz, nullptr) == NNV_OK);
+    assert(grMock.gpccsStartVal == 0x2U && grMock.fecsStartVal == 0x2U);
+    assert(goldenSz == 0x20000U && zcullSz == 0x1000U);
+    assert(grMock.regs[0x00402000U] == 0x48U && grMock.regs[0x0040200CU] == 0x51U);
+
+    Ga10bGrGlobalCtx gctx{};
+    gctx.circularVa = 0x100010000ULL; gctx.circularSize = GA10B_GR_BUNDLE_CB_SIZE;
+    gctx.pagepoolVa = 0x100020000ULL; gctx.pagepoolSize = GA10B_GR_PAGEPOOL_CB_SIZE;
+    gctx.attribVa   = 0x100040000ULL; gctx.attribSize   = GA10B_GR_ATTRIB_CB_SIZE;
+    gctx.rtvVa      = 0x100140000ULL; gctx.rtvSize      = GA10B_GR_RTV_CB_SIZE;
+    gctx.privAccessMapVa = 0x1001C0000ULL;
+    gctx.goldenRaminPhys = 0x80000000ULL;
+    gctx.goldenCtxHeaderVa = 0x100240000ULL;
+    gctx.goldenGrCtxVa = 0x100250000ULL;
+    gctx.goldenGrCtxBytes = 0x20000U;
+    assert(ga.buildAndSaveGoldenGrCtx(grMmio, net, gctx, nullptr) == NNV_OK);
+    assert(grMock.regs[0x00401000U] == 0xBBBB0001U);
+    assert(grMock.regs[GA10B_GR_PIPE_BUNDLE_CONFIG] == 0U);
+    assert(grMock.regs[GA10B_GR_MME_SHADOW_RAM_INDEX] == (0x80000000U | 0x0200U));
+    assert(grMock.regs[GA10B_GR_FECS_CURRENT_CTX] == 0U);
+
+    // 5. Dynamic runlist target routing: 0xC797/0xC7C0 -> rlId=0 (with GR ctx), 0xC7B5 -> rlId=1.
+    MockMem mctx;
+    GmmuPageAllocator ptAlloc{&mctx, MockMem::allocPage, MockMem::freePage};
+    NvidiaBoBackingOps boOps{&mctx, MockMem::allocBo, MockMem::freeBo};
+    NvidiaAcceleratorCore core;
+    MockMmio rm;
+    NvidiaMmioOps rMmio{&rm, MockMmio::rd, MockMmio::wr, MockMmio::delay};
+    assert(core.attach(&ga, rMmio, ptAlloc, boOps));
+    NvidiaRunlistTarget grT{true, 0U, 0U, 0x00C00000U, 0x00C20000U, 31U};
+    NvidiaRunlistTarget ceT{true, 1U, 0U, 0x00C00400U, 0x00C22000U, 31U};
+    core.channels().configureRunlistTargets(grT, ceT);
+    std::vector<uint8_t> golden(4096U, 0x5AU);
+    core.channels().setGrGoldenContext(golden.data(), static_cast<uint32_t>(golden.size()), 0x1001C0000ULL);
+
+    uint32_t hCe = 0U, idCe = 0U, hGr = 0U, idGr = 0U, hComp = 0U, idComp = 0U;
+    assert(core.channels().createChannel(0xC7B5U, 64U, 0U, &hCe, &idCe, nullptr, nullptr) == NNV_OK);
+    assert(core.channels().createChannel(0xC797U, 64U, 0U, &hGr, &idGr, nullptr, nullptr) == NNV_OK);
+    assert(core.channels().createChannel(0xC7C0U, 64U, 0U, &hComp, &idComp, nullptr, nullptr) == NNV_OK);
+    const NvidiaChannelSlot *sCe = core.channels().findChannel(hCe);
+    const NvidiaChannelSlot *sGr = core.channels().findChannel(hGr);
+    const NvidiaChannelSlot *sComp = core.channels().findChannel(hComp);
+    assert(sCe->runlistId == 1U && sCe->grCtxBo == 0U);
+    assert(sGr->runlistId == 0U && sGr->grCtxBo != 0U && sGr->ctxHeaderGpuVa != 0ULL);
+    assert(sComp->runlistId == 0U && sComp->grCtxBo != 0U);
+    assert(rm.regs[0x00C22000U + GA10B_CHRAM_CHANNEL(idCe)] == GA10B_CHRAM_UPDATE_ENABLE);
+    assert(rm.regs[0x00C20000U + GA10B_CHRAM_CHANNEL(idGr)] == GA10B_CHRAM_UPDATE_ENABLE);
+    assert(rm.regs[0x00C00400U + GA10B_RUNLIST_SUBMIT] == 2U);
+    assert(rm.regs[0x00C00000U + GA10B_RUNLIST_SUBMIT] == 4U);
+    auto *grCtxCopy = static_cast<uint8_t *>(core.memory().findBo(sGr->grCtxBo)->cpuVirt);
+    assert(grCtxCopy[0] == 0x5AU && grCtxCopy[4095] == 0x5AU);
+    assert(core.channels().destroyChannel(hGr) == NNV_OK);
+    assert(rm.regs[0x00C20000U + GA10B_CHRAM_CHANNEL(idGr)] == GA10B_CHRAM_UPDATE_DISABLE);
+    assert(rm.regs[0x00C00000U + GA10B_RUNLIST_SUBMIT] == 2U);
+    assert(core.channels().destroyChannel(hComp) == NNV_OK);
+    assert(rm.regs[0x00C00000U + GA10B_RUNLIST_SUBMIT] == 0U);
+    assert(core.channels().destroyChannel(hCe) == NNV_OK);
+    core.detach();
+    std::printf("[PASS] test_gr0_golden_ctx_and_routing\n");
+}
+
 int main() {
     testGmmu5Level();
     testHalGa10bAndGspRm();
     testEndToEndClientAndChannel();
     testPhaseCPaths();
+    testGr0GoldenCtxAndRouting();
     std::printf("ALL UNIXNU-NVIDIA-GPU HOST TESTS PASSED\n");
     return 0;
 }
