@@ -112,6 +112,7 @@ constexpr uint32_t GA10B_GR_EXCEPTION1              = 0x00400118U;
 constexpr uint32_t GA10B_GR_EXCEPTION1_EN           = 0x00400130U;
 constexpr uint32_t GA10B_GR_EXCEPTION_EN            = 0x00400138U;
 constexpr uint32_t GA10B_GR_INTR_EN                 = 0x0040013cU;
+constexpr uint32_t GA10B_GR_INTR_RETRIGGER          = 0x00400158U;
 constexpr uint32_t GA10B_GR_INTR_NOTIFY_CTRL        = 0x00400160U;
 constexpr uint32_t GA10B_GR_PIPE_BUNDLE_ADDRESS     = 0x00400200U;
 constexpr uint32_t GA10B_GR_PIPE_BUNDLE_DATA        = 0x00400204U;

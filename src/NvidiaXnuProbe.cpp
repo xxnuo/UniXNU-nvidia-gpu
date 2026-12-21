@@ -117,6 +117,8 @@ struct Ga10bXnuState {
 
 	XnuAllocRec allocs[kMaxAllocRecs]{};
 
+	volatile bool enginesEnabled = false;
+	volatile uint32_t grIntrClearedIsr = 0U;
 	volatile uint32_t stallIrqCount = 0U;
 	volatile uint32_t nonStallIrqCount = 0U;
 };
@@ -242,6 +244,14 @@ static void ga10bStallIsr(void *ctx) {
 		uint32_t busIntr = mmioRead32(st, 0U, GA10B_BUS_INTR_0);
 		if (busIntr != 0U) {
 			mmioWrite32(st, 0U, GA10B_BUS_INTR_0, busIntr);
+		}
+		if (__atomic_load_n(&st->enginesEnabled, __ATOMIC_ACQUIRE)) {
+			uint32_t grIntr = mmioRead32(st, 0U, GA10B_GR_INTR) & 0x00010003U;
+			if (grIntr != 0U) {
+				mmioWrite32(st, 0U, GA10B_GR_INTR, grIntr);
+				mmioWrite32(st, 0U, GA10B_GR_INTR_RETRIGGER, 1U);
+				__atomic_fetch_add(&st->grIntrClearedIsr, 1U, __ATOMIC_RELAXED);
+			}
 		}
 	}
 }
@@ -844,29 +854,39 @@ static void runSelfTest(
 	NativeNvidiaGpfifoEntry gpe2{};
 	gpe2.entry0 = static_cast<uint32_t>(pb2Va & 0xFFFFFFFCULL);
 	gpe2.entry1 = (static_cast<uint32_t>(pb2Va >> 32U) & 0xFFU) | ((pb2Words & 0x1FFFFFU) << 10U);
+	uint32_t grIsrBefore = __atomic_load_n(&gState.grIntrClearedIsr, __ATOMIC_RELAXED);
+	uint32_t grIntrClearedPoll = 0U;
 	uint32_t gpPut2 = 0U;
 	int s2rc = chm.submitGpfifo(ch2Handle, &gpe2, 1U, kSelfTest3dSemValue, &gpPut2);
 	uint64_t gotSem2 = 0ULL;
 	if (s2rc == NNV_OK) {
 		for (uint32_t ms = 0U; ms < 2000U; ++ms) {
+			uint32_t grIntr = mmioRead32(&gState, 0U, GA10B_GR_INTR) & 0x00010003U;
+			if (grIntr != 0U) {
+				mmioWrite32(&gState, 0U, GA10B_GR_INTR, grIntr);
+				mmioWrite32(&gState, 0U, GA10B_GR_INTR_RETRIGGER, 1U);
+				++grIntrClearedPoll;
+			}
 			gotSem2 = *sem2;
 			if (gotSem2 == kSelfTest3dSemValue) break;
 			IOSleep(1);
 		}
 	}
+	uint32_t grIsrAfter = __atomic_load_n(&gState.grIntrClearedIsr, __ATOMIC_RELAXED);
 	if (s2rc == NNV_OK && gotSem2 == kSelfTest3dSemValue) {
-		NVLOG("NvidiaGpu: GA10B bare-metal self-test stage2 GR0 PASS (class=0xc797 sem64=0x%016llx)\n",
-		      static_cast<unsigned long long>(gotSem2));
+		NVLOG("NvidiaGpu: GA10B bare-metal self-test stage2 GR0 PASS (class=0xc797 sem64=0x%016llx gr_intr_isr=%u gr_intr_poll=%u)\n",
+		      static_cast<unsigned long long>(gotSem2), grIsrAfter - grIsrBefore, grIntrClearedPoll);
 	} else {
 		const NvidiaChannelSlot *ch2 = chm.findChannel(ch2Handle);
 		auto *u2 = (ch2 && mem.findBo(ch2->userdBo)) ? static_cast<volatile uint32_t *>(mem.findBo(ch2->userdBo)->cpuVirt) : nullptr;
-		NVLOG("NvidiaGpu: GA10B bare-metal self-test stage2 GR0 FAIL (src=%d sem64=0x%016llx rl=0x%08x bad_tsg=0x%x bus=0x%08x gp_get=%u gp_put=%u fault_put=%u)\n",
+		NVLOG("NvidiaGpu: GA10B bare-metal self-test stage2 GR0 FAIL (src=%d sem64=0x%016llx rl=0x%08x bad_tsg=0x%x bus=0x%08x gp_get=%u gp_put=%u fault_put=%u gr_intr_isr=%u gr_intr_poll=%u)\n",
 		      s2rc, static_cast<unsigned long long>(gotSem2),
 		      mmioRead32(&gState, 0U, grTarget.rlPriBase + GA10B_RUNLIST_INTR_0),
 		      mmioRead32(&gState, 0U, grTarget.rlPriBase + 0x174U),
 		      mmioRead32(&gState, 0U, GA10B_BUS_INTR_0),
 		      u2 ? u2[34U] : 0U, u2 ? u2[35U] : 0U,
-		      mmioRead32(&gState, 0U, GA10B_FB_MMU_FAULT_BUF_PUT(0U)) & 0xFFFFFU);
+		      mmioRead32(&gState, 0U, GA10B_FB_MMU_FAULT_BUF_PUT(0U)) & 0xFFFFFU,
+		      grIsrAfter - grIsrBefore, grIntrClearedPoll);
 		logRunlistAndPbdmaDiag("stage2", grTarget.rlPriBase, grTarget.chramBase, grTarget.rlengId, hwChid2);
 		logGrFalconDiag("stage2_fail");
 		logPriErrorState("stage2_fail");
@@ -1001,6 +1021,9 @@ extern "C" void nvidia_gpu_probe(void) {
 		// Match `linux-nvgpu` pre-ACR order: take GR (with GPCS reset) and LCE out of reset BEFORE ACR.
 		uint32_t devEn = 0U;
 		int erc = hal.enableEngines(mmio, devs, devCount, &devEn);
+		if (erc == NNV_OK) {
+			__atomic_store_n(&gState.enginesEnabled, true, __ATOMIC_RELEASE);
+		}
 		uint32_t gpccsRst = mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_ENGINE_RESET_CTL);
 		uint32_t fecsHwCfg2 = mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_HWCFG2);
 		NVLOG("NvidiaGpu: enableEngines rc=%d mc_dev_en=0x%08x mc_elpg=0x%08x gpccs_rst=0x%08x fecs_hwcfg2=0x%08x\n",
