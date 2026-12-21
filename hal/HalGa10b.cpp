@@ -178,6 +178,122 @@ int HalGa10b::initFaultBuffer(const NvidiaMmioOps &mmio, uint64_t faultBufPhys, 
 	return NNV_OK;
 }
 
+int HalGa10b::enablePrivRing(
+	const NvidiaMmioOps &mmio,
+	uint32_t *startResultsOut,
+	uint32_t *intrStatus0Out) {
+	if (!mmio.read32 || !mmio.write32) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	constexpr uint32_t kMaxRetries = 60U;
+	constexpr uint32_t kPollDelayUs = 500U;
+
+	mmio.write32(mmio.ctx, 0U, GA10B_PRI_RINGMASTER_CMD, 0x00000004U);
+	uint32_t retry = 0U;
+	while (mmio.read32(mmio.ctx, 0U, GA10B_PRI_RINGMASTER_CMD) != 0U && retry < kMaxRetries) {
+		if (mmio.delayUs) {
+			mmio.delayUs(mmio.ctx, kPollDelayUs);
+		}
+		++retry;
+	}
+	uint32_t startRes = mmio.read32(mmio.ctx, 0U, GA10B_PRI_RINGMASTER_START_RESULTS);
+	uint32_t intr0 = mmio.read32(mmio.ctx, 0U, GA10B_PRI_RINGMASTER_INTR_STATUS0);
+	priStartResults_ = startRes;
+	priIntrStatus0_ = intr0;
+	if (startResultsOut) *startResultsOut = startRes;
+	if (intrStatus0Out) *intrStatus0Out = intr0;
+	if (retry == kMaxRetries) {
+		return NNV_ERR_TIMEOUT;
+	}
+	return ((startRes & 0x1U) != 0U) ? NNV_OK : NNV_ERR_HW_FAULT;
+}
+
+static int pollMcDeviceEnable(const NvidiaMmioOps &mmio, uint32_t want) {
+	constexpr uint32_t kMaxPolls = 50U;
+	constexpr uint32_t kPollUs = 10U;
+	uint32_t got = mmio.read32(mmio.ctx, 0U, GA10B_MC_DEVICE_ENABLE(0U));
+	for (uint32_t i = 0U; i < kMaxPolls && got != want; ++i) {
+		if (mmio.delayUs) {
+			mmio.delayUs(mmio.ctx, kPollUs);
+		}
+		got = mmio.read32(mmio.ctx, 0U, GA10B_MC_DEVICE_ENABLE(0U));
+	}
+	return (got == want) ? NNV_OK : NNV_ERR_TIMEOUT;
+}
+
+int HalGa10b::enableEngines(
+	const NvidiaMmioOps &mmio,
+	const Ga10bTopDevice *devs,
+	size_t devCount,
+	uint32_t *devEnReadbackOut) const {
+	if (!mmio.read32 || !mmio.write32 || !devs) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	uint32_t grMask = 0U;
+	uint32_t lceMask = 0U;
+	for (size_t i = 0U; i < devCount; ++i) {
+		const Ga10bTopDevice &d = devs[i];
+		if (!d.isEngine || d.resetId >= 32U) {
+			continue;
+		}
+		if (d.typeEnum == GA10B_DEVTYPE_GRAPHICS) {
+			grMask |= (1U << d.resetId);
+		} else if (d.typeEnum == GA10B_DEVTYPE_LCE) {
+			lceMask |= (1U << d.resetId);
+		}
+	}
+
+	int rc = NNV_OK;
+	// Match `nvgpu_gr_enable_hw` (`gr.c:637-657`) + `ga10b_gr_init_reset_gpcs` (`gr_init_ga10b_fusa.c:427-444`)
+	// before ACR accesses FECS/GPCCS.
+	if (grMask != 0U) {
+		uint32_t cur = mmio.read32(mmio.ctx, 0U, GA10B_MC_DEVICE_ENABLE(0U));
+		uint32_t dis = cur & ~grMask;
+		mmio.write32(mmio.ctx, 0U, GA10B_MC_DEVICE_ENABLE(0U), dis);
+		int drc = pollMcDeviceEnable(mmio, dis);
+		if (drc != NNV_OK) {
+			rc = drc;
+		}
+
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_GPCCS_ENGINE_RESET_CTL, 0U);
+		(void)mmio.read32(mmio.ctx, 0U, GA10B_GR_GPCS_GPCCS_ENGINE_RESET_CTL);
+		if (mmio.delayUs) {
+			mmio.delayUs(mmio.ctx, 20U);
+		}
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_GPCCS_ENGINE_RESET_CTL, 1U);
+		(void)mmio.read32(mmio.ctx, 0U, GA10B_GR_GPCS_GPCCS_ENGINE_RESET_CTL);
+
+		cur = mmio.read32(mmio.ctx, 0U, GA10B_MC_DEVICE_ENABLE(0U));
+		uint32_t en = cur | grMask;
+		mmio.write32(mmio.ctx, 0U, GA10B_MC_DEVICE_ENABLE(0U), en);
+		int erc = pollMcDeviceEnable(mmio, en);
+		if (erc != NNV_OK) {
+			rc = erc;
+		}
+	}
+
+	if (lceMask != 0U) {
+		uint32_t cur = mmio.read32(mmio.ctx, 0U, GA10B_MC_DEVICE_ENABLE(0U));
+		uint32_t en = cur | lceMask;
+		mmio.write32(mmio.ctx, 0U, GA10B_MC_DEVICE_ENABLE(0U), en);
+		int erc = pollMcDeviceEnable(mmio, en);
+		if (erc != NNV_OK) {
+			rc = erc;
+		}
+		// Extra CE PRI read per `ga10b_ce_request_idle` (`ce_ga10b_fusa.c:253-260`) exits RESET0.
+		for (size_t i = 0U; i < devCount; ++i) {
+			if (devs[i].typeEnum == GA10B_DEVTYPE_LCE) {
+				(void)mmio.read32(mmio.ctx, 0U, GA10B_CE_INTR_STATUS(devs[i].instId));
+			}
+		}
+	}
+
+	if (devEnReadbackOut) {
+		*devEnReadbackOut = mmio.read32(mmio.ctx, 0U, GA10B_MC_DEVICE_ENABLE(0U));
+	}
+	return rc;
+}
+
 int HalGa10b::initMemoryAndRings(const NvidiaMmioOps &mmio) {
 	if (!mmio.read32 || !mmio.write32) {
 		recordStep("initMemoryAndRings.args", NNV_ERR_INVALID_ARG, 0U);
@@ -185,15 +301,12 @@ int HalGa10b::initMemoryAndRings(const NvidiaMmioOps &mmio) {
 	}
 	// Read active LTC count field bits [4:0] (`hw_fb_ga10b.h:281` `fb_mmu_num_active_ltcs_count_v`).
 	activeLtcs_ = mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_NUM_ACTIVE_LTCS) & 0x1FU;
-	mmio.write32(mmio.ctx, 0U, GA10B_PRI_RINGMASTER_CMD, 0x00000004U);
-	if (mmio.delayUs) {
-		mmio.delayUs(mmio.ctx, 10U);
+	int prc = enablePrivRing(mmio, &priStartResults_, &priIntrStatus0_);
+	if (prc != NNV_OK) {
+		recordStep("priv_ring", prc, priStartResults_);
+		return prc;
 	}
-	int rc = configureFbAtomicMode(mmio);
-	if (rc != NNV_OK) {
-		recordStep("fb_atomic", rc, activeLtcs_);
-		return rc;
-	}
+	// Note: `configureFbAtomicMode` runs AFTER ACR boot per `nvgpu_init.c:989-995` (Bug 3268664).
 	// Clear any pending bus interrupt status.
 	mmio.write32(mmio.ctx, 0U, GA10B_BUS_INTR_0, 0xFFFFFFFFU);
 	recordStep("initMemoryAndRings.ok", NNV_OK, activeLtcs_);
@@ -712,7 +825,8 @@ int HalGa10b::bootstrapGspRiscvAcr(
 	uint64_t acrDescPhys,
 	uint32_t timeoutMs,
 	uint32_t *bromRetcodeOut,
-	uint32_t *mailbox0Out) const {
+	uint32_t *mailbox0Out,
+	uint32_t *mailbox1Out) const {
 	if (!mmio.read32 || !mmio.write32 || !manifest || !code || !data ||
 	    manifestSize == 0U || codeSize == 0U || dataSize == 0U) {
 		return NNV_ERR_INVALID_ARG;
@@ -795,7 +909,9 @@ int HalGa10b::bootstrapGspRiscvAcr(
 		return NNV_ERR_TIMEOUT;
 	}
 	uint32_t mb0 = mmio.read32(mmio.ctx, 0U, GA10B_PGSP_FALCON_BASE + GA10B_FALCON_MAILBOX0);
+	uint32_t mb1 = mmio.read32(mmio.ctx, 0U, GA10B_PGSP_FALCON_BASE + GA10B_FALCON_MAILBOX1);
 	if (mailbox0Out) *mailbox0Out = mb0;
+	if (mailbox1Out) *mailbox1Out = mb1;
 	return (mb0 == 0U) ? NNV_OK : NNV_ERR_HW_FAULT;
 }
 

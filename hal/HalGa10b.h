@@ -27,9 +27,13 @@ constexpr uint32_t GA10B_IRQ_NONSTALL    = 0x43U; // 67
 // Verified Orin GA10B hardware register offsets (`hw_*_ga10b.h`).
 constexpr uint32_t GA10B_MC_BOOT_0                  = 0x00000000U;
 constexpr uint32_t GA10B_MC_ENABLE                  = 0x00000200U;
+constexpr uint32_t GA10B_MC_ELPG_ENABLE             = 0x0000020cU;
+constexpr uint32_t GA10B_MC_DEVICE_ENABLE(uint32_t i) { return 0x00000600U + i * 4U; }
 constexpr uint32_t GA10B_BUS_INTR_0                 = 0x00001100U;
 constexpr uint32_t GA10B_BUS_BIND_STATUS            = 0x00001710U;
 constexpr uint32_t GA10B_BUS_BAR2_BLOCK             = 0x00001714U;
+constexpr uint32_t GA10B_TIMER_PRI_TIMEOUT_SAVE_0   = 0x00009084U;
+constexpr uint32_t GA10B_TIMER_PRI_TIMEOUT_SAVE_1   = 0x00009088U;
 constexpr uint32_t GA10B_TIMER_TIME_0               = 0x00009400U;
 constexpr uint32_t GA10B_TIMER_TIME_1               = 0x00009410U;
 constexpr uint32_t GA10B_TOP_NUM_GPCS               = 0x00022430U;
@@ -62,7 +66,17 @@ constexpr uint32_t GA10B_PGSP_FALCON_ENGINE         = 0x001103c0U;
 constexpr uint32_t GA10B_PGSP_FBIF_TRANSCFG(uint32_t i) { return 0x00110600U + i * 4U; }
 constexpr uint32_t GA10B_PGSP_FALCON2_BASE          = 0x00111000U;
 constexpr uint32_t GA10B_PRI_RINGMASTER_CMD         = 0x0012004cU;
+constexpr uint32_t GA10B_PRI_RINGMASTER_START_RESULTS = 0x00120050U;
+constexpr uint32_t GA10B_PRI_RINGMASTER_INTR_STATUS0  = 0x00120058U;
+constexpr uint32_t GA10B_PRI_SYS_PRIV_ERROR_ADR       = 0x00122120U;
+constexpr uint32_t GA10B_PRI_SYS_PRIV_ERROR_WRDAT     = 0x00122124U;
+constexpr uint32_t GA10B_PRI_SYS_PRIV_ERROR_INFO      = 0x00122128U;
+constexpr uint32_t GA10B_PRI_SYS_PRIV_ERROR_CODE      = 0x0012212cU;
 constexpr uint32_t GA10B_LTC_CBC_CTRL1              = 0x0017e26cU;
+constexpr uint32_t GA10B_GR_FECS_BASE               = 0x00409000U;
+constexpr uint32_t GA10B_GR_GPCCS_BASE              = 0x0041a000U;
+constexpr uint32_t GA10B_GR_GPCS_GPCCS_ENGINE_RESET_CTL = 0x0041a610U;
+constexpr uint32_t GA10B_GR_GPC0_GPCCS_ENGINE_RESET_CTL = 0x00502610U;
 constexpr uint32_t GA10B_FB_MMU_WPR_ALLOW_READ      = 0x001fa814U;
 constexpr uint32_t GA10B_FB_MMU_WPR_ALLOW_WRITE     = 0x001fa818U;
 constexpr uint32_t GA10B_FB_MMU_WPR1_ADDR_LO        = 0x001fa81cU;
@@ -418,6 +432,20 @@ public:
 	// RMW NV_PMC_ENABLE (`mc_ga10b_fusa.c:142-157`) with readback verification.
 	int setMcEnableMask(const NvidiaMmioOps &mmio, uint32_t unitMask, bool enable);
 
+	// Enumerate & start PRIV ring with completion poll + connectivity check (`priv_ring_gm20b_fusa.c:68-95`).
+	int enablePrivRing(
+		const NvidiaMmioOps &mmio,
+		uint32_t *startResultsOut = nullptr,
+		uint32_t *intrStatus0Out = nullptr);
+
+	// Bring GR (with GPCS reset) and LCE engines out of reset via NV_PMC_DEVICE_ENABLE(0)
+	// (`gr.c:637-657`, `gr_init_ga10b_fusa.c:427-444`, `mc_ga10b_fusa.c:181-258`).
+	int enableEngines(
+		const NvidiaMmioOps &mmio,
+		const Ga10bTopDevice *devs,
+		size_t devCount,
+		uint32_t *devEnReadbackOut = nullptr) const;
+
 	// Parse `top_device_info2` 3-row table (`top_ga10b_fusa.c`).
 	int parseTopDevices(
 		const NvidiaMmioOps &mmio,
@@ -464,7 +492,8 @@ public:
 		uint64_t acrDescPhys,
 		uint32_t timeoutMs,
 		uint32_t *bromRetcodeOut = nullptr,
-		uint32_t *mailbox0Out = nullptr) const;
+		uint32_t *mailbox0Out = nullptr,
+		uint32_t *mailbox1Out = nullptr) const;
 
 	// Populate GA10B RAMFC fields matching `ramfc_ga10b_fusa.c:46-112` + `hw_pbdma_ga10b.h`.
 	static void setupGa10bRamfc(
@@ -490,6 +519,8 @@ public:
 
 	uint32_t activeLtcs() const { return activeLtcs_; }
 	uint32_t mcBoot0() const { return mcBoot0_; }
+	uint32_t priStartResults() const { return priStartResults_; }
+	uint32_t priIntrStatus0() const { return priIntrStatus0_; }
 	const char *lastStep() const { return lastStep_; }
 	int lastRc() const { return lastRc_; }
 	uint32_t lastReg() const { return lastReg_; }
@@ -506,6 +537,8 @@ private:
 	bool hasBpmp_ = false;
 	uint32_t activeLtcs_ = 0U;
 	uint32_t mcBoot0_ = 0U;
+	uint32_t priStartResults_ = 0U;
+	uint32_t priIntrStatus0_ = 0U;
 	const char *lastStep_ = "init";
 	int lastRc_ = 0;
 	uint32_t lastReg_ = 0U;

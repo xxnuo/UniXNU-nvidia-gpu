@@ -389,16 +389,45 @@ static bool initBpmp() {
 	return true;
 }
 
+static void logPriErrorState(const char *tag) {
+	uint32_t busIntr = mmioRead32(&gState, 0U, GA10B_BUS_INTR_0);
+	uint32_t priRes = mmioRead32(&gState, 0U, GA10B_PRI_RINGMASTER_START_RESULTS);
+	uint32_t priStat0 = mmioRead32(&gState, 0U, GA10B_PRI_RINGMASTER_INTR_STATUS0);
+	uint32_t errAdr = mmioRead32(&gState, 0U, GA10B_PRI_SYS_PRIV_ERROR_ADR);
+	uint32_t errWr = mmioRead32(&gState, 0U, GA10B_PRI_SYS_PRIV_ERROR_WRDAT);
+	uint32_t errInfo = mmioRead32(&gState, 0U, GA10B_PRI_SYS_PRIV_ERROR_INFO);
+	uint32_t errCode = mmioRead32(&gState, 0U, GA10B_PRI_SYS_PRIV_ERROR_CODE);
+	uint32_t tSave0 = mmioRead32(&gState, 0U, GA10B_TIMER_PRI_TIMEOUT_SAVE_0);
+	uint32_t tSave1 = mmioRead32(&gState, 0U, GA10B_TIMER_PRI_TIMEOUT_SAVE_1);
+	uint32_t mcDevEn = mmioRead32(&gState, 0U, GA10B_MC_DEVICE_ENABLE(0U));
+	uint32_t mcElpg = mmioRead32(&gState, 0U, GA10B_MC_ELPG_ENABLE);
+	NVLOG("NvidiaGpu: diag[%s] mc_dev_en=0x%08x mc_elpg=0x%08x pri_res=0x%08x pri_stat0=0x%08x bus=0x%08x sys_err=(adr=0x%08x wr=0x%08x info=0x%08x code=0x%08x) tmr_save=(0x%08x,0x%08x)\n",
+	      tag, mcDevEn, mcElpg, priRes, priStat0, busIntr,
+	      errAdr, errWr, errInfo, errCode, tSave0, tSave1);
+}
+
 static void runSelfTest(const NvidiaMmioOps &mmio, const Ga10bTopDevice *devs, size_t devCount) {
-	// Select runlist 0 / first LCE or GR engine discovered from `top_device_info2`.
+	// Select first LCE (preferred for NVC7B5 copy) or GR engine discovered from `top_device_info2`.
 	uint32_t rlPriBase = 0U;
 	uint32_t chramBase = 0U;
+	uint32_t lceInst = 0U;
+	uint32_t rlId = 0U;
+	bool foundLce = false;
 	for (size_t i = 0U; i < devCount; ++i) {
-		if (devs[i].isEngine && devs[i].rlPriBase != 0U &&
-		    (devs[i].typeEnum == GA10B_DEVTYPE_LCE || devs[i].typeEnum == GA10B_DEVTYPE_GRAPHICS)) {
+		if (!devs[i].isEngine || devs[i].rlPriBase == 0U) {
+			continue;
+		}
+		if (devs[i].typeEnum == GA10B_DEVTYPE_LCE) {
 			rlPriBase = devs[i].rlPriBase;
 			chramBase = devs[i].chramBar0Offset;
-			if (devs[i].runlistId == 0U) break;
+			lceInst = devs[i].instId;
+			rlId = devs[i].runlistId;
+			foundLce = true;
+			if (rlId == 0U) break;
+		} else if (!foundLce && devs[i].typeEnum == GA10B_DEVTYPE_GRAPHICS) {
+			rlPriBase = devs[i].rlPriBase;
+			chramBase = devs[i].chramBar0Offset;
+			rlId = devs[i].runlistId;
 		}
 	}
 	if (rlPriBase == 0U || chramBase == 0U) {
@@ -460,6 +489,11 @@ static void runSelfTest(const NvidiaMmioOps &mmio, const Ga10bTopDevice *devs, s
 	auto *rlEntries = static_cast<NvidiaRunlistEntry *>(rlRec->cpuVirt);
 	NvidiaChannelManager::encodeRunlistTsgEntry(&rlEntries[0], 0U, 1U, 128U);
 	NvidiaChannelManager::encodeRunlistChannelEntry(&rlEntries[1], hwChid, raminRec->physAddr, userdRec->physAddr, true);
+	uint32_t preRlIntr = mmioRead32(&gState, 0U, rlPriBase + GA10B_RUNLIST_INTR_0);
+	if (preRlIntr != 0U) {
+		mmioWrite32(&gState, 0U, rlPriBase + GA10B_RUNLIST_INTR_0, preRlIntr);
+	}
+	mmioWrite32(&gState, 0U, GA10B_BUS_INTR_0, 0xFFFFFFFFU);
 	__asm__ volatile("dsb sy" ::: "memory");
 	(void)gState.hal->invalidateMmuTlb(mmio, gState.core.gmmu().rootPdbPhys());
 	(void)gState.hal->enableChannel(mmio, chramBase, hwChid, true);
@@ -515,10 +549,14 @@ static void runSelfTest(const NvidiaMmioOps &mmio, const Ga10bTopDevice *devs, s
 		uint32_t busIntr = mmioRead32(&gState, 0U, GA10B_BUS_INTR_0);
 		uint32_t rlIntr = mmioRead32(&gState, 0U, rlPriBase + GA10B_RUNLIST_INTR_0);
 		uint32_t badTsg = mmioRead32(&gState, 0U, rlPriBase + 0x174U);
-		uint32_t ceIntr = mmioRead32(&gState, 0U, GA10B_CE_INTR_STATUS(0U));
+		uint32_t ceIntr = mmioRead32(&gState, 0U, GA10B_CE_INTR_STATUS(lceInst));
 		auto *userdW = static_cast<volatile uint32_t *>(userdRec->cpuVirt);
 		uint32_t mb0 = mmioRead32(&gState, 0U, GA10B_PGSP_FALCON_BASE + GA10B_FALCON_MAILBOX0);
-		NVLOG("NvidiaGpu: GA10B bare-metal self-test FAIL (sem64=0x%016llx payload=%d nonstall_irq=%u stall_irq=%u fault_put=%u fault_get=%u bus=0x%08x rl=0x%08x bad_tsg=0x%x ce=0x%08x gp_get=%u gp_put=%u gsp_mb0=0x%08x)\n",
+		uint32_t mb1 = mmioRead32(&gState, 0U, GA10B_PGSP_FALCON_BASE + GA10B_FALCON_MAILBOX1);
+		NVLOG("NvidiaGpu: GA10B bare-metal self-test FAIL (rlId=%u lce=%u pre_rl=0x%08x sem64=0x%016llx payload=%d nonstall_irq=%u stall_irq=%u fault_put=%u fault_get=%u bus=0x%08x rl=0x%08x bad_tsg=0x%x ce=0x%08x gp_get=%u gp_put=%u gsp_mb0=0x%08x gsp_mb1=0x%08x)\n",
+		        rlId,
+		        lceInst,
+		        preRlIntr,
 		        static_cast<unsigned long long>(gotSem),
 		        payloadOk ? 1 : 0,
 		        irqAfter - irqBefore,
@@ -531,7 +569,9 @@ static void runSelfTest(const NvidiaMmioOps &mmio, const Ga10bTopDevice *devs, s
 		        ceIntr,
 		        userdW[34U],
 		        userdW[35U],
-		        mb0);
+		        mb0,
+		        mb1);
+		logPriErrorState("selftest_fail");
 	}
 	(void)gState.hal->enableChannel(mmio, chramBase, hwChid, false);
 	(void)chm.destroyChannel(chHandle);
@@ -607,16 +647,17 @@ extern "C" void nvidia_gpu_probe(void) {
 	GmmuPageAllocator ptAlloc{&gState, allocPtPage, freePtPage};
 	NvidiaBoBackingOps boOps{&gState, allocDma, freeDma};
 	if (!gState.core.attach(&hal, mmio, ptAlloc, boOps)) {
-		NVLOG("NvidiaGpu: NvidiaAcceleratorCore::attach failed step=%s rc=%d hal_step=%s hal_rc=%d hal_reg=0x%08x mcBoot0=0x%08x activeLtcs=%u\n",
+		NVLOG("NvidiaGpu: NvidiaAcceleratorCore::attach failed step=%s rc=%d hal_step=%s hal_rc=%d hal_reg=0x%08x mcBoot0=0x%08x activeLtcs=%u pri_res=0x%08x pri_stat0=0x%08x\n",
 		      gState.core.lastFailStep(), gState.core.lastFailRc(),
 		      hal.lastStep(), hal.lastRc(), hal.lastReg(),
-		      hal.mcBoot0(), hal.activeLtcs());
+		      hal.mcBoot0(), hal.activeLtcs(),
+		      hal.priStartResults(), hal.priIntrStatus0());
 		return;
 	}
 	uint32_t boot0 = hal.mcBoot0();
 	uint32_t chipId = (boot0 >> 20U) & 0x1FFU;
-	NVLOG("NvidiaGpu: GA10B MC_BOOT_0=0x%08x chip=0x%x activeLtcs=%u\n",
-	        boot0, chipId, hal.activeLtcs());
+	NVLOG("NvidiaGpu: GA10B MC_BOOT_0=0x%08x chip=0x%x activeLtcs=%u pri_res=0x%08x pri_stat0=0x%08x\n",
+	        boot0, chipId, hal.activeLtcs(), hal.priStartResults(), hal.priIntrStatus0());
 	if (chipId != NATIVE_NV_CHIP_GA10B) {
 		NVLOG("NvidiaGpu: unexpected chip id 0x%x (expected 0x17b)\n", chipId);
 		return;
@@ -640,8 +681,25 @@ extern "C" void nvidia_gpu_probe(void) {
 	int trc = hal.parseTopDevices(mmio, devs, 32U, &devCount);
 	NVLOG("NvidiaGpu: top_device_info2 rc=%d count=%u\n", trc, static_cast<unsigned>(devCount));
 	if (trc == NNV_OK && devCount > 0U) {
+		for (size_t i = 0U; i < devCount; ++i) {
+			const Ga10bTopDevice &d = devs[i];
+			NVLOG("NvidiaGpu: dev[%u] type=%u inst=%u eng=%u rst=%u pri=0x%06x rlPri=0x%06x chram=0x%06x rlId=%u rleng=%u intr=%u\n",
+			      static_cast<unsigned>(i), d.typeEnum, d.instId, d.isEngine ? 1U : 0U,
+			      d.resetId, d.priBase, d.rlPriBase, d.chramBar0Offset,
+			      d.runlistId, d.rlengId, d.intrId);
+		}
+		// Match `linux-nvgpu` pre-ACR order: take GR (with GPCS reset) and LCE out of reset BEFORE ACR.
+		uint32_t devEn = 0U;
+		int erc = hal.enableEngines(mmio, devs, devCount, &devEn);
+		uint32_t gpccsRst = mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_ENGINE_RESET_CTL);
+		uint32_t fecsHwCfg2 = mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_HWCFG2);
+		NVLOG("NvidiaGpu: enableEngines rc=%d mc_dev_en=0x%08x mc_elpg=0x%08x gpccs_rst=0x%08x fecs_hwcfg2=0x%08x\n",
+		      erc, devEn, mmioRead32(&gState, 0U, GA10B_MC_ELPG_ENABLE), gpccsRst, fecsHwCfg2);
 		(void)hal.initCeAndRunlistHw(mmio, devs, devCount);
 	}
+	mmioWrite32(&gState, 0U, GA10B_BUS_INTR_0, 0xFFFFFFFFU);
+	mmioWrite32(&gState, 0U, GA10B_TIMER_PRI_TIMEOUT_SAVE_0, 0U);
+	mmioWrite32(&gState, 0U, GA10B_TIMER_PRI_TIMEOUT_SAVE_1, 0U);
 
 	// 6. Load 17 GA10B firmware blobs (GpuAddon DT range first, VFS fallback).
 	const uint8_t *addonPtr = nullptr;
@@ -699,14 +757,26 @@ extern "C" void nvidia_gpu_probe(void) {
 					memcpy(descCpu, &acrDesc, sizeof(acrDesc));
 					__asm__ volatile("dsb sy" ::: "memory");
 
-					uint32_t brCode = 0U, mb0 = 0U;
+					uint32_t brCode = 0U, mb0 = 0U, mb1 = 0U;
 					int arc = hal.bootstrapGspRiscvAcr(
 						mmio,
 						fw[1].data, fw[1].size, // acr-gsp.manifest
 						fw[2].data, fw[2].size, // acr-gsp.text
 						fw[0].data, fw[0].size, // acr-gsp.data
-						descPhys, 1000U, &brCode, &mb0);
-					NVLOG("NvidiaGpu: GSP RISC-V ACR rc=%d br=0x%08x mb0=0x%08x\n", arc, brCode, mb0);
+						descPhys, 1000U, &brCode, &mb0, &mb1);
+					NVLOG("NvidiaGpu: GSP RISC-V ACR rc=%d br=0x%08x mb0=0x%08x mb1=0x%08x\n",
+					      arc, brCode, mb0, mb1);
+					if (arc != NNV_OK) {
+						logPriErrorState("acr_fail");
+						NVLOG("NvidiaGpu: gsp_hwcfg2=0x%08x gsp_bcr=0x%08x fecs_hwcfg2=0x%08x gpccs_hwcfg2=0x%08x\n",
+						      mmioRead32(&gState, 0U, GA10B_PGSP_FALCON_BASE + GA10B_FALCON_HWCFG2),
+						      mmioRead32(&gState, 0U, GA10B_PGSP_FALCON2_BASE + GA10B_PRISCV_BCR_CTRL),
+						      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_HWCFG2),
+						      mmioRead32(&gState, 0U, GA10B_GR_GPCCS_BASE + GA10B_FALCON_HWCFG2));
+					} else {
+						int frc = hal.configureFbAtomicMode(mmio);
+						NVLOG("NvidiaGpu: post-ACR configureFbAtomicMode rc=%d\n", frc);
+					}
 				}
 				freeDma(&gState, descPhys, descCpu, 4096U);
 				freeDma(&gState, blobPhys, blobCpu, kBlobCap);

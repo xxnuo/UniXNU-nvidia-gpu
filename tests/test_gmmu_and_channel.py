@@ -70,6 +70,8 @@ struct MockMmio {
     std::map<uint32_t, uint32_t> regs;
     uint32_t lastDoorbell = 0;
     uint32_t doorbellCount = 0;
+    uint32_t lastPriCmd = 0;
+    uint32_t gpccsRstWrites = 0;
     uint64_t timer = 0x0000000100001234ULL;
     int bpmpCalls = 0;
 
@@ -77,12 +79,16 @@ struct MockMmio {
         auto *m = static_cast<MockMmio *>(ctx);
         if (off == GA10B_TIMER_TIME_0) return static_cast<uint32_t>(m->timer);
         if (off == GA10B_TIMER_TIME_1) return static_cast<uint32_t>(m->timer >> 32);
+        if (off == GA10B_PRI_RINGMASTER_CMD) return 0U;
+        if (off == GA10B_PRI_RINGMASTER_START_RESULTS) return 1U;
         auto it = m->regs.find(off);
         return it == m->regs.end() ? 0U : it->second;
     }
     static void wr(void *ctx, uint32_t, uint32_t off, uint32_t val) {
         auto *m = static_cast<MockMmio *>(ctx);
         m->regs[off] = val;
+        if (off == GA10B_PRI_RINGMASTER_CMD) m->lastPriCmd = val;
+        if (off == GA10B_GR_GPCS_GPCCS_ENGINE_RESET_CTL) m->gpccsRstWrites++;
         if (off == GA10B_FUNC_DOORBELL_BAR0) {
             m->lastDoorbell = val;
             m->doorbellCount++;
@@ -175,7 +181,7 @@ static void testHalGa10bAndGspRm() {
     assert(wBase == 0x10000000ULL && wSize == 0x08000000ULL);
     assert(ga.initFaultBuffer(mmio, 0x80000000ULL, 4096U) == NNV_OK);
     assert(ga.initMemoryAndRings(mmio) == NNV_OK && ga.activeLtcs() == 2U);
-    assert(mmioState.regs[GA10B_PRI_RINGMASTER_CMD] == 0x00000004U);
+    assert(mmioState.lastPriCmd == 0x00000004U && ga.priStartResults() == 1U);
     assert(ga.setMcEnableMask(mmio, 1U << 28U, true) == NNV_ERR_INVALID_ARG); // perfmon bit guarded
     assert(ga.setMcEnableMask(mmio, 0x00000002U, true) == NNV_OK);
     assert((mmioState.regs[GA10B_MC_ENABLE] & 0x00000002U) == 0x00000002U);
@@ -435,6 +441,10 @@ static void testPhaseCPaths() {
     assert(devs[1].typeEnum == GA10B_DEVTYPE_GRAPHICS && devs[1].rlengId == 1U);
     assert(ga.configureFbAtomicMode(mmio) == NNV_OK);
     assert((mm.regs[GA10B_FB_HSHUB_NUM_ACTIVE_LTCS(0)] & (1U << 25U)) != 0U);
+    uint32_t devEnRb = 0U;
+    assert(ga.enableEngines(mmio, devs, dc, &devEnRb) == NNV_OK);
+    assert(devEnRb == ((1U << 7U) | (1U << 3U)) && mm.gpccsRstWrites == 2U);
+    assert(mm.regs[GA10B_GR_GPCS_GPCCS_ENGINE_RESET_CTL] == 1U);
     assert(ga.initCeAndRunlistHw(mmio, devs, dc) == NNV_OK);
     assert((mm.regs[0x00800000U + GA10B_RUNLIST_VIRTUAL_CHANNEL_CFG(0)] & 0x800007FFU) == 0x800007FFU);
     assert(mm.regs[GA10B_CE_LCE_INTR_EN(0)] == 0x6U);
@@ -453,6 +463,7 @@ static void testPhaseCPaths() {
             if (off == GA10B_PGSP_FALCON2_BASE + GA10B_PRISCV_BR_RETCODE) return 3U; // PASS
             if (off == GA10B_PGSP_FALCON2_BASE + GA10B_PRISCV_CPUCTL) return (1U << 4U); // halted
             if (off == GA10B_PGSP_FALCON_BASE + GA10B_FALCON_MAILBOX0) return 0U; // ACR OK
+            if (off == GA10B_PGSP_FALCON_BASE + GA10B_FALCON_MAILBOX1) return 0x42U;
             return a->regs[off];
         }
         static void wr(void *c, uint32_t, uint32_t off, uint32_t val) {
@@ -464,9 +475,9 @@ static void testPhaseCPaths() {
     } acrMock;
     NvidiaMmioOps acrMmio{&acrMock, AcrMock::rd, AcrMock::wr, MockMmio::delay};
     const uint8_t fakeFw[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
-    uint32_t br = 0U, mb0 = 99U;
-    assert(ga.bootstrapGspRiscvAcr(acrMmio, fakeFw, 16U, fakeFw, 16U, fakeFw, 16U, 0x90000000ULL, 100U, &br, &mb0) == NNV_OK);
-    assert(br == 3U && mb0 == 0U && acrMock.imemWrites == 4U && acrMock.dmemWrites == 8U);
+    uint32_t br = 0U, mb0 = 99U, mb1 = 0U;
+    assert(ga.bootstrapGspRiscvAcr(acrMmio, fakeFw, 16U, fakeFw, 16U, fakeFw, 16U, 0x90000000ULL, 100U, &br, &mb0, &mb1) == NNV_OK);
+    assert(br == 3U && mb0 == 0U && mb1 == 0x42U && acrMock.imemWrites == 4U && acrMock.dmemWrites == 8U);
     assert(acrMock.regs[GA10B_PGSP_FALCON2_BASE + GA10B_PRISCV_BCR_CTRL] == 0x11U);
     assert(acrMock.regs[GA10B_PGSP_FALCON2_BASE + GA10B_PRISCV_CPUCTL] == 1U);
 
