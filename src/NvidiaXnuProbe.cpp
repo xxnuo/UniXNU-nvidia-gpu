@@ -445,18 +445,46 @@ static void logRunlistAndPbdmaDiag(
 	}
 }
 
+static void logFalconTrace(const char *name, const char *stage, uint32_t base) {
+	uint32_t tinfo = mmioRead32(&gState, 0U, base + GA10B_FALCON_TRACEIDX);
+	uint32_t maxIdx = (tinfo >> 16U) & 0xFFU;
+	uint32_t pcs[4]{};
+	uint32_t cnt = (maxIdx > 4U) ? 4U : maxIdx;
+	for (uint32_t i = 0U; i < cnt; ++i) {
+		mmioWrite32(&gState, 0U, base + GA10B_FALCON_TRACEIDX, i);
+		pcs[i] = mmioRead32(&gState, 0U, base + GA10B_FALCON_TRACEPC) & 0xFFFFFFU;
+	}
+	NVLOG("NvidiaGpu: %s_ext[%s] mb=(0x%08x,0x%08x) dbg=0x%08x imstat=0x%08x dma=(base=0x%08x moffs=0x%08x cmd=0x%08x fboffs=0x%08x) trace(n=%u)=(0x%06x,0x%06x,0x%06x,0x%06x)\n",
+	      name, stage,
+	      mmioRead32(&gState, 0U, base + GA10B_FALCON_MAILBOX0),
+	      mmioRead32(&gState, 0U, base + GA10B_FALCON_MAILBOX1),
+	      mmioRead32(&gState, 0U, base + GA10B_FALCON_DEBUGINFO),
+	      mmioRead32(&gState, 0U, base + GA10B_FALCON_IMSTAT),
+	      mmioRead32(&gState, 0U, base + GA10B_FALCON_DMATRFBASE),
+	      mmioRead32(&gState, 0U, base + GA10B_FALCON_DMATRFMOFFS),
+	      mmioRead32(&gState, 0U, base + GA10B_FALCON_DMATRFCMD),
+	      mmioRead32(&gState, 0U, base + GA10B_FALCON_DMATRFFBOFFS),
+	      maxIdx, pcs[0], pcs[1], pcs[2], pcs[3]);
+}
+
 static void logGrFalconDiag(const char *stage) {
-	NVLOG("NvidiaGpu: gr_diag[%s] status=0x%08x fecs_mb=(0x%08x,0x%08x,0x%08x,0x%08x) gpccs_mb=(0x%08x,0x%08x,0x%08x,0x%08x)\n",
+	NVLOG("NvidiaGpu: gr_diag[%s] status=0x%08x fecs_mb0_7=(0x%x,0x%x,0x%x,0x%x,0x%x,0x%x,0x%x,0x%x) gpccs_mb=(0x%x,0x%x,0x%x,0x%x) wpr_allow=(0x%x,0x%x)\n",
 	      stage,
 	      mmioRead32(&gState, 0U, GA10B_GR_STATUS),
 	      mmioRead32(&gState, 0U, GA10B_GR_FECS_CTXSW_MAILBOX(0U)),
 	      mmioRead32(&gState, 0U, GA10B_GR_FECS_CTXSW_MAILBOX(1U)),
 	      mmioRead32(&gState, 0U, GA10B_GR_FECS_CTXSW_MAILBOX(2U)),
 	      mmioRead32(&gState, 0U, GA10B_GR_FECS_CTXSW_MAILBOX(3U)),
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_CTXSW_MAILBOX(4U)),
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_CTXSW_MAILBOX(5U)),
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_CTXSW_MAILBOX(6U)),
+	      mmioRead32(&gState, 0U, GA10B_GR_FECS_CTXSW_MAILBOX(7U)),
 	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_CTXSW_MAILBOX(0U)),
 	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_CTXSW_MAILBOX(1U)),
 	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_CTXSW_MAILBOX(2U)),
-	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_CTXSW_MAILBOX(3U)));
+	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_CTXSW_MAILBOX(3U)),
+	      mmioRead32(&gState, 0U, GA10B_FB_MMU_WPR_ALLOW_READ),
+	      mmioRead32(&gState, 0U, GA10B_FB_MMU_WPR_ALLOW_WRITE));
 	NVLOG("NvidiaGpu: fecs_flcn[%s] cpuctl=0x%08x bootvec=0x%08x dmactl=0x%08x hwcfg=0x%08x hwcfg2=0x%08x irq=0x%08x os=0x%08x sctl=0x%08x ctxsw_st1=0x%08x cur_ctx=0x%08x\n",
 	      stage,
 	      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_CPUCTL),
@@ -483,14 +511,17 @@ static void logGrFalconDiag(const char *stage) {
 	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_BASE + GA10B_FALCON_HWCFG2),
 	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_BASE + GA10B_FALCON_IRQSTAT),
 	      mmioRead32(&gState, 0U, GA10B_GR_GPC0_GPCCS_BASE + GA10B_FALCON_SCTL));
+	logFalconTrace("fecs", stage, GA10B_GR_FECS_BASE);
+	logFalconTrace("gpccs0", stage, GA10B_GR_GPC0_GPCCS_BASE);
 }
 
 static bool initGr0GoldenContext(
 	const NvidiaMmioOps &mmio,
-	const Ga10bNetlistRegions &netFull) {
+	const Ga10bNetlistRegions &netFull,
+	bool preNonCtxDone) {
 	logGrFalconDiag("pre_fecs");
 	uint32_t goldenSize = 0U, zcullSize = 0U, mb0 = 0U;
-	int frc = gState.hal->startFecsAndDiscoverGrCtxSize(mmio, netFull, &goldenSize, &zcullSize, &mb0);
+	int frc = gState.hal->startFecsAndDiscoverGrCtxSize(mmio, netFull, &goldenSize, &zcullSize, &mb0, preNonCtxDone);
 	NVLOG("NvidiaGpu: FECS start rc=%d golden=%u zcull=%u mb0=0x%08x\n", frc, goldenSize, zcullSize, mb0);
 	if (frc != NNV_OK || goldenSize == 0U) {
 		logGrFalconDiag("fecs_start_fail");
@@ -929,6 +960,11 @@ extern "C" void nvidia_gpu_probe(void) {
 					memcpy(descCpu, &acrDesc, sizeof(acrDesc));
 					__asm__ volatile("dsb sy" ::: "memory");
 
+					// Match `nvgpu_init.c:975-978`: run `gr_init_prepare_hw_impl` (intr_en, gpfifo_ctl, sw_non_ctx_*) BEFORE ACR.
+					int prc = hal.prepareGrPreAcr(mmio, netFull);
+					NVLOG("NvidiaGpu: pre-ACR prepareGrPreAcr rc=%d pri_stat0=0x%08x\n",
+					      prc, mmioRead32(&gState, 0U, GA10B_PRI_RINGMASTER_INTR_STATUS0));
+
 					uint32_t brCode = 0U, mb0 = 0U, mb1 = 0U;
 					int arc = hal.bootstrapGspRiscvAcr(
 						mmio,
@@ -949,7 +985,7 @@ extern "C" void nvidia_gpu_probe(void) {
 						int frc = hal.configureFbAtomicMode(mmio);
 						NVLOG("NvidiaGpu: post-ACR configureFbAtomicMode rc=%d\n", frc);
 						logPriErrorState("post_acr");
-						(void)initGr0GoldenContext(mmio, netFull);
+						(void)initGr0GoldenContext(mmio, netFull, prc == NNV_OK);
 					}
 				}
 				freeDma(&gState, descPhys, descCpu, 4096U);

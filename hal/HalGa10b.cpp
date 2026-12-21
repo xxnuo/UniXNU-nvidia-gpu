@@ -1227,19 +1227,13 @@ static void programSmIdTopology(const NvidiaMmioOps &mmio, uint32_t numGpcs) {
 	}
 }
 
-int HalGa10b::startFecsAndDiscoverGrCtxSize(
+int HalGa10b::prepareGrPreAcr(
 	const NvidiaMmioOps &mmio,
-	const Ga10bNetlistRegions &net,
-	uint32_t *goldenSizeOut,
-	uint32_t *zcullSizeOut,
-	uint32_t *fecsMb0Out) const {
-	if (!mmio.read32 || !mmio.write32 || !goldenSizeOut) {
+	const Ga10bNetlistRegions &net) const {
+	if (!mmio.read32 || !mmio.write32) {
 		return NNV_ERR_INVALID_ARG;
 	}
-	*goldenSizeOut = 0U;
-	if (zcullSizeOut) *zcullSizeOut = 0U;
-
-	// 1. Enable GR interrupts + FIFO/semaphore access + pre-boot non-ctx lists (`gr.c:563-595`).
+	// Exact `gr_init_prepare_hw_impl` (`gr.c:563-595`) executed BEFORE ACR (`nvgpu_init.c:975-978`).
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_INTR_EN, 0x007901D3U);
 	uint32_t gpCtl = mmio.read32(mmio.ctx, 0U, GA10B_GR_GPFIFO_CTL);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPFIFO_CTL, gpCtl | 0x00010001U);
@@ -1249,7 +1243,6 @@ int HalGa10b::startFecsAndDiscoverGrCtxSize(
 	writeNetlistAvList(mmio, net.swNonCtxGlobalCompute, net.swNonCtxGlobalComputeCount);
 	writeNetlistAvList(mmio, net.swNonCtxGlobalGfx, net.swNonCtxGlobalGfxCount);
 
-	// 2. Wait for FECS/GPCCS mem scrubbing done (hwcfg2 bit 12 == 0).
 	for (uint32_t i = 0U; i < 2000U; ++i) {
 		uint32_t f = mmio.read32(mmio.ctx, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_HWCFG2);
 		uint32_t g = mmio.read32(mmio.ctx, 0U, GA10B_GR_GPCCS_BASE + GA10B_FALCON_HWCFG2);
@@ -1258,7 +1251,25 @@ int HalGa10b::startFecsAndDiscoverGrCtxSize(
 		}
 		if (mmio.delayUs) mmio.delayUs(mmio.ctx, 10U);
 	}
-	(void)grWaitIdle(mmio, false);
+	return grWaitIdle(mmio, false);
+}
+
+int HalGa10b::startFecsAndDiscoverGrCtxSize(
+	const NvidiaMmioOps &mmio,
+	const Ga10bNetlistRegions &net,
+	uint32_t *goldenSizeOut,
+	uint32_t *zcullSizeOut,
+	uint32_t *fecsMb0Out,
+	bool skipPreNonCtx) const {
+	if (!mmio.read32 || !mmio.write32 || !goldenSizeOut) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	*goldenSizeOut = 0U;
+	if (zcullSizeOut) *zcullSizeOut = 0U;
+
+	if (!skipPreNonCtx) {
+		(void)prepareGrPreAcr(mmio, net);
+	}
 
 	// 3. Configure early SM ID topology (`gr.c:905`), engine config, and GPC MMU (`gr_init_ga10b_fusa.c`).
 	programSmIdTopology(mmio, caps_.numGpc);

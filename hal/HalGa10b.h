@@ -195,11 +195,19 @@ constexpr uint32_t GA10B_FALCON_IRQSTAT             = 0x00000008U;
 constexpr uint32_t GA10B_FALCON_MAILBOX0            = 0x00000040U;
 constexpr uint32_t GA10B_FALCON_MAILBOX1            = 0x00000044U;
 constexpr uint32_t GA10B_FALCON_OS                  = 0x00000080U;
+constexpr uint32_t GA10B_FALCON_DEBUGINFO           = 0x00000094U;
 constexpr uint32_t GA10B_FALCON_HWCFG2              = 0x000000f4U;
 constexpr uint32_t GA10B_FALCON_CPUCTL              = 0x00000100U;
 constexpr uint32_t GA10B_FALCON_BOOTVEC             = 0x00000104U;
 constexpr uint32_t GA10B_FALCON_HWCFG               = 0x00000108U;
 constexpr uint32_t GA10B_FALCON_DMACTL              = 0x0000010cU;
+constexpr uint32_t GA10B_FALCON_DMATRFBASE          = 0x00000110U;
+constexpr uint32_t GA10B_FALCON_DMATRFMOFFS         = 0x00000114U;
+constexpr uint32_t GA10B_FALCON_DMATRFCMD           = 0x00000118U;
+constexpr uint32_t GA10B_FALCON_DMATRFFBOFFS        = 0x0000011cU;
+constexpr uint32_t GA10B_FALCON_IMSTAT              = 0x00000144U;
+constexpr uint32_t GA10B_FALCON_TRACEIDX            = 0x00000148U;
+constexpr uint32_t GA10B_FALCON_TRACEPC             = 0x0000014cU;
 constexpr uint32_t GA10B_FALCON_SCTL                = 0x00000240U;
 constexpr uint32_t GA10B_GR_GPC0_GPCCS_BASE         = 0x00502000U;
 constexpr uint32_t GA10B_FALCON_IMEMC(uint32_t p)   { return 0x00000180U + p * 16U; }
@@ -607,13 +615,19 @@ public:
 	// Point RAMIN engine_wfi_ptr (`raminW[132..133]`) at a virtual ctx_header GPU VA.
 	static void setRaminGrPtr(uint32_t *raminW, uint64_t ctxHeaderVa);
 
-	// Post-ACR GR0 phase 1: load non-ctx lists, configure GPC MMU/intr, start GPCCS+FECS, discover ctx sizes.
+	// Pre-ACR GR0 preparation matching `nvgpu_init.c:975` (`gr_intr_en`, `gr_gpfifo_ctl`, `sw_non_ctx_*`).
+	int prepareGrPreAcr(
+		const NvidiaMmioOps &mmio,
+		const Ga10bNetlistRegions &net) const;
+
+	// Post-ACR GR0 phase 1: configure early SM ID/GPC MMU/intr, start GPCCS+FECS, discover ctx sizes.
 	int startFecsAndDiscoverGrCtxSize(
 		const NvidiaMmioOps &mmio,
 		const Ga10bNetlistRegions &net,
 		uint32_t *goldenSizeOut,
 		uint32_t *zcullSizeOut = nullptr,
-		uint32_t *fecsMb0Out = nullptr) const;
+		uint32_t *fecsMb0Out = nullptr,
+		bool skipPreNonCtx = false) const;
 
 	// Post-ACR GR0 phase 2: bind golden instblk, load sw_ctx/bundles/methods, save golden GR context.
 	int buildAndSaveGoldenGrCtx(
