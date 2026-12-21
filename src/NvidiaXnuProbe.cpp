@@ -1030,12 +1030,10 @@ extern "C" void nvidia_gpu_probe(void) {
 						      mmioRead32(&gState, 0U, GA10B_GR_GPCCS_BASE + GA10B_FALCON_HWCFG2));
 					} else {
 						int frc = hal.configureFbAtomicMode(mmio);
-						uint64_t flushPhys = 0ULL;
-						void *flushCpu = nullptr;
-						(void)allocDma(&gState, 4096U, 4096U, &flushPhys, &flushCpu);
-						int lrc = hal.postAcrLtcAndFlushInit(mmio, flushPhys);
-						NVLOG("NvidiaGpu: post-ACR configureFbAtomicMode=%d ltcFlush=%d flushPhys=0x%llx\n",
-						      frc, lrc, static_cast<unsigned long long>(flushPhys));
+						NVLOG("NvidiaGpu: post-ACR configureFbAtomicMode=%d pre_mgmt3=0x%x pre_fb_fl=0x%x\n",
+						      frc,
+						      mmioRead32(&gState, 0U, GA10B_LTC_TSTG_SET_MGMT_3),
+						      mmioRead32(&gState, 0U, GA10B_FB_NISO_FLUSH_SYSMEM_ADDR));
 						logPriErrorState("post_acr");
 						(void)initGr0GoldenContext(mmio, netFull, prc == NNV_OK);
 					}

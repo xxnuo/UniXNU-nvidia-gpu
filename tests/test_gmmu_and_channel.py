@@ -593,6 +593,7 @@ static void testGr0GoldenCtxAndRouting() {
     // 4. Mock GR0 FECS handshake + golden ctx sequence (assert startcpu bit 1 = 0x2U!).
     struct GrMock {
         std::map<uint32_t, uint32_t> regs;
+        std::map<uint32_t, uint32_t> atFecsStart;
         uint32_t lastMethod = 0U;
         uint32_t fecsStartVal = 0U;
         uint32_t gpccsStartVal = 0U;
@@ -613,20 +614,43 @@ static void testGr0GoldenCtxAndRouting() {
         static void wr(void *c, uint32_t, uint32_t off, uint32_t val) {
             auto *g = static_cast<GrMock *>(c);
             g->regs[off] = val;
-            if (off == GA10B_GR_FECS_CPUCTL_ALIAS) g->fecsStartVal = val;
+            if (off == GA10B_GR_FECS_CPUCTL_ALIAS) {
+                g->fecsStartVal = val;
+                g->atFecsStart = g->regs;
+            }
             if (off == GA10B_GR_GPCCS_CPUCTL_ALIAS) g->gpccsStartVal = val;
             if (off == GA10B_GR_FECS_METHOD_PUSH) g->lastMethod = val;
         }
     } grMock;
     NvidiaMmioOps grMmio{&grMock, GrMock::rd, GrMock::wr, MockMmio::delay};
     HalGa10b ga;
+    assert(ga.postAcrLtcAndFlushInit(grMmio, 0x12345000ULL) == NNV_OK);
+    assert(grMock.regs.find(GA10B_LTC_TSTG_SET_MGMT_3) == grMock.regs.end());
+    assert(grMock.regs.find(GA10B_FB_NISO_FLUSH_SYSMEM_ADDR) == grMock.regs.end());
     uint32_t goldenSz = 0U, zcullSz = 0U;
     assert(ga.startFecsAndDiscoverGrCtxSize(grMmio, net, &goldenSz, &zcullSz, nullptr) == NNV_OK);
     assert(grMock.gpccsStartVal == 0x2U && grMock.fecsStartVal == 0x2U);
+    assert(grMock.atFecsStart.find(GA10B_GR_ENGINE_CONFIG) == grMock.atFecsStart.end());
+    assert(grMock.atFecsStart.find(GA10B_GR_FECS_HOST_INT_ENABLE) == grMock.atFecsStart.end());
+    assert(grMock.atFecsStart.find(GA10B_GR_PD_NUM_TPC_PER_GPC(0U)) == grMock.atFecsStart.end());
+    assert(grMock.atFecsStart.find(GA10B_GR_CWD_FS) == grMock.atFecsStart.end());
+    assert(grMock.atFecsStart.find(GA10B_GR_INTR_NOTIFY_CTRL) == grMock.atFecsStart.end());
     assert(grMock.regs[GA10B_GR_GPFIFO_CTL] == 0x00010001U);
     assert(grMock.regs[GA10B_GR_INTR_EN] == 0x007901D3U);
     assert(grMock.regs[GA10B_GR_PD_NUM_TPC_PER_GPC(0U)] == 0x44U);
+    assert(grMock.regs[GA10B_GR_DS_NUM_TPC_PER_GPC(0U)] == 0x44U);
     assert(grMock.regs[GA10B_GR_CWD_FS] == 0x0802U);
+    assert(grMock.regs[GA10B_GR_CWD_GPC_TPC_ID(0U)] == 0x02120313U);
+    assert(grMock.regs[GA10B_GR_CWD_GPC_TPC_ID(1U)] == 0x00100111U);
+    assert(grMock.regs[GA10B_GR_CWD_SM_ID(0U)] == 0x01030507U);
+    assert(grMock.regs[GA10B_GR_CWD_SM_ID(1U)] == 0x00020406U);
+    assert(grMock.regs[GA10B_GR_RSTR2D_GPC_MAP(0U)] == 0x02008020U);
+    assert(grMock.regs[GA10B_GR_RSTR2D_GPC_MAP(1U)] == 0x00000020U);
+    assert(grMock.regs[GA10B_GR_RSTR2D_MAP_TABLE_CFG] == 0x0803U);
+    assert(grMock.regs[GA10B_GR_GPCS_TPCS_TPCCS_TPC_EXCEPTION_EN] == 0x16U);
+    assert(grMock.regs[GA10B_GR_GPCS_GPCCS_GPC_EXCEPTION_EN] == 0xFC0F6004U);
+    assert(grMock.regs[GA10B_GR_GPCS_ROPS_ZROP_HWW_ESR] == 0xC0000000U);
+    assert(grMock.regs[GA10B_GR_GPCS_ROPS_CROP_HWW_ESR] == 0xC0000000U);
     assert(grMock.regs.find(0x00400134U) == grMock.regs.end());
     assert(goldenSz == 0x20000U && zcullSz == 0x1000U);
     assert(grMock.regs[0x00402000U] == 0x48U && grMock.regs[0x0040200CU] == 0x51U);

@@ -118,6 +118,9 @@ constexpr uint32_t GA10B_GR_PD_NUM_TPC_PER_GPC(uint32_t i) { return 0x00406028U 
 constexpr uint32_t GA10B_GR_PD_AB_DIST_CFG0         = 0x004064c0U;
 constexpr uint32_t GA10B_GR_PD_AB_DIST_CFG1         = 0x004064c4U;
 constexpr uint32_t GA10B_GR_PD_AB_DIST_CFG2         = 0x004064c8U;
+constexpr uint32_t GA10B_GR_PD_DIST_SKIP_TABLE(uint32_t i) { return 0x004064d0U + i * 4U; }
+constexpr uint32_t GA10B_GR_RSTR2D_GPC_MAP(uint32_t i)     { return 0x0040780cU + i * 4U; }
+constexpr uint32_t GA10B_GR_RSTR2D_MAP_TABLE_CFG           = 0x004078bcU;
 constexpr uint32_t GA10B_GR_SCC_BUNDLE_CB_BASE      = 0x00408004U;
 constexpr uint32_t GA10B_GR_SCC_BUNDLE_CB_SIZE      = 0x00408008U;
 constexpr uint32_t GA10B_GR_SCC_PAGEPOOL_BASE       = 0x0040800cU;
@@ -148,6 +151,8 @@ constexpr uint32_t GA10B_GR_GPCS_MMU_NUM_ACTIVE_LTCS  = 0x004188acU;
 constexpr uint32_t GA10B_GR_GPCS_PRI_MMU_DEBUG_CTRL = 0x004188b0U;
 constexpr uint32_t GA10B_GR_GPCS_PRI_MMU_DEBUG_WR   = 0x004188b4U;
 constexpr uint32_t GA10B_GR_GPCS_PRI_MMU_DEBUG_RD   = 0x004188b8U;
+constexpr uint32_t GA10B_GR_CRSTR_GPC_MAP(uint32_t i) { return 0x00418b08U + i * 4U; }
+constexpr uint32_t GA10B_GR_CRSTR_MAP_TABLE_CFG     = 0x00418bb8U;
 constexpr uint32_t GA10B_GR_GPCS_SWDX_BUNDLE_CB_BASE = 0x00418e24U;
 constexpr uint32_t GA10B_GR_GPCS_SWDX_BUNDLE_CB_SIZE = 0x00418e28U;
 constexpr uint32_t GA10B_GR_GPCS_SWDX_TC_BETA_CB_SIZE(uint32_t i) { return 0x00418ea0U + i * 4U; }
@@ -160,10 +165,17 @@ constexpr uint32_t GA10B_GR_GPCS_TPCS_SM_DISP_CTRL  = 0x00419ba4U;
 constexpr uint32_t GA10B_GR_GPCS_TPCS_SM_TEXIO_CTRL = 0x00419bd8U;
 constexpr uint32_t GA10B_GR_GPCS_TPCS_MPC_PIX_DEBUG = 0x00419c04U;
 constexpr uint32_t GA10B_GR_GPCS_TPCS_MPC_VTG_CB_GLOBAL_BASE = 0x00419c2cU;
+constexpr uint32_t GA10B_GR_GPCS_TPCS_TPCCS_TPC_EXCEPTION_EN = 0x00419d0cU;
 constexpr uint32_t GA10B_GR_GPCS_TPCS_SMS_HWW_GLOBAL_ESR = 0x00419eb4U;
 constexpr uint32_t GA10B_GR_GPCCS_CPUCTL_ALIAS      = 0x0041a130U;
 constexpr uint32_t GA10B_GR_GPCCS_CTXSW_RESET_CTL   = 0x0041a614U;
+constexpr uint32_t GA10B_GR_GPCS_GPCCS_GPC_EXCEPTION_EN = 0x0041ac94U;
+constexpr uint32_t GA10B_GR_GPCS_ROPS_ZROP_HWW_ESR  = 0x0041bc38U;
+constexpr uint32_t GA10B_GR_GPCS_ROPS_CROP_HWW_ESR  = 0x0041bcbcU;
 constexpr uint32_t GA10B_GR_GPCS_TPCS_PES_VSC_VPC   = 0x0041be08U;
+constexpr uint32_t GA10B_GR_PPCS_WWDX_MAP_GPC_MAP(uint32_t i) { return 0x0041bf00U + i * 4U; }
+constexpr uint32_t GA10B_GR_PPCS_WWDX_MAP_TABLE_CFG_COEFF(uint32_t i) { return 0x0041bfb0U + i * 4U; }
+constexpr uint32_t GA10B_GR_PPCS_WWDX_MAP_TABLE_CFG = 0x0041bfd0U;
 constexpr uint32_t GA10B_GR_GPC0_SWDX_PES_MASK      = 0x005001d0U;
 constexpr uint32_t GA10B_GR_GPC0_GPM_PD_SM_ID(uint32_t i) { return 0x00500c10U + i * 4U; }
 constexpr uint32_t GA10B_GR_GPC0_GPM_PD_PES_TPC_ID_MASK(uint32_t i) { return 0x00500c30U + i * 4U; }
@@ -176,6 +188,7 @@ constexpr uint32_t GA10B_GR_GPC0_GPCCS_CTXSW_MAILBOX(uint32_t i) { return 0x0050
 constexpr uint32_t GA10B_GR_GPC0_GPCCS_CTXSW_FUNC_TRACING_MAILBOX(uint32_t i) { return 0x005028c0U + i * 4U; }
 constexpr uint32_t GA10B_GR_GPC0_GPCCS_CTXSW_STATUS_GPC_0 = 0x00502c04U;
 constexpr uint32_t GA10B_GR_GPC0_GPCCS_GPC_EXCEPTION = 0x00502c90U;
+constexpr uint32_t GA10B_GR_GPC0_PPC0_PES_VSC_STREM             = 0x00503018U;
 constexpr uint32_t GA10B_GR_GPC0_PPC0_CBM_BETA_CB_SIZE         = 0x005030c0U;
 constexpr uint32_t GA10B_GR_GPC0_PPC0_CBM_ALPHA_CB_SIZE        = 0x005030e4U;
 constexpr uint32_t GA10B_GR_GPC0_PPC0_CBM_BETA_STEADY_CB_SIZE  = 0x005030f0U;

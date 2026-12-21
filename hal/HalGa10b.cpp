@@ -1196,36 +1196,209 @@ static uint32_t popcountU32(uint32_t v) {
 	return n;
 }
 
-static void programSmIdTopology(const NvidiaMmioOps &mmio, uint32_t numGpcs) {
-	uint32_t cwdSmId[16]{};
-	uint32_t cwdGpcTpc[4]{};
-	uint32_t tpcId = 0U;
+struct ScgTpcSlot {
+	uint32_t gpc;
+	uint32_t tpc;
+};
+
+static uint32_t buildScgTpcOrder(
+	const NvidiaMmioOps &mmio,
+	uint32_t numGpcs,
+	ScgTpcSlot *outOrder,
+	uint32_t maxSlots,
+	uint32_t gpcTpcCounts[2],
+	uint32_t *pdTpcOut) {
 	uint32_t pdTpc = 0U;
-	for (uint32_t g = 0U; g < numGpcs && g < 2U; ++g) {
+	uint32_t gpcCap = (numGpcs < 2U) ? numGpcs : 2U;
+	for (uint32_t g = 0U; g < gpcCap; ++g) {
 		uint32_t gpcOff = g * GA10B_GR_GPC_STRIDE;
-		uint32_t gpcTpcs = mmio.read32(mmio.ctx, 0U, GA10B_GR_GPC0_FS_GPC + gpcOff) & 0x1FU;
-		if (gpcTpcs == 0U || gpcTpcs > 4U) gpcTpcs = 4U;
-		pdTpc |= (gpcTpcs & 0xFU) << (g * 4U);
-		for (uint32_t t = 0U; t < gpcTpcs; ++t) {
-			uint32_t regIdx = tpcId / 4U;
-			uint32_t shift = (tpcId % 4U) * 8U;
-			cwdGpcTpc[regIdx] |= (((g & 0xFU) << 4U) | (t & 0xFU)) << shift;
-			uint32_t smIdx = g + numGpcs * ((t & 4U) >> 2U);
-			cwdSmId[smIdx] |= (tpcId & 0xFFU) << ((t & 3U) * 8U);
-			mmio.write32(mmio.ctx, 0U, GA10B_GR_GPC0_TPC0_SM_CFG + gpcOff + t * GA10B_GR_TPC_IN_GPC_STRIDE, tpcId);
-			mmio.write32(mmio.ctx, 0U, GA10B_GR_GPC0_GPM_PD_SM_ID(t) + gpcOff, tpcId);
-			++tpcId;
+		uint32_t tpcCnt = mmio.read32(mmio.ctx, 0U, GA10B_GR_GPC0_FS_GPC + gpcOff) & 0x1FU;
+		if (tpcCnt == 0U || tpcCnt > 4U) tpcCnt = 4U;
+		gpcTpcCounts[g] = tpcCnt;
+		pdTpc |= (tpcCnt & 0xFU) << (g * 4U);
+	}
+	if (pdTpcOut) *pdTpcOut = pdTpc;
+
+	// Exact `gv100` SCG-balanced order for symmetric 2x4 GA10B (`[(1,3),(0,3),...,(0,0)]`).
+	if (gpcCap == 2U && gpcTpcCounts[0] == 4U && gpcTpcCounts[1] == 4U && maxSlots >= 8U) {
+		static const ScgTpcSlot kOrin2x4[8] = {
+			{1U, 3U}, {0U, 3U}, {1U, 2U}, {0U, 2U},
+			{1U, 1U}, {0U, 1U}, {1U, 0U}, {0U, 0U},
+		};
+		for (uint32_t i = 0U; i < 8U; ++i) {
+			outOrder[i] = kOrin2x4[i];
+		}
+		return 8U;
+	}
+
+	uint32_t n = 0U;
+	for (uint32_t g = 0U; g < gpcCap; ++g) {
+		for (uint32_t t = 0U; t < gpcTpcCounts[g] && n < maxSlots; ++t) {
+			outOrder[n++] = {g, t};
 		}
 	}
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_PD_NUM_TPC_PER_GPC(0U), pdTpc);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_DS_NUM_TPC_PER_GPC(0U), pdTpc);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_CWD_FS, (numGpcs & 0xFFU) | ((tpcId & 0xFFU) << 8U));
-	for (uint32_t i = 0U; i < (tpcId + 3U) / 4U; ++i) {
+	return n;
+}
+
+static void programSmIdEarly(
+	const NvidiaMmioOps &mmio,
+	uint32_t numGpcs,
+	const ScgTpcSlot *order,
+	uint32_t count) {
+	// Pre-FECS `nvgpu_gr_init_sm_id_early_config` writes only `SM_CFG` and `GPM_PD_SM_ID`.
+	(void)numGpcs;
+	for (uint32_t tpcId = 0U; tpcId < count; ++tpcId) {
+		uint32_t gpcOff = order[tpcId].gpc * GA10B_GR_GPC_STRIDE;
+		uint32_t t = order[tpcId].tpc;
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_GPC0_TPC0_SM_CFG + gpcOff + t * GA10B_GR_TPC_IN_GPC_STRIDE, tpcId);
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_GPC0_GPM_PD_SM_ID(t) + gpcOff, tpcId);
+	}
+}
+
+static void programCwdTopology(
+	const NvidiaMmioOps &mmio,
+	uint32_t numGpcs,
+	const ScgTpcSlot *order,
+	uint32_t count,
+	bool writeCwdFs) {
+	uint32_t cwdSmId[16]{};
+	uint32_t cwdGpcTpc[4]{};
+	for (uint32_t tpcId = 0U; tpcId < count; ++tpcId) {
+		uint32_t g = order[tpcId].gpc;
+		uint32_t t = order[tpcId].tpc;
+		uint32_t regIdx = tpcId / 4U;
+		uint32_t shift = (tpcId % 4U) * 8U;
+		cwdGpcTpc[regIdx] |= (((g & 0xFU) << 4U) | (t & 0xFU)) << shift;
+		uint32_t smIdx = g + numGpcs * ((t & 4U) >> 2U);
+		cwdSmId[smIdx] |= (tpcId & 0xFFU) << ((t & 3U) * 8U);
+	}
+	if (writeCwdFs) {
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_CWD_FS, (numGpcs & 0xFFU) | ((count & 0xFFU) << 8U));
+	}
+	for (uint32_t i = 0U; i < (count + 3U) / 4U; ++i) {
 		mmio.write32(mmio.ctx, 0U, GA10B_GR_CWD_GPC_TPC_ID(i), cwdGpcTpc[i]);
 	}
 	for (uint32_t i = 0U; i < 16U; ++i) {
 		mmio.write32(mmio.ctx, 0U, GA10B_GR_CWD_SM_ID(i), cwdSmId[i]);
 	}
+}
+
+static void programRopMapping(
+	const NvidiaMmioOps &mmio,
+	uint32_t numGpcs,
+	const uint32_t gpcTpcCounts[2],
+	uint32_t totalTpcs) {
+	// Exact `gv11b_gr_init_rop_mapping` (`gr_init_gv11b_fusa.c:1121-1212`) + `gr_config.c:802-818`.
+	if (totalTpcs == 0U) {
+		return;
+	}
+	static const uint32_t kPrimes[5] = {2U, 3U, 5U, 7U, 11U};
+	uint32_t rowOffset = 3U;
+	for (uint32_t p : kPrimes) {
+		if ((totalTpcs % p) != 0U) {
+			rowOffset = p;
+			break;
+		}
+	}
+	uint32_t tiles[8]{};
+	uint32_t rem[2] = {
+		(numGpcs > 0U) ? gpcTpcCounts[0] : 0U,
+		(numGpcs > 1U) ? gpcTpcCounts[1] : 0U,
+	};
+	uint32_t tileCount = 0U;
+	uint32_t gpcCap = (numGpcs < 2U) ? numGpcs : 2U;
+	while (tileCount < totalTpcs && tileCount < 8U) {
+		bool progressed = false;
+		for (uint32_t g = 0U; g < gpcCap && tileCount < totalTpcs && tileCount < 8U; ++g) {
+			if (rem[g] > 0U) {
+				tiles[tileCount++] = g;
+				--rem[g];
+				progressed = true;
+			}
+		}
+		if (!progressed) break;
+	}
+
+	uint32_t cfg = (rowOffset & 0xFFU) | ((tileCount & 0xFFU) << 8U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_CRSTR_MAP_TABLE_CFG, cfg);
+
+	uint32_t mapRegs = (tileCount + 5U) / 6U;
+	uint32_t base = 0U;
+	uint32_t left = tileCount;
+	for (uint32_t m = 0U; m < mapRegs; ++m) {
+		uint32_t map = 0U;
+		for (uint32_t off = 0U; off < 6U && left > 0U; ++off, --left) {
+			map |= (tiles[base + off] & 0x1FU) << (off * 5U);
+		}
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_CRSTR_GPC_MAP(m), map);
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_PPCS_WWDX_MAP_GPC_MAP(m), map);
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_RSTR2D_GPC_MAP(m), map);
+		base += 6U;
+	}
+
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_PPCS_WWDX_MAP_TABLE_CFG, cfg);
+	uint32_t j = 1U;
+	for (uint32_t i = 0U; i < 5U; ++i) {
+		uint32_t coeff =
+			(((1U << j) % tileCount) & 0xFFU) |
+			((((1U << (j + 1U)) % tileCount) & 0xFFU) << 8U) |
+			((((1U << (j + 2U)) % tileCount) & 0xFFU) << 16U) |
+			((((1U << (j + 3U)) % tileCount) & 0xFFU) << 24U);
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_PPCS_WWDX_MAP_TABLE_CFG_COEFF(i), coeff);
+		j += 4U;
+	}
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_RSTR2D_MAP_TABLE_CFG, cfg);
+}
+
+static int setupGrHwPostFecs(
+	const NvidiaMmioOps &mmio,
+	uint32_t numGpcs,
+	uint32_t activeLtcs,
+	const ScgTpcSlot *order,
+	uint32_t tpcCount,
+	const uint32_t gpcTpcCounts[2],
+	uint32_t pdTpc) {
+	// Match `gr_init_setup_hw` (`common/gr/gr.c:238-295`) after FECS handshake & ctx size discovery.
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_ENGINE_CONFIG, 0x0000000FU);
+	uint32_t mmuCtrl = mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_CTRL) & 0x0B00087DU;
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PRI_MMU_CTRL, mmuCtrl);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PRI_MMU_PM_UNIT_MASK, 0U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PRI_MMU_PM_REQ_MASK, 0U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PRI_MMU_DEBUG_CTRL, mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_DEBUG_CTRL));
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PRI_MMU_DEBUG_WR, mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_DEBUG_WR));
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PRI_MMU_DEBUG_RD, mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_DEBUG_RD));
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_MMU_NUM_ACTIVE_LTCS, activeLtcs ? activeLtcs : 2U);
+
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPC0_PPC0_PES_VSC_STREM,
+	             mmio.read32(mmio.ctx, 0U, GA10B_GR_GPC0_PPC0_PES_VSC_STREM) | 1U);
+
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_FECS_HOST_INT_ENABLE, 0x007F0003U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_FE_HWW_ESR, 0xC0000000U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_MEMFMT_HWW_ESR, 0xC0000000U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_PD_HWW_ESR, 0xC0000000U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_SCC_HWW_ESR, 0xC0000000U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_DS_HWW_ESR, 0xC0000000U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_SSYNC_HWW_ESR, 0xC0000000U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_MME_HWW_ESR, 0xC0000000U);
+
+	// Exact `ga10b_gr_intr_enable_gpc_exceptions` (`gr_intr_ga10b_fusa.c:341-374`).
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_TPCCS_TPC_EXCEPTION_EN, 0x16U); // SM | PE | MPC
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_ROPS_ZROP_HWW_ESR, 0xC0000000U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_ROPS_CROP_HWW_ESR, 0xC0000000U);
+	uint32_t maxTpcPerGpc = 4U;
+	uint32_t tpcMask = (1U << maxTpcPerGpc) - 1U;
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_GPCCS_GPC_EXCEPTION_EN, 0xFC006004U | (tpcMask << 16U));
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_EXCEPTION1_EN, (1U << numGpcs) - 1U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_EXCEPTION_EN, 0x010003BFU);
+
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_PD_NUM_TPC_PER_GPC(0U), pdTpc);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_DS_NUM_TPC_PER_GPC(0U), pdTpc);
+	programRopMapping(mmio, numGpcs, gpcTpcCounts, tpcCount);
+	for (uint32_t i = 0U; i < 8U; ++i) {
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_PD_DIST_SKIP_TABLE(i), 0U);
+	}
+	programCwdTopology(mmio, numGpcs, order, tpcCount, true);
+	return grWaitIdle(mmio, false);
 }
 
 static void programLivePesMask(const NvidiaMmioOps &mmio, uint32_t numGpcs) {
@@ -1243,16 +1416,11 @@ static void programLivePesMask(const NvidiaMmioOps &mmio, uint32_t numGpcs) {
 }
 
 int HalGa10b::postAcrLtcAndFlushInit(const NvidiaMmioOps &mmio, uint64_t sysmemFlushPhys) const {
+	// Boot #14 regressed Stage 1 LCE2 when writing LTC_TSTG_SET_MGMT_3 / FB_NISO_FLUSH_SYSMEM_ADDR.
+	// Keep read-only no-op until GR0 is green.
+	(void)sysmemFlushPhys;
 	if (!mmio.read32 || !mmio.write32) {
 		return NNV_ERR_INVALID_ARG;
-	}
-	// Exact `ga10b_ltc_lts_set_mgmt_setup` (`ltc_ga10b_fusa.c:79-95`, NVGPU_ERRATA_200601972).
-	uint32_t mgmt3 = mmio.read32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_3);
-	mgmt3 |= (1U << 23U) | (1U << 21U); // disallow_clean_ce_imm | disallow_clean_fclr_imm
-	mmio.write32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_3, mgmt3);
-	if (sysmemFlushPhys != 0ULL) {
-		mmio.write32(mmio.ctx, 0U, GA10B_FB_NISO_FLUSH_SYSMEM_ADDR,
-		             static_cast<uint32_t>(sysmemFlushPhys >> 8U));
 	}
 	return NNV_OK;
 }
@@ -1263,13 +1431,7 @@ int HalGa10b::prepareGrPreAcr(
 	if (!mmio.read32 || !mmio.write32) {
 		return NNV_ERR_INVALID_ARG;
 	}
-	// Exact `ga10b_gr_intr_enable_interrupts` (`gr_intr_ga10b_fusa.c:1111-1135`) +
-	// `gr_init_prepare_hw_impl` (`gr.c:563-595`) executed BEFORE ACR (`nvgpu_init.c:975-978`).
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_INTR_EN, 0U);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_INTR, 0xFFFFFFFFU);
-	uint32_t notifyCtrl = mmio.read32(mmio.ctx, 0U, GA10B_GR_INTR_NOTIFY_CTRL);
-	notifyCtrl = (notifyCtrl | (1U << 31U)) & ~(1U << 30U); // cpu_enable, !gsp_enable
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_INTR_NOTIFY_CTRL, notifyCtrl);
+	// Boot #13 sequence (`gr_init_prepare_hw_impl` before ACR); avoid GR_INTR_NOTIFY_CTRL write.
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_INTR_EN, 0x007901D3U);
 	uint32_t gpCtl = mmio.read32(mmio.ctx, 0U, GA10B_GR_GPFIFO_CTL);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPFIFO_CTL, gpCtl | 0x00010001U);
@@ -1307,33 +1469,16 @@ int HalGa10b::startFecsAndDiscoverGrCtxSize(
 		(void)prepareGrPreAcr(mmio, net);
 	}
 
-	// 3. Program live PES mask (`gr.c:894-899`), early SM ID topology (`gr.c:905`),
-	// engine config, and GPC MMU (`gr_init_ga10b_fusa.c:126-152`, mask includes bit 27).
+	// Match `gr_init_support_impl` (`common/gr/gr.c:874-937`): before starting GPCCS+FECS,
+	// configure ONLY live PES mask and early SM ID numbering (SCG-balanced order).
+	ScgTpcSlot scgOrder[8]{};
+	uint32_t gpcTpcCounts[2]{};
+	uint32_t pdTpc = 0U;
+	uint32_t tpcCount = buildScgTpcOrder(mmio, caps_.numGpc, scgOrder, 8U, gpcTpcCounts, &pdTpc);
 	programLivePesMask(mmio, caps_.numGpc);
-	programSmIdTopology(mmio, caps_.numGpc);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_ENGINE_CONFIG, 0x0000000FU);
-	uint32_t mmuCtrl = mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_CTRL) & 0x0B00087DU;
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PRI_MMU_CTRL, mmuCtrl);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PRI_MMU_PM_UNIT_MASK, 0U);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PRI_MMU_PM_REQ_MASK, 0U);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PRI_MMU_DEBUG_CTRL, mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_DEBUG_CTRL));
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PRI_MMU_DEBUG_WR, mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_DEBUG_WR));
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PRI_MMU_DEBUG_RD, mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_DEBUG_RD));
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_MMU_NUM_ACTIVE_LTCS, activeLtcs_ ? activeLtcs_ : 2U);
+	programSmIdEarly(mmio, caps_.numGpc, scgOrder, tpcCount);
 
-	// 4. Enable FECS host interrupts & GA10B GR HWW exceptions (`gr_intr_ga10b_fusa.c:376-412`; no exception2_en on GA10B).
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_FECS_HOST_INT_ENABLE, 0x007F0003U);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_FE_HWW_ESR, 0xC0000000U);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_MEMFMT_HWW_ESR, 0xC0000000U);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_PD_HWW_ESR, 0xC0000000U);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_SCC_HWW_ESR, 0xC0000000U);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_DS_HWW_ESR, 0xC0000000U);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_SSYNC_HWW_ESR, 0xC0000000U);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_MME_HWW_ESR, 0xC0000000U);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_EXCEPTION1_EN, (1U << caps_.numGpc) - 1U);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_EXCEPTION_EN, 0x010003BFU);
-
-	// 5. Start GPCCS then FECS (`gr_falcon_gm20b_fusa.c:83-109`; startcpu is bit 1 = 0x2U).
+	// Start GPCCS then FECS (`gr_falcon_gm20b_fusa.c:83-109`; startcpu is bit 1 = 0x2U).
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCCS_CPUCTL_ALIAS, 0x2U);
 	fecsClearMailbox(mmio, 0U, 0xFFFFFFFFU);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_FECS_CTXSW_MAILBOX(1U), 1U);
@@ -1346,7 +1491,7 @@ int HalGa10b::startFecsAndDiscoverGrCtxSize(
 	}
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_FECS_CURRENT_CTX, 0U);
 
-	// 6. Set watchdog timeout (no wait) and discover golden/zcull image sizes (`gr_falcon_ga100.c:52`).
+	// Set watchdog timeout (no wait) and discover golden/zcull image sizes (`gr_falcon_ga100.c:52`).
 	(void)fecsSubmitMethod(mmio, 0x21U, 0x3FFFFFFFU, 0xFFFFFFFFU, 0U, 0U, false, nullptr);
 	rc = fecsSubmitMethod(mmio, 0x10U, 0xDEADCA11U, 0xFFFFFFFFU, 0U, 0U, true, goldenSizeOut);
 	if (rc != NNV_OK || *goldenSizeOut == 0U) {
@@ -1356,7 +1501,7 @@ int HalGa10b::startFecsAndDiscoverGrCtxSize(
 	if (zcullSizeOut) {
 		(void)fecsSubmitMethod(mmio, 0x16U, 0xDEADCA11U, 0xFFFFFFFFU, 0U, 0U, true, zcullSizeOut);
 	}
-	return NNV_OK;
+	return setupGrHwPostFecs(mmio, caps_.numGpc, activeLtcs_, scgOrder, tpcCount, gpcTpcCounts, pdTpc);
 }
 
 int HalGa10b::buildAndSaveGoldenGrCtx(
@@ -1475,30 +1620,11 @@ int HalGa10b::buildAndSaveGoldenGrCtx(
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_SCC_RM_GFXP_RESERVE, 0U);
 
 	// 5. Program SM ID numbering (`gr_init_gv11b_fusa.c:446-529`, `gr_init_ga10b_fusa.c:154-196`).
-	uint32_t cwdSmId[16]{};
-	uint32_t cwdGpcTpc[4]{};
-	uint32_t tpcId = 0U;
-	for (uint32_t g = 0U; g < numGpcs && g < 2U; ++g) {
-		uint32_t gpcOff = g * GA10B_GR_GPC_STRIDE;
-		uint32_t gpcTpcs = mmio.read32(mmio.ctx, 0U, GA10B_GR_GPC0_FS_GPC + gpcOff) & 0x1FU;
-		if (gpcTpcs == 0U || gpcTpcs > 4U) gpcTpcs = 4U;
-		for (uint32_t t = 0U; t < gpcTpcs; ++t) {
-			uint32_t regIdx = tpcId / 4U;
-			uint32_t shift = (tpcId % 4U) * 8U;
-			cwdGpcTpc[regIdx] |= (((g & 0xFU) << 4U) | (t & 0xFU)) << shift;
-			uint32_t smIdx = g + numGpcs * ((t & 4U) >> 2U);
-			cwdSmId[smIdx] |= (tpcId & 0xFFU) << ((t & 3U) * 8U);
-			mmio.write32(mmio.ctx, 0U, GA10B_GR_GPC0_TPC0_SM_CFG + gpcOff + t * GA10B_GR_TPC_IN_GPC_STRIDE, tpcId);
-			mmio.write32(mmio.ctx, 0U, GA10B_GR_GPC0_GPM_PD_SM_ID(t) + gpcOff, tpcId);
-			++tpcId;
-		}
-	}
-	for (uint32_t i = 0U; i < (tpcId + 3U) / 4U; ++i) {
-		mmio.write32(mmio.ctx, 0U, GA10B_GR_CWD_GPC_TPC_ID(i), cwdGpcTpc[i]);
-	}
-	for (uint32_t i = 0U; i < 16U; ++i) {
-		mmio.write32(mmio.ctx, 0U, GA10B_GR_CWD_SM_ID(i), cwdSmId[i]);
-	}
+	ScgTpcSlot scgOrder[8]{};
+	uint32_t gpcTpcCounts[2]{};
+	uint32_t tpcCount = buildScgTpcOrder(mmio, numGpcs, scgOrder, 8U, gpcTpcCounts, nullptr);
+	programSmIdEarly(mmio, numGpcs, scgOrder, tpcCount);
+	programCwdTopology(mmio, numGpcs, scgOrder, tpcCount, false);
 
 	// 6. Global timeslice & GA10B fs_state (`gr_init_ga10b_fusa.c:259-329`).
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_PE_VAF,
