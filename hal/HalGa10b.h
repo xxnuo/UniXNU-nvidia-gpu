@@ -197,6 +197,106 @@ struct Ga10bLsfBlobItem {
 	uint32_t lazyBootstrap;
 };
 
+// Non-safety `acr-gsp.*.prod` structs (`nvgpu_acr_interface.h`, `acr_blob_construct.c`).
+constexpr uint32_t GA10B_LSF_UCODE_DESC_WRAPPER_B = 2248U;
+constexpr uint32_t GA10B_LSF_FLAG_FORCE_PRIV_LOAD = (1U << 3U);
+
+struct Ga10bCtxswBlDesc {
+	uint32_t startOffset;
+	uint32_t size;
+	uint32_t imemOffset;
+	uint32_t entryPoint;
+};
+static_assert(sizeof(Ga10bCtxswBlDesc) == 16, "nvgpu_ctxsw_bootloader_desc must be 16 bytes");
+
+struct Ga10bLsfLsbHeaderV1 {
+	uint8_t signature[GA10B_LSF_UCODE_DESC_WRAPPER_B];
+	uint32_t ucodeOff;
+	uint32_t ucodeSize;
+	uint32_t dataSize;
+	uint32_t blCodeSize;
+	uint32_t blImemOff;
+	uint32_t blDataOff;
+	uint32_t blDataSize;
+	uint32_t appCodeOff;
+	uint32_t appCodeSize;
+	uint32_t appDataOff;
+	uint32_t appDataSize;
+	uint32_t flags;
+};
+static_assert(sizeof(Ga10bLsfLsbHeaderV1) == 2296, "lsf_lsb_header_v1 must be 2296 bytes");
+
+struct Ga10bFlcnBlDmemDesc {
+	uint32_t reserved[4];
+	uint32_t signature[4];
+	uint32_t ctxDma;
+	uint32_t codeDmaBaseLo;
+	uint32_t codeDmaBaseHi;
+	uint32_t nonSecCodeOff;
+	uint32_t nonSecCodeSize;
+	uint32_t secCodeOff;
+	uint32_t secCodeSize;
+	uint32_t codeEntryPoint;
+	uint32_t dataDmaBaseLo;
+	uint32_t dataDmaBaseHi;
+	uint32_t dataSize;
+	uint32_t argc;
+	uint32_t argv;
+};
+static_assert(sizeof(Ga10bFlcnBlDmemDesc) == 84, "flcn_bl_dmem_desc must be 84 bytes");
+
+struct Ga10bFlcnAcrRegionProp {
+	uint32_t startAddr;
+	uint32_t endAddr;
+	uint32_t regionId;
+	uint32_t readMask;
+	uint32_t writeMask;
+	uint32_t clientMask;
+	uint32_t shadowMemStartAddress;
+};
+static_assert(sizeof(Ga10bFlcnAcrRegionProp) == 28, "flcn_acr_region_prop must be 28 bytes");
+
+struct Ga10bFlcnAcrRegions {
+	uint32_t noRegions;
+	Ga10bFlcnAcrRegionProp regionProps[2];
+};
+
+struct Ga10bFlcn2AcrDesc {
+	uint32_t wprRegionId;
+	uint32_t wprOffset;
+	Ga10bFlcnAcrRegions regions;
+	uint32_t nonWprUcodeBlobSize;
+	uint64_t nonWprUcodeBlobStart;
+	uint64_t lsPmuDesc;
+	uint32_t gpuMode;
+};
+static_assert(sizeof(Ga10bFlcn2AcrDesc) == 96, "flcn2_acr_desc must be 96 bytes");
+
+struct Ga10bNetlistCtxswSegments {
+	const uint8_t *fecsCode;
+	uint32_t fecsCodeSize;
+	const uint8_t *fecsData;
+	uint32_t fecsDataSize;
+	const uint8_t *gpccsCode;
+	uint32_t gpccsCodeSize;
+	const uint8_t *gpccsData;
+	uint32_t gpccsDataSize;
+};
+
+struct Ga10bNonSafetyLsfItem {
+	uint32_t falconId;
+	bool isPrivLoad;
+	bool lazyBootstrap;
+	const uint8_t *blFw;      // *_encrypt_prod.bin (16B desc + BL code)
+	uint32_t blFwSize;
+	const uint8_t *code;      // NETC region *_INST
+	uint32_t codeSize;
+	const uint8_t *data;      // NETC region *_DATA
+	uint32_t dataSize;
+	const uint8_t *sigFw;     // *_pkc_sig_encrypt.bin (2248B lsf_ucode_desc_wrapper)
+	uint32_t sigFwSize;
+};
+
 // Tegra234 BPMP power-domain, reset, and clock IDs (`TegraBpmp.h`).
 constexpr uint32_t GA10B_BPMP_PD_GPU                = 0x23U;
 constexpr uint32_t GA10B_BPMP_RESET_GPU             = 0x13U;
@@ -285,6 +385,28 @@ public:
 		uint64_t nonWprBlobPhys,
 		uint32_t nonWprBlobSize,
 		uint32_t regionId = 1U);
+
+	// Build non-safety `flcn2_acr_desc` for `acr-gsp.*.prod` (`acr_sw_ga10b.c:205-350`).
+	static void buildFlcn2AcrDesc(
+		Ga10bFlcn2AcrDesc *out,
+		uint64_t nonWprBlobPhys,
+		uint32_t nonWprBlobSize,
+		uint64_t lsPmuDescPhys = 0ULL);
+
+	// Parse FECS/GPCCS encrypted code+data slices from `NETC_img_prod_encrypted.bin`.
+	static int parseNetlistCtxswSegments(
+		const uint8_t *netData,
+		size_t netSize,
+		Ga10bNetlistCtxswSegments *out);
+
+	// Build exact non-safety LSF WPR blob (`acr_blob_construct.c`: lsf_wpr_header + lsf_lsb_header_v1 + bl_dmem_desc).
+	static int buildNonSafetyLsfWprBlob(
+		uint64_t wprBase,
+		const Ga10bNonSafetyLsfItem *items,
+		size_t itemCount,
+		uint8_t *outBuf,
+		size_t outCapacity,
+		uint32_t *outSize);
 
 	// Submit a runlist base/count via runlist PRI base (`hw_runlist_ga10b.h`).
 	int submitRunlist(

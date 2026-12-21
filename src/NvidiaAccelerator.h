@@ -61,8 +61,8 @@ private:
 	unixnu::nv::NvidiaAcceleratorCore *externalCore_ = nullptr;
 };
 
-class NvidiaUserClient final : public IOUserClient {
-	OSDeclareDefaultStructors(NvidiaUserClient)
+class AGXDeviceUserClient final : public IOUserClient {
+	OSDeclareDefaultStructors(AGXDeviceUserClient)
 public:
 	bool initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) override;
 	bool start(IOService *provider) override;

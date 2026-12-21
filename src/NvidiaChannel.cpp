@@ -41,6 +41,26 @@ bool NvidiaChannelManager::init(
 	return true;
 }
 
+void NvidiaChannelManager::encodeRunlistTsgEntry(
+	NvidiaRunlistEntry *out,
+	uint32_t tsgId,
+	uint32_t channelCount,
+	uint32_t timesliceUs) {
+	memset(out, 0, sizeof(*out));
+	// Exact `runlist_ram_gv11b_fusa.c:46-75`: type=TSG(1), timeout[31:24], scale[19:16].
+	uint32_t timeout = (timesliceUs == 0U) ? 128U : timesliceUs;
+	uint32_t scale = 0U;
+	while (timeout > 0xFFU && scale < 0xFU) {
+		timeout >>= 1U;
+		scale++;
+	}
+	if (timeout > 0xFFU) timeout = 0xFFU;
+	out->w[0] = 1U | ((scale & 0xFU) << 16U) | ((timeout & 0xFFU) << 24U);
+	out->w[1] = channelCount & 0xFFU;
+	out->w[2] = tsgId & 0xFFFU;
+	out->w[3] = 0U;
+}
+
 void NvidiaChannelManager::encodeRunlistChannelEntry(
 	NvidiaRunlistEntry *out,
 	uint32_t hwChannelId,

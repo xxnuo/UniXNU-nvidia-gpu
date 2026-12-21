@@ -115,6 +115,7 @@ bool AGXAccelerator::start(IOService *provider) {
 	setProperty("MetalPluginClassName", "NativeNvidiaMetalDevice");
 	setProperty("IOAcceleratorFamily", "Metal3");
 	setProperty("UniXNU-GPU-Stack", "NativeMetal-NAK-BareMetal");
+	setProperty("NativeSandboxGrantProcess", "WindowServer,loginwindow,Dock,Finder,SystemUIServer,ControlCenter,WallpaperAgent");
 	registerService();
 	return true;
 }
@@ -135,7 +136,7 @@ IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt
 	if (!core || !core->isAttached()) {
 		return kIOReturnNotReady;
 	}
-	auto *client = new NvidiaUserClient;
+	auto *client = new AGXDeviceUserClient;
 	if (!client) {
 		return kIOReturnNoMemory;
 	}
@@ -152,13 +153,13 @@ IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt
 
 #undef super
 #define super IOUserClient
-OSDefineMetaClassAndStructors(NvidiaUserClient, IOUserClient)
+OSDefineMetaClassAndStructors(AGXDeviceUserClient, IOUserClient)
 
-bool NvidiaUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) {
+bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) {
 	return super::initWithTask(owningTask, securityToken, type, properties);
 }
 
-bool NvidiaUserClient::start(IOService *provider) {
+bool AGXDeviceUserClient::start(IOService *provider) {
 	if (!super::start(provider)) {
 		return false;
 	}
@@ -166,19 +167,19 @@ bool NvidiaUserClient::start(IOService *provider) {
 	return owner_ != nullptr;
 }
 
-void NvidiaUserClient::stop(IOService *provider) {
+void AGXDeviceUserClient::stop(IOService *provider) {
 	owner_ = nullptr;
 	super::stop(provider);
 }
 
-IOReturn NvidiaUserClient::clientClose(void) {
+IOReturn AGXDeviceUserClient::clientClose(void) {
 	if (!isInactive()) {
 		terminate();
 	}
 	return kIOReturnSuccess;
 }
 
-IOReturn NvidiaUserClient::externalMethod(
+IOReturn AGXDeviceUserClient::externalMethod(
 	uint32_t selector,
 	IOExternalMethodArguments *args,
 	IOExternalMethodDispatch *,
@@ -214,7 +215,7 @@ IOReturn NvidiaUserClient::externalMethod(
 	return nvStatusToIoReturn(rc);
 }
 
-IOReturn NvidiaUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
+IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
 	if (!owner_ || !options || !memory) {
 		return kIOReturnBadArgument;
 	}

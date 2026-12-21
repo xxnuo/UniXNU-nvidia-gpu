@@ -108,14 +108,8 @@ int HalGa10b::powerAndReset(const NvidiaMmioOps &mmio) {
 		if (mmio.delayUs) {
 			mmio.delayUs(mmio.ctx, 20U);
 		}
-		if (bpmp_.resetDeassert) {
-			int prc = bpmp_.resetDeassert(bpmp_.ctx, GA10B_BPMP_RESET_GPU);
-			if (prc != 0) {
-				// On Tegra234 prod BPMP-FW, PD 0x23 may own GPU reset and reject MRQ_RESET
-				// remotely; keep going to verify clocks via MC_BOOT_0 readback.
-				recordStep("reset_deassert_warn", prc, GA10B_BPMP_RESET_GPU);
-			}
-		}
+		// Note: Tegra234 production BPMP-FW rejects MRQ_RESET(0x13) with -BPMP_EACCES (-13);
+		// PD 0x23 unrailgate + clocks already bring GA10B out of reset cleanly (MC_BOOT_0=0xb7b000a1).
 	}
 
 	// Read MC_BOOT_0; avoid clobbering reserved or perfmon bits in MC_ENABLE
@@ -189,8 +183,8 @@ int HalGa10b::initMemoryAndRings(const NvidiaMmioOps &mmio) {
 		recordStep("initMemoryAndRings.args", NNV_ERR_INVALID_ARG, 0U);
 		return NNV_ERR_INVALID_ARG;
 	}
-	// Read active LTCs and enumerate+start PRI ring (`hw_pri_ringmaster_ga10b.h:49`).
-	activeLtcs_ = mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_NUM_ACTIVE_LTCS);
+	// Read active LTC count field bits [4:0] (`hw_fb_ga10b.h:281` `fb_mmu_num_active_ltcs_count_v`).
+	activeLtcs_ = mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_NUM_ACTIVE_LTCS) & 0x1FU;
 	mmio.write32(mmio.ctx, 0U, GA10B_PRI_RINGMASTER_CMD, 0x00000004U);
 	if (mmio.delayUs) {
 		mmio.delayUs(mmio.ctx, 10U);
@@ -494,6 +488,174 @@ int HalGa10b::buildLsfWprBlob(
 	end.hdr.falconId = 0xFFFFFFFFU;
 	memcpy(outBuf + itemCount * sizeof(Ga10bLsfWprHeaderWrapper), &end, sizeof(end));
 
+	*outSize = cursor;
+	return NNV_OK;
+}
+
+void HalGa10b::buildFlcn2AcrDesc(
+	Ga10bFlcn2AcrDesc *out,
+	uint64_t nonWprBlobPhys,
+	uint32_t nonWprBlobSize,
+	uint64_t lsPmuDescPhys) {
+	memset(out, 0, sizeof(*out));
+	// Exact `ga10b_acr_patch_wpr_info_to_ucode` (`acr_sw_ga10b.c:307-322`):
+	// wpr_region_id=0 and zeroed region_props tell ACR HS to read WPR1 bounds from HW.
+	out->wprRegionId          = 0U;
+	out->wprOffset            = 0U;
+	out->regions.noRegions    = 1U;
+	out->nonWprUcodeBlobSize  = nonWprBlobSize;
+	out->nonWprUcodeBlobStart = nonWprBlobPhys;
+	out->lsPmuDesc            = lsPmuDescPhys;
+	out->gpuMode              = 0U;
+}
+
+int HalGa10b::parseNetlistCtxswSegments(
+	const uint8_t *netData,
+	size_t netSize,
+	Ga10bNetlistCtxswSegments *out) {
+	if (!netData || !out || netSize < 8U) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	memset(out, 0, sizeof(*out));
+	uint32_t numRegions = 0U;
+	memcpy(&numRegions, netData + 4U, sizeof(numRegions));
+	if (numRegions == 0U || numRegions > 256U || 8U + static_cast<size_t>(numRegions) * 12U > netSize) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	for (uint32_t i = 0U; i < numRegions; ++i) {
+		uint32_t rec[3] = {0U, 0U, 0U}; // region_id, data_size, data_offset
+		memcpy(rec, netData + 8U + static_cast<size_t>(i) * 12U, sizeof(rec));
+		uint64_t end = static_cast<uint64_t>(rec[2]) + static_cast<uint64_t>(rec[1]);
+		if (end > netSize) {
+			return NNV_ERR_INVALID_ARG;
+		}
+		switch (rec[0]) {
+		case 0U: out->fecsData  = netData + rec[2]; out->fecsDataSize  = rec[1]; break;
+		case 1U: out->fecsCode  = netData + rec[2]; out->fecsCodeSize  = rec[1]; break;
+		case 2U: out->gpccsData = netData + rec[2]; out->gpccsDataSize = rec[1]; break;
+		case 3U: out->gpccsCode = netData + rec[2]; out->gpccsCodeSize = rec[1]; break;
+		default: break;
+		}
+	}
+	if (!out->fecsCode || !out->fecsData || !out->gpccsCode || !out->gpccsData ||
+	    out->fecsCodeSize == 0U || out->fecsDataSize == 0U ||
+	    out->gpccsCodeSize == 0U || out->gpccsDataSize == 0U) {
+		return NNV_ERR_NOT_FOUND;
+	}
+	return NNV_OK;
+}
+
+int HalGa10b::buildNonSafetyLsfWprBlob(
+	uint64_t wprBase,
+	const Ga10bNonSafetyLsfItem *items,
+	size_t itemCount,
+	uint8_t *outBuf,
+	size_t outCapacity,
+	uint32_t *outSize) {
+	if (!items || itemCount == 0U || itemCount > 16U || !outBuf || !outSize) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	uint32_t cursor = static_cast<uint32_t>((itemCount + 1U) * sizeof(Ga10bLsfWprHeader));
+	if (cursor > outCapacity) {
+		return NNV_ERR_NO_MEMORY;
+	}
+	memset(outBuf, 0, cursor);
+
+	for (size_t i = 0U; i < itemCount; ++i) {
+		const Ga10bNonSafetyLsfItem &it = items[i];
+		if (!it.blFw || it.blFwSize < sizeof(Ga10bCtxswBlDesc) ||
+		    !it.code || it.codeSize == 0U || !it.data || it.dataSize == 0U ||
+		    !it.sigFw || it.sigFwSize < GA10B_LSF_UCODE_DESC_WRAPPER_B) {
+			return NNV_ERR_INVALID_ARG;
+		}
+		Ga10bCtxswBlDesc blDesc{};
+		memcpy(&blDesc, it.blFw, sizeof(blDesc));
+		uint32_t blRawBytes = it.blFwSize - static_cast<uint32_t>(sizeof(Ga10bCtxswBlDesc));
+		if (blDesc.size == 0U || blDesc.size > blRawBytes) {
+			return NNV_ERR_INVALID_ARG;
+		}
+
+		// Segment layout matches `nvgpu_gr_falcon_init_ctxsw_ucode_segments` + `acr_blob_construct.c`.
+		uint32_t blCodeSize = alignUpU32(blDesc.size, 256U);
+		uint32_t appCodeOff = blCodeSize;
+		uint32_t appCodeSize = alignUpU32(it.codeSize, 256U);
+		uint32_t appDataOff = appCodeOff + appCodeSize;
+		uint32_t appDataSize = alignUpU32(it.dataSize, 256U);
+		uint32_t ucodeImageSize = appDataOff + appDataSize;
+		uint32_t blDataSize = alignUpU32(static_cast<uint32_t>(sizeof(Ga10bFlcnBlDmemDesc)), 256U);
+
+		cursor = alignUpU32(cursor, 256U);
+		uint32_t lsbOff = cursor;
+		cursor += static_cast<uint32_t>(sizeof(Ga10bLsfLsbHeaderV1));
+		cursor = alignUpU32(cursor, 4096U);
+		uint32_t ucodeOff = cursor;
+		cursor += ucodeImageSize;
+		cursor = alignUpU32(cursor, 256U);
+		uint32_t blDataOff = cursor;
+		uint32_t nextCursor = cursor + blDataSize;
+		if (nextCursor < lsbOff || nextCursor > outCapacity) {
+			return NNV_ERR_NO_MEMORY;
+		}
+		memset(outBuf + lsbOff, 0, nextCursor - lsbOff);
+
+		Ga10bLsfLsbHeaderV1 lsb{};
+		memcpy(lsb.signature, it.sigFw, GA10B_LSF_UCODE_DESC_WRAPPER_B);
+		// Override `lsf_ucode_desc_v2.falcon_id` (wrapper offset 8) per `acr_blob_construct.c:231,379`.
+		memcpy(lsb.signature + 8U, &it.falconId, sizeof(it.falconId));
+		uint32_t binVersion = 0U;
+		memcpy(&binVersion, lsb.signature + 8U + 2168U, sizeof(binVersion)); // ls_ucode_version
+
+		lsb.ucodeOff    = ucodeOff;
+		lsb.ucodeSize   = blCodeSize + appCodeSize;
+		lsb.dataSize    = appDataSize;
+		lsb.blCodeSize  = blCodeSize;
+		lsb.blImemOff   = blDesc.imemOffset;
+		lsb.blDataOff   = blDataOff;
+		lsb.blDataSize  = blDataSize;
+		lsb.appCodeOff  = blCodeSize;
+		lsb.appCodeSize = appCodeSize;
+		lsb.appDataOff  = blCodeSize + appCodeSize;
+		lsb.appDataSize = appDataSize;
+		lsb.flags       = it.isPrivLoad ? GA10B_LSF_FLAG_FORCE_PRIV_LOAD : 0U;
+		memcpy(outBuf + lsbOff, &lsb, sizeof(lsb));
+
+		// Copy [boot, code, data] into WPR ucode region.
+		memcpy(outBuf + ucodeOff, it.blFw + sizeof(Ga10bCtxswBlDesc), blDesc.size);
+		memcpy(outBuf + ucodeOff + appCodeOff, it.code, it.codeSize);
+		memcpy(outBuf + ucodeOff + appDataOff, it.data, it.dataSize);
+
+		// Populate `flcn_bl_dmem_desc` (`acr_blob_construct_v2.c:330-344`).
+		uint64_t addrBase = wprBase + static_cast<uint64_t>(ucodeOff);
+		uint64_t addrCode = addrBase + static_cast<uint64_t>(appCodeOff);
+		uint64_t addrData = addrBase + static_cast<uint64_t>(appDataOff);
+		Ga10bFlcnBlDmemDesc bl{};
+		bl.ctxDma         = 0U; // GK20A_PMU_DMAIDX_UCODE
+		bl.codeDmaBaseLo  = static_cast<uint32_t>(addrCode);
+		bl.codeDmaBaseHi  = static_cast<uint32_t>(addrCode >> 32U);
+		bl.nonSecCodeOff  = 0U;
+		bl.nonSecCodeSize = (it.falconId == GA10B_FALCON_ID_GPCCS) ? appCodeSize : it.codeSize;
+		bl.codeEntryPoint = 0U;
+		bl.dataDmaBaseLo  = static_cast<uint32_t>(addrData);
+		bl.dataDmaBaseHi  = static_cast<uint32_t>(addrData >> 32U);
+		bl.dataSize       = (it.falconId == GA10B_FALCON_ID_GPCCS) ? appDataSize : it.dataSize;
+		bl.argc           = 1U;
+		memcpy(outBuf + blDataOff, &bl, sizeof(bl));
+
+		Ga10bLsfWprHeader wh{};
+		wh.falconId       = it.falconId;
+		wh.lsbOffset      = lsbOff;
+		wh.bootstrapOwner = GA10B_FALCON_ID_GSPLITE;
+		wh.lazyBootstrap  = it.lazyBootstrap ? 1U : 0U;
+		wh.binVersion     = binVersion;
+		wh.status         = GA10B_LSF_IMAGE_STATUS_COPY;
+		memcpy(outBuf + i * sizeof(Ga10bLsfWprHeader), &wh, sizeof(wh));
+
+		cursor = nextCursor;
+	}
+
+	Ga10bLsfWprHeader term{};
+	term.falconId = 0xFFFFFFFFU;
+	memcpy(outBuf + itemCount * sizeof(Ga10bLsfWprHeader), &term, sizeof(term));
 	*outSize = cursor;
 	return NNV_OK;
 }

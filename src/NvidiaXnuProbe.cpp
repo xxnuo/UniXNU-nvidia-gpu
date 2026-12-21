@@ -456,13 +456,14 @@ static void runSelfTest(const NvidiaMmioOps &mmio, const Ga10bTopDevice *devs, s
 		return;
 	}
 
-	// Build 1-entry runlist and enable channel in CHRAM.
-	auto *rlEntry = static_cast<NvidiaRunlistEntry *>(rlRec->cpuVirt);
-	NvidiaChannelManager::encodeRunlistChannelEntry(rlEntry, hwChid, raminRec->physAddr, userdRec->physAddr, true);
+	// Build 2-entry TSG+Channel runlist (`runlist_ram_gv11b_fusa.c`: Ampere Host requires TSG header).
+	auto *rlEntries = static_cast<NvidiaRunlistEntry *>(rlRec->cpuVirt);
+	NvidiaChannelManager::encodeRunlistTsgEntry(&rlEntries[0], 0U, 1U, 128U);
+	NvidiaChannelManager::encodeRunlistChannelEntry(&rlEntries[1], hwChid, raminRec->physAddr, userdRec->physAddr, true);
 	__asm__ volatile("dsb sy" ::: "memory");
 	(void)gState.hal->invalidateMmuTlb(mmio, gState.core.gmmu().rootPdbPhys());
 	(void)gState.hal->enableChannel(mmio, chramBase, hwChid, true);
-	(void)gState.hal->submitRunlist(mmio, rlPriBase, rlRec->physAddr, 1U);
+	(void)gState.hal->submitRunlist(mmio, rlPriBase, rlRec->physAddr, 2U);
 
 	// Build NVC7B5 copy + 64-bit semaphore release pushbuffer.
 	uint32_t pbWords = 0U;
@@ -513,8 +514,11 @@ static void runSelfTest(const NvidiaMmioOps &mmio, const Ga10bTopDevice *devs, s
 		uint32_t fbGet = mmioRead32(&gState, 0U, GA10B_FB_MMU_FAULT_BUF_GET(0U));
 		uint32_t busIntr = mmioRead32(&gState, 0U, GA10B_BUS_INTR_0);
 		uint32_t rlIntr = mmioRead32(&gState, 0U, rlPriBase + GA10B_RUNLIST_INTR_0);
+		uint32_t badTsg = mmioRead32(&gState, 0U, rlPriBase + 0x174U);
+		uint32_t ceIntr = mmioRead32(&gState, 0U, GA10B_CE_INTR_STATUS(0U));
+		auto *userdW = static_cast<volatile uint32_t *>(userdRec->cpuVirt);
 		uint32_t mb0 = mmioRead32(&gState, 0U, GA10B_PGSP_FALCON_BASE + GA10B_FALCON_MAILBOX0);
-		NVLOG("NvidiaGpu: GA10B bare-metal self-test FAIL (sem64=0x%016llx payload=%d nonstall_irq=%u stall_irq=%u fault_put=%u fault_get=%u bus=0x%08x rl=0x%08x gsp_mb0=0x%08x)\n",
+		NVLOG("NvidiaGpu: GA10B bare-metal self-test FAIL (sem64=0x%016llx payload=%d nonstall_irq=%u stall_irq=%u fault_put=%u fault_get=%u bus=0x%08x rl=0x%08x bad_tsg=0x%x ce=0x%08x gp_get=%u gp_put=%u gsp_mb0=0x%08x)\n",
 		        static_cast<unsigned long long>(gotSem),
 		        payloadOk ? 1 : 0,
 		        irqAfter - irqBefore,
@@ -523,6 +527,10 @@ static void runSelfTest(const NvidiaMmioOps &mmio, const Ga10bTopDevice *devs, s
 		        fbGet & 0xFFFFFU,
 		        busIntr,
 		        rlIntr,
+		        badTsg,
+		        ceIntr,
+		        userdW[34U],
+		        userdW[35U],
 		        mb0);
 	}
 	(void)gState.hal->enableChannel(mmio, chramBase, hwChid, false);
@@ -661,35 +669,48 @@ extern "C" void nvidia_gpu_probe(void) {
 	        static_cast<unsigned>(loadedCount),
 	        static_cast<unsigned>(hal.firmwareCount()));
 
-	// 7. Build LSF WPR blob + ACR desc wrapper and bootstrap GSP RISC-V ACR if all inputs ready.
+	// 7. Parse NETC ctxsw segments, build non-safety LSF WPR blob + flcn2_acr_desc, and run GSP RISC-V ACR.
 	if (loadedCount == hal.firmwareCount() && wrc == NNV_OK && wprSize > 0ULL) {
-		Ga10bLsfBlobItem items[3] = {
-			{GA10B_FALCON_ID_FECS, 1U, fw[3].data, fw[3].size, fw[4].data, fw[4].size, 0U},
-			{GA10B_FALCON_ID_GPCCS, 1U, fw[5].data, fw[5].size, fw[6].data, fw[6].size, 0U},
-			{GA10B_FALCON_ID_PMU_NEXT_CORE, 1U, fw[8].data, fw[8].size, fw[13].data, fw[13].size, 0U},
-		};
-		uint64_t blobPhys = 0ULL, descPhys = 0ULL;
-		void *blobCpu = nullptr, *descCpu = nullptr;
-		if (allocDma(&gState, 512U * 1024U, 4096U, &blobPhys, &blobCpu) &&
-		    allocDma(&gState, 4096U, 4096U, &descPhys, &descCpu)) {
-			uint32_t blobSize = 0U;
-			if (HalGa10b::buildLsfWprBlob(items, 3U, static_cast<uint8_t *>(blobCpu), 512U * 1024U, &blobSize) == NNV_OK) {
-				Ga10bRmRiscvAcrDescWrapper acrDesc{};
-				HalGa10b::buildAcrDesc(&acrDesc, blobPhys, blobSize, 1U);
-				memcpy(descCpu, &acrDesc, sizeof(acrDesc));
-				__asm__ volatile("dsb sy" ::: "memory");
+		Ga10bNetlistCtxswSegments net{};
+		int nrc = HalGa10b::parseNetlistCtxswSegments(fw[11].data, fw[11].size, &net);
+		NVLOG("NvidiaGpu: NETC parse rc=%d fecs=(%u/%u) gpccs=(%u/%u)\n",
+		      nrc, net.fecsCodeSize, net.fecsDataSize, net.gpccsCodeSize, net.gpccsDataSize);
+		if (nrc == NNV_OK) {
+			Ga10bNonSafetyLsfItem items[2] = {
+				{GA10B_FALCON_ID_FECS, false, false, fw[3].data, fw[3].size,
+				 net.fecsCode, net.fecsCodeSize, net.fecsData, net.fecsDataSize,
+				 fw[4].data, fw[4].size},
+				{GA10B_FALCON_ID_GPCCS, true, false, fw[5].data, fw[5].size,
+				 net.gpccsCode, net.gpccsCodeSize, net.gpccsData, net.gpccsDataSize,
+				 fw[6].data, fw[6].size},
+			};
+			constexpr size_t kBlobCap = 1024U * 1024U;
+			uint64_t blobPhys = 0ULL, descPhys = 0ULL;
+			void *blobCpu = nullptr, *descCpu = nullptr;
+			if (allocDma(&gState, kBlobCap, 4096U, &blobPhys, &blobCpu) &&
+			    allocDma(&gState, 4096U, 4096U, &descPhys, &descCpu)) {
+				uint32_t blobSize = 0U;
+				int brc = HalGa10b::buildNonSafetyLsfWprBlob(
+					wprBase, items, 2U, static_cast<uint8_t *>(blobCpu), kBlobCap, &blobSize);
+				NVLOG("NvidiaGpu: LSF v1 blob rc=%d size=%u\n", brc, blobSize);
+				if (brc == NNV_OK) {
+					Ga10bFlcn2AcrDesc acrDesc{};
+					HalGa10b::buildFlcn2AcrDesc(&acrDesc, blobPhys, blobSize, 0ULL);
+					memcpy(descCpu, &acrDesc, sizeof(acrDesc));
+					__asm__ volatile("dsb sy" ::: "memory");
 
-				uint32_t brCode = 0U, mb0 = 0U;
-				int arc = hal.bootstrapGspRiscvAcr(
-					mmio,
-					fw[1].data, fw[1].size, // acr-gsp.manifest
-					fw[2].data, fw[2].size, // acr-gsp.text
-					fw[0].data, fw[0].size, // acr-gsp.data
-					descPhys, 1000U, &brCode, &mb0);
-				NVLOG("NvidiaGpu: GSP RISC-V ACR rc=%d br=0x%08x mb0=0x%08x\n", arc, brCode, mb0);
+					uint32_t brCode = 0U, mb0 = 0U;
+					int arc = hal.bootstrapGspRiscvAcr(
+						mmio,
+						fw[1].data, fw[1].size, // acr-gsp.manifest
+						fw[2].data, fw[2].size, // acr-gsp.text
+						fw[0].data, fw[0].size, // acr-gsp.data
+						descPhys, 1000U, &brCode, &mb0);
+					NVLOG("NvidiaGpu: GSP RISC-V ACR rc=%d br=0x%08x mb0=0x%08x\n", arc, brCode, mb0);
+				}
+				freeDma(&gState, descPhys, descCpu, 4096U);
+				freeDma(&gState, blobPhys, blobCpu, kBlobCap);
 			}
-			freeDma(&gState, descPhys, descCpu, 4096U);
-			freeDma(&gState, blobPhys, blobCpu, 512U * 1024U);
 		}
 	}
 

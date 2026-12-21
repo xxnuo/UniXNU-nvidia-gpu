@@ -55,6 +55,12 @@ public:
 	                 uint64_t fenceValue, uint32_t *gpPutOut);
 	void signalFence(uint32_t fenceSlot, uint64_t completedValue, uint64_t timestampNs);
 
+	static void encodeRunlistTsgEntry(
+		NvidiaRunlistEntry *out,
+		uint32_t tsgId,
+		uint32_t channelCount,
+		uint32_t timesliceUs);
+
 	static void encodeRunlistChannelEntry(
 		NvidiaRunlistEntry *out,
 		uint32_t hwChannelId,

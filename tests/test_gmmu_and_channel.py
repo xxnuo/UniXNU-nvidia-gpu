@@ -167,7 +167,7 @@ static void testHalGa10bAndGspRm() {
     assert(ga.barRegion(1).physBase == 0x18000000ULL);
     assert(ga.barRegion(2).physBase == 0x03b41000ULL);
     assert(ga.irqInfo().stall0Spi == 0x44U && ga.irqInfo().nonStallSpi == 0x43U);
-    assert(ga.powerAndReset(mmio) == NNV_OK && mmioState.bpmpCalls == 5);
+    assert(ga.powerAndReset(mmio) == NNV_OK && mmioState.bpmpCalls == 4);
     assert(ga.mcBoot0() == 0x17b000a1U);
 
     uint64_t wBase = 0, wSize = 0;
@@ -195,6 +195,47 @@ static void testHalGa10bAndGspRm() {
     assert(acr.genericHdr.size == 176U);
     assert(acr.riscvAcrDescV1.regionDesc[0].regionId == 1U);
     assert(acr.riscvAcrDescV1.regionDesc[0].nonWprBlobSize == 0x40000U);
+
+    // Non-safety ACR + netlist parser + TSG runlist + activeLtcs mask (0x41001402 -> 2).
+    mmioState.regs[GA10B_FB_MMU_NUM_ACTIVE_LTCS] = 0x41001402U;
+    assert(ga.initMemoryAndRings(mmio) == NNV_OK && ga.activeLtcs() == 2U);
+
+    std::vector<uint8_t> net(1024, 0);
+    uint32_t hdr[2] = {1U, 4U};
+    memcpy(net.data(), hdr, sizeof(hdr));
+    uint32_t regs[4][3] = {
+        {0U, 64U, 128U}, {1U, 128U, 256U}, {2U, 32U, 512U}, {3U, 96U, 640U},
+    };
+    memcpy(net.data() + 8, regs, sizeof(regs));
+    Ga10bNetlistCtxswSegments segs{};
+    assert(HalGa10b::parseNetlistCtxswSegments(net.data(), net.size(), &segs) == NNV_OK);
+    assert(segs.fecsDataSize == 64U && segs.fecsCodeSize == 128U);
+    assert(segs.gpccsDataSize == 32U && segs.gpccsCodeSize == 96U);
+
+    std::vector<uint8_t> blFw(272, 0), sigFw(GA10B_LSF_UCODE_DESC_WRAPPER_B, 0), blob(32768, 0);
+    Ga10bCtxswBlDesc blDesc{0U, 256U, 0U, 0U};
+    memcpy(blFw.data(), &blDesc, sizeof(blDesc));
+    Ga10bNonSafetyLsfItem nsItems[2] = {
+        {GA10B_FALCON_ID_FECS, false, false, blFw.data(), 272U,
+         segs.fecsCode, segs.fecsCodeSize, segs.fecsData, segs.fecsDataSize, sigFw.data(), 2248U},
+        {GA10B_FALCON_ID_GPCCS, true, false, blFw.data(), 272U,
+         segs.gpccsCode, segs.gpccsCodeSize, segs.gpccsData, segs.gpccsDataSize, sigFw.data(), 2248U},
+    };
+    uint32_t nsBlobSz = 0U;
+    assert(HalGa10b::buildNonSafetyLsfWprBlob(0x1049000000ULL, nsItems, 2U, blob.data(), blob.size(), &nsBlobSz) == NNV_OK);
+    assert(nsBlobSz > 4096U && nsBlobSz <= blob.size());
+    Ga10bLsfWprHeader w0{}, w1{}, wEnd{};
+    memcpy(&w0, blob.data(), sizeof(w0));
+    memcpy(&w1, blob.data() + sizeof(w0), sizeof(w1));
+    memcpy(&wEnd, blob.data() + 2 * sizeof(w0), sizeof(wEnd));
+    assert(w0.falconId == GA10B_FALCON_ID_FECS && w1.falconId == GA10B_FALCON_ID_GPCCS && wEnd.falconId == 0xFFFFFFFFU);
+    Ga10bFlcn2AcrDesc flcn2{};
+    HalGa10b::buildFlcn2AcrDesc(&flcn2, 0x90000000ULL, nsBlobSz, 0ULL);
+    assert(flcn2.wprRegionId == 0U && flcn2.regions.noRegions == 1U && flcn2.nonWprUcodeBlobSize == nsBlobSz);
+
+    NvidiaRunlistEntry tsgE{};
+    NvidiaChannelManager::encodeRunlistTsgEntry(&tsgE, 3U, 1U, 128U);
+    assert((tsgE.w[0] & 0x1U) == 1U && tsgE.w[1] == 1U && tsgE.w[2] == 3U && tsgE.w[3] == 0U);
 
     // GB10B GSP-RM contract tests
     HalGspRm gsp(NATIVE_NV_CHIP_GB10B_SM120);
