@@ -796,10 +796,18 @@ static void testLsPmuNextCoreAndPtcb() {
     std::vector<uint8_t> ss(GA10B_PMU_SUPER_SURFACE_DMA_BYTES, 0U);
     Ga10bPmuBootParams bp{};
     HalGa10b::buildPmuBootParams(&bp, 0x90000000ULL, 8192U, GA10B_PMU_SUPER_SURFACE_VA,
-                                 GA10B_PMU_SUPER_SURFACE_BYTES, 0x80005000ULL, ss.data());
+                                 GA10B_PMU_SUPER_SURFACE_BYTES, 0x80005000ULL, ss.data(),
+                                 GA10B_PMU_TRACE_BUF_VA, GA10B_PMU_TRACE_BUF_BYTES);
     assert(bp.bl.bootType == 0x4E56524DU && bp.bl.size == 168U && bp.bl.version == 1U);
     assert(bp.rtos.coreDumpPhys == 0x90000000ULL && bp.rtos.coreDumpSize == 8192U);
     assert(bp.cmdLineArgs.cpuFreqHz == 204000000U);
+    // Offset 124..135 (`cmdLineArgs.gc6Ctx` / `args_v5.nvgpu_trace_buf`).
+    assert(bp.cmdLineArgs.gc6Ctx.lo == 0x00010000U);
+    assert(bp.cmdLineArgs.gc6Ctx.hi == 0xA0000000U);
+    assert(bp.cmdLineArgs.gc6Ctx.params == 0x20004000U);
+    uint32_t tbRaw[3]{};
+    std::memcpy(tbRaw, reinterpret_cast<const uint8_t *>(&bp) + 124U, sizeof(tbRaw));
+    assert(tbRaw[0] == 0x00010000U && tbRaw[1] == 0xA0000000U && tbRaw[2] == 0x20004000U);
     assert(bp.cmdLineArgs.superSurface.lo == 0x00100000U);
     assert(bp.cmdLineArgs.superSurface.hi == 0xA0000000U);
     assert(bp.cmdLineArgs.superSurface.params == (GA10B_PMU_SUPER_SURFACE_BYTES | (1U << 29U)));

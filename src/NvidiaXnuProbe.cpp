@@ -61,6 +61,7 @@ struct XnuAllocRec {
 	void *cpu;
 	size_t size;
 	bool inUse;
+	bool prepared;
 };
 
 constexpr size_t kMaxAllocRecs = 512U;
@@ -105,6 +106,8 @@ struct Ga10bXnuState {
 	void *pmuBootArgsCpu = nullptr;
 	uint64_t pmuCoreDumpPhys = 0ULL;
 	void *pmuCoreDumpCpu = nullptr;
+	uint64_t pmuTraceBufPhys = 0ULL;
+	void *pmuTraceBufCpu = nullptr;
 
 	XnuAllocRec allocs[kMaxAllocRecs]{};
 
@@ -263,23 +266,49 @@ static bool allocDma(void *ctx, size_t bytes, size_t, uint64_t *physOut, void **
 	if (!desc) {
 		return false;
 	}
+	if (desc->prepare(kIODirectionInOut) != kIOReturnSuccess) {
+		desc->release();
+		return false;
+	}
 	void *cpu = desc->getBytesNoCopy();
 	uint64_t phys = static_cast<uint64_t>(desc->getPhysicalAddress());
 	if (!cpu || phys == 0ULL) {
+		desc->complete(kIODirectionInOut);
 		desc->release();
 		return false;
 	}
 	memset(cpu, 0, allocBytes);
-	st->allocs[slot] = {desc, phys, cpu, allocBytes, true};
+	st->allocs[slot] = {desc, phys, cpu, allocBytes, true, true};
 	*physOut = phys;
 	*cpuOut  = cpu;
 	return true;
+}
+
+static void flushAllActiveDma(Ga10bXnuState *st) {
+	if (!st) {
+		return;
+	}
+	for (size_t i = 0U; i < kMaxAllocRecs; ++i) {
+		if (!st->allocs[i].inUse || !st->allocs[i].cpu || st->allocs[i].size == 0U) {
+			continue;
+		}
+		uintptr_t start = reinterpret_cast<uintptr_t>(st->allocs[i].cpu) & ~static_cast<uintptr_t>(63U);
+		uintptr_t end   = (reinterpret_cast<uintptr_t>(st->allocs[i].cpu) + st->allocs[i].size + 63U) &
+		                  ~static_cast<uintptr_t>(63U);
+		for (uintptr_t addr = start; addr < end; addr += 64U) {
+			__asm__ volatile("dc civac, %0" :: "r"(addr) : "memory");
+		}
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
 }
 
 static void freeDma(void *ctx, uint64_t phys, void *cpu, size_t) {
 	auto *st = static_cast<Ga10bXnuState *>(ctx);
 	for (size_t i = 0U; i < kMaxAllocRecs; ++i) {
 		if (st->allocs[i].inUse && st->allocs[i].phys == phys && st->allocs[i].cpu == cpu) {
+			if (st->allocs[i].prepared) {
+				st->allocs[i].desc->complete(kIODirectionInOut);
+			}
 			st->allocs[i].desc->release();
 			st->allocs[i] = {};
 			return;
@@ -1041,7 +1070,7 @@ extern "C" void nvidia_gpu_probe(void) {
 					Ga10bFlcn2AcrDesc acrDesc{};
 					HalGa10b::buildFlcn2AcrDesc(&acrDesc, blobPhys, blobSize, lsPmuDescPhys);
 					memcpy(descCpu, &acrDesc, sizeof(acrDesc));
-					__asm__ volatile("dsb sy" ::: "memory");
+					flushAllActiveDma(&gState);
 
 					// Match `nvgpu_init.c:975-978`: run `gr_init_prepare_hw_impl` (cg, intr_en, gpfifo_ctl, sw_non_ctx_*) BEFORE ACR.
 					int prc = hal.prepareGrPreAcr(mmio, netFull);
@@ -1072,31 +1101,35 @@ extern "C" void nvidia_gpu_probe(void) {
 						      mmioRead32(&gState, 0U, GA10B_FB_NISO_FLUSH_SYSMEM_ADDR));
 						logPriErrorState("post_acr");
 
-						// Allocate persistent LS-PMU VM + super-surface + boot args + core dump (do NOT free).
+						// Allocate persistent LS-PMU VM + super-surface + trace buf + boot args + core dump (do NOT free).
 						GmmuMapAttrs pmuAttrs{};
 						pmuAttrs.coherent = true;
 						bool pmuReady =
 							gState.pmuGmmu.init(ptAlloc, true, GA10B_PMU_VA_START, GA10B_PMU_VA_END) &&
 							allocDma(&gState, NNV_RAMIN_SIZE_B, 4096U, &gState.pmuInstBlkPhys, &gState.pmuInstBlkCpu) &&
 							allocDma(&gState, GA10B_PMU_SUPER_SURFACE_DMA_BYTES, 4096U, &gState.pmuSuperSurfacePhys, &gState.pmuSuperSurfaceCpu) &&
+							allocDma(&gState, GA10B_PMU_TRACE_BUF_BYTES, 4096U, &gState.pmuTraceBufPhys, &gState.pmuTraceBufCpu) &&
 							allocDma(&gState, 4096U, 4096U, &gState.pmuBootArgsPhys, &gState.pmuBootArgsCpu) &&
 							allocDma(&gState, GA10B_PMU_CORE_DUMP_BYTES, 4096U, &gState.pmuCoreDumpPhys, &gState.pmuCoreDumpCpu) &&
+							gState.pmuGmmu.mapRange(GA10B_PMU_TRACE_BUF_VA, gState.pmuTraceBufPhys,
+							                        GA10B_PMU_TRACE_BUF_BYTES, NNV_PAGE_SIZE_4K, pmuAttrs) == NNV_OK &&
 							gState.pmuGmmu.mapRange(GA10B_PMU_SUPER_SURFACE_VA, gState.pmuSuperSurfacePhys,
 							                        GA10B_PMU_SUPER_SURFACE_DMA_BYTES, NNV_PAGE_SIZE_4K, pmuAttrs) == NNV_OK;
 						if (!pmuReady) {
 							NVLOG("NvidiaGpu: LS-PMU DMA/GMMU setup failed\n");
 						} else {
 							gState.pmuGmmu.encodeRaminPdb(static_cast<uint32_t *>(gState.pmuInstBlkCpu));
-							(void)hal.invalidateMmuTlb(mmio, gState.pmuGmmu.rootPdbPhys());
 							Ga10bPmuBootParams bootParams{};
 							HalGa10b::buildPmuBootParams(
 								&bootParams,
 								gState.pmuCoreDumpPhys, GA10B_PMU_CORE_DUMP_BYTES,
 								GA10B_PMU_SUPER_SURFACE_VA, GA10B_PMU_SUPER_SURFACE_BYTES,
 								gState.pmuInstBlkPhys,
-								static_cast<uint8_t *>(gState.pmuSuperSurfaceCpu));
+								static_cast<uint8_t *>(gState.pmuSuperSurfaceCpu),
+								GA10B_PMU_TRACE_BUF_VA, GA10B_PMU_TRACE_BUF_BYTES);
 							memcpy(gState.pmuBootArgsCpu, &bootParams, sizeof(bootParams));
-							__asm__ volatile("dsb sy" ::: "memory");
+							flushAllActiveDma(&gState);
+							(void)hal.invalidateMmuTlb(mmio, gState.pmuGmmu.rootPdbPhys());
 
 							uint32_t pmuBr = 0U, rpcStatus = 0U, failStep = 0U;
 							Ga10bPmuPtcbDiag ptcbDiag{};
@@ -1146,16 +1179,57 @@ extern "C" void nvidia_gpu_probe(void) {
 								      ptcbDiag.popHdr[1].unitId, ptcbDiag.popHdr[1].function,
 								      faultPut);
 								if (faultPut > 0U && gState.faultBufCpu) {
-									uint32_t fw[8]{};
+									uint32_t faultWords[8]{};
 									auto *fb = static_cast<uint8_t *>(gState.faultBufCpu);
 									__asm__ volatile("dc civac, %0" :: "r"(fb) : "memory");
 									__asm__ volatile("dsb sy" ::: "memory");
-									memcpy(fw, fb, sizeof(fw));
-									GmmuFaultInfo fi = NvidiaGmmu::decodeFaultEntry(fw);
+									memcpy(faultWords, fb, sizeof(faultWords));
+									GmmuFaultInfo fi = NvidiaGmmu::decodeFaultEntry(faultWords);
 									NVLOG("NvidiaGpu: pmu_fault inst=0x%llx addr=0x%llx eng=%u type=%u cli=%u acc=%u valid=%u\n",
 									      static_cast<unsigned long long>(fi.instPtr),
 									      static_cast<unsigned long long>(fi.faultAddr),
 									      fi.engineId, fi.faultType, fi.clientId, fi.accessType, fi.valid ? 1U : 0U);
+								}
+								NVLOG("NvidiaGpu: pmu_mmu_fault st=0x%08x addr=(0x%08x,0x%08x) inst=(0x%08x,0x%08x) info=0x%08x dbg=(0x%x,0x%x,0x%x,0x%x)\n",
+								      mmioRead32(&gState, 0U, GA10B_FB_MMU_FAULT_STATUS),
+								      mmioRead32(&gState, 0U, GA10B_FB_MMU_FAULT_ADDR_LO),
+								      mmioRead32(&gState, 0U, GA10B_FB_MMU_FAULT_ADDR_HI),
+								      mmioRead32(&gState, 0U, GA10B_FB_MMU_FAULT_INST_LO),
+								      mmioRead32(&gState, 0U, GA10B_FB_MMU_FAULT_INST_HI),
+								      mmioRead32(&gState, 0U, GA10B_FB_MMU_FAULT_INFO),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_DEBUG(0U)),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_DEBUG(1U)),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_DEBUG(2U)),
+								      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_DEBUG(3U)));
+								if (gState.pmuTraceBufCpu) {
+									auto *tb = static_cast<uint8_t *>(gState.pmuTraceBufCpu);
+									for (size_t off = 0U; off < GA10B_PMU_TRACE_BUF_BYTES; off += 64U) {
+										__asm__ volatile("dc civac, %0" :: "r"(tb + off) : "memory");
+									}
+									__asm__ volatile("dsb sy" ::: "memory");
+									uint32_t tbNzOff = 0U, tbWords[4]{};
+									bool tbFound = false;
+									for (uint32_t off = 0U; off < GA10B_PMU_TRACE_BUF_BYTES; off += 64U) {
+										uint32_t chunk[4]{};
+										bool any = false;
+										for (uint32_t w = 0U; w < 64U; w += 4U) {
+											uint32_t v = 0U;
+											memcpy(&v, tb + off + w, 4U);
+											if (v != 0U) {
+												any = true;
+												break;
+											}
+										}
+										if (any) {
+											memcpy(chunk, tb + off, sizeof(chunk));
+											tbNzOff = off;
+											memcpy(tbWords, chunk, sizeof(tbWords));
+											tbFound = true;
+											break;
+										}
+									}
+									NVLOG("NvidiaGpu: pmu_trace nz=%d off=0x%x w=(0x%08x,0x%08x,0x%08x,0x%08x)\n",
+									      tbFound ? 1 : 0, tbNzOff, tbWords[0], tbWords[1], tbWords[2], tbWords[3]);
 								}
 								NVLOG("NvidiaGpu: pmu_q hwcfg2=0x%08x irqstat=0x%08x msgq=(0x%x,0x%x) q0=(0x%x,0x%x) q1=(0x%x,0x%x) q2=(0x%x,0x%x) q3=(0x%x,0x%x) instblk=0x%08x\n",
 								      mmioRead32(&gState, 0U, GA10B_PPWR_FALCON_BASE + GA10B_FALCON_HWCFG2),

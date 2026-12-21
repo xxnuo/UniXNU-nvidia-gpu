@@ -56,6 +56,13 @@ constexpr uint32_t GA10B_FB_MMU_FAULT_BUF_HI(uint32_t i)   { return 0x00100e28U 
 constexpr uint32_t GA10B_FB_MMU_FAULT_BUF_GET(uint32_t i)  { return 0x00100e2cU + i * 20U; }
 constexpr uint32_t GA10B_FB_MMU_FAULT_BUF_PUT(uint32_t i)  { return 0x00100e30U + i * 20U; }
 constexpr uint32_t GA10B_FB_MMU_FAULT_BUF_SIZE(uint32_t i) { return 0x00100e34U + i * 20U; }
+// Verified against `hw_fb_ga10b.h:214-256`.
+constexpr uint32_t GA10B_FB_MMU_FAULT_ADDR_LO       = 0x00100e4cU;
+constexpr uint32_t GA10B_FB_MMU_FAULT_ADDR_HI       = 0x00100e50U;
+constexpr uint32_t GA10B_FB_MMU_FAULT_INST_LO       = 0x00100e54U;
+constexpr uint32_t GA10B_FB_MMU_FAULT_INST_HI       = 0x00100e58U;
+constexpr uint32_t GA10B_FB_MMU_FAULT_INFO          = 0x00100e5cU;
+constexpr uint32_t GA10B_FB_MMU_FAULT_STATUS        = 0x00100e60U;
 constexpr uint32_t GA10B_FB_MMU_NUM_ACTIVE_LTCS     = 0x00100ec0U;
 constexpr uint32_t GA10B_CE_LCE_INTR_EN(uint32_t i)          { return 0x0010440cU + i * 128U; }
 constexpr uint32_t GA10B_CE_INTR_STATUS(uint32_t i)          { return 0x00104410U + i * 128U; }
@@ -541,6 +548,8 @@ constexpr uint64_t GA10B_PMU_AMAP_EXTMEM2_START     = 0x8060000000000000ULL;
 constexpr uint64_t GA10B_PMU_AMAP_EXTMEM3_START     = 0xA000000000000000ULL;
 constexpr uint64_t GA10B_PMU_VA_START               = 0x0000000000010000ULL;
 constexpr uint64_t GA10B_PMU_VA_END                 = 0x0000000020000000ULL;
+constexpr uint64_t GA10B_PMU_TRACE_BUF_VA           = 0x0000000000010000ULL;
+constexpr uint32_t GA10B_PMU_TRACE_BUF_BYTES        = 0x00004000U;
 constexpr uint64_t GA10B_PMU_SUPER_SURFACE_VA       = 0x0000000000100000ULL;
 constexpr uint32_t GA10B_PMU_SUPER_SURFACE_BYTES    = 1050112U; // 0x100600U
 constexpr uint32_t GA10B_PMU_SUPER_SURFACE_DMA_BYTES = 0x00101000U;
@@ -603,7 +612,7 @@ struct Ga10bPmuBootParams {
 	uint32_t dummy[24];
 	struct {
 		uint32_t cpuFreqHz;
-		Ga10bFlcnMemDescV0 gc6Ctx;
+		Ga10bFlcnMemDescV0 gc6Ctx; // Shares offset 124 with `pmu_cmdline_args_v5.nvgpu_trace_buf` in `pmu->fw` union.
 		Ga10bFlcnMemDescV0 gc6BsodCtx;
 		Ga10bFlcnMemDescV0 superSurface;
 		uint32_t flags;
@@ -614,6 +623,7 @@ static_assert(sizeof(Ga10bPmuBootParams) == 168, "nv_pmu_boot_params must be 168
 static_assert(offsetof(Ga10bPmuBootParams, rtos) == 8, "rtos offset must be 8");
 static_assert(offsetof(Ga10bPmuBootParams, dummy) == 24, "dummy offset must be 24");
 static_assert(offsetof(Ga10bPmuBootParams, cmdLineArgs) == 120, "cmdLineArgs offset must be 120");
+static_assert(offsetof(Ga10bPmuBootParams, cmdLineArgs.gc6Ctx) == 124, "gc6Ctx/nvgpu_trace_buf offset must be 124");
 static_assert(offsetof(Ga10bPmuBootParams, cmdLineArgs.superSurface) == 148, "superSurface offset must be 148");
 static_assert(offsetof(Ga10bPmuBootParams, cmdLineArgs.ctxBindAddr) == 164, "ctxBindAddr offset must be 164");
 
@@ -814,7 +824,9 @@ public:
 		uint64_t superSurfaceGpuVa,
 		uint32_t superSurfaceBytes,
 		uint64_t pmuInstBlkPhys,
-		uint8_t *superSurfaceCpu);
+		uint8_t *superSurfaceCpu,
+		uint64_t traceBufGpuVa = 0ULL,
+		uint32_t traceBufBytes = 0U);
 
 	// Boot LS-PMU NVRISCV and send PTCB ACR_INIT_WPR_REGION + ACR_BOOTSTRAP_GR_FALCONS RPCs.
 	int bootstrapLsPmuAndGrFalcons(

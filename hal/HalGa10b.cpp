@@ -1576,6 +1576,23 @@ int HalGa10b::loadGrClockGatingProd(const NvidiaMmioOps &mmio) const {
 	return NNV_OK;
 }
 
+static inline void pmuCleanInvCacheRange(const void *ptr, size_t bytes) {
+#if defined(__aarch64__) || defined(__arm64__)
+	if (!ptr || bytes == 0U) {
+		return;
+	}
+	uintptr_t start = reinterpret_cast<uintptr_t>(ptr) & ~static_cast<uintptr_t>(63U);
+	uintptr_t end   = (reinterpret_cast<uintptr_t>(ptr) + bytes + 63U) & ~static_cast<uintptr_t>(63U);
+	for (uintptr_t addr = start; addr < end; addr += 64U) {
+		__asm__ volatile("dc civac, %0" :: "r"(addr) : "memory");
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+#else
+	(void)ptr;
+	(void)bytes;
+#endif
+}
+
 void HalGa10b::buildPmuBootParams(
 	Ga10bPmuBootParams *out,
 	uint64_t coreDumpPhys,
@@ -1583,7 +1600,9 @@ void HalGa10b::buildPmuBootParams(
 	uint64_t superSurfaceGpuVa,
 	uint32_t superSurfaceBytes,
 	uint64_t pmuInstBlkPhys,
-	uint8_t *superSurfaceCpu) {
+	uint8_t *superSurfaceCpu,
+	uint64_t traceBufGpuVa,
+	uint32_t traceBufBytes) {
 	if (!out) {
 		return;
 	}
@@ -1598,7 +1617,14 @@ void HalGa10b::buildPmuBootParams(
 	out->rtos.pad          = 0U;
 
 	uint64_t ssAddr = GA10B_PMU_AMAP_EXTMEM3_START + superSurfaceGpuVa;
-	out->cmdLineArgs.cpuFreqHz           = GA10B_PMU_CPU_FREQ_HZ;
+	out->cmdLineArgs.cpuFreqHz = GA10B_PMU_CPU_FREQ_HZ;
+	if (traceBufBytes > 0U) {
+		// Shares offset 124 (`cmdLineArgs.gc6Ctx`) with `pmu_cmdline_args_v5.nvgpu_trace_buf` in `pmu->fw` union.
+		uint64_t traceAddr = GA10B_PMU_AMAP_EXTMEM3_START + traceBufGpuVa;
+		out->cmdLineArgs.gc6Ctx.lo     = static_cast<uint32_t>(traceAddr);
+		out->cmdLineArgs.gc6Ctx.hi     = static_cast<uint32_t>(traceAddr >> 32U);
+		out->cmdLineArgs.gc6Ctx.params = (traceBufBytes & 0x1FFFFFFFU) | GA10B_PMU_DMAIDX_VIRT_FLAG;
+	}
 	out->cmdLineArgs.superSurface.lo     = static_cast<uint32_t>(ssAddr);
 	out->cmdLineArgs.superSurface.hi     = static_cast<uint32_t>(ssAddr >> 32U);
 	out->cmdLineArgs.superSurface.params = (superSurfaceBytes & 0x1FFFFFFFU) | GA10B_PMU_DMAIDX_VIRT_FLAG;
@@ -1651,10 +1677,11 @@ static int pmuWaitPtcbMsg(
 		}
 		if (msgHead != msgTail) {
 			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			const uint8_t *msgSlot =
+				superSurfaceCpu + GA10B_PMU_SS_PTCB_MSGQ_OFF + msgTail * GA10B_PMU_FBQ_ELEMENT_BYTES;
+			pmuCleanInvCacheRange(msgSlot, sizeof(Ga10bPmuRpcHeader));
 			Ga10bPmuRpcHeader hdr{};
-			memcpy(&hdr,
-			       superSurfaceCpu + GA10B_PMU_SS_PTCB_MSGQ_OFF + msgTail * GA10B_PMU_FBQ_ELEMENT_BYTES,
-			       sizeof(hdr));
+			memcpy(&hdr, msgSlot, sizeof(hdr));
 			if (diagOut) {
 				if (diagOut->popCount < 2U) {
 					uint32_t idx = diagOut->popCount;
@@ -1697,6 +1724,7 @@ static int pmuSendPtcbCmd(
 	uint8_t *slot = superSurfaceCpu + GA10B_PMU_SS_PTCB_CMDQ_OFF + cmdHead * GA10B_PMU_FBQ_ELEMENT_BYTES;
 	memset(slot, 0, sendBytes);
 	memcpy(slot, rpcBytes, sendBytes);
+	pmuCleanInvCacheRange(slot, sendBytes);
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	uint32_t nextHead = (cmdHead + 1U) % GA10B_PMU_FBQ_NUM_ELEMENTS;
 	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_QUEUE_HEAD(0U), nextHead);
@@ -1720,6 +1748,9 @@ int HalGa10b::bootstrapLsPmuAndGrFalcons(
 	uint32_t maxPolls = (timeoutMs == 0U ? 1000U : timeoutMs) * 10U;
 
 	(void)loadPmuClockGatingProd(mmio);
+
+	// Clear any stale non-buffer MMU fault status before starting LS-PMU.
+	mmio.write32(mmio.ctx, 0U, GA10B_FB_MMU_FAULT_STATUS, 0x80000000U);
 
 	uint64_t mbAddr = GA10B_PMU_AMAP_EXTMEM2_START + bootArgsPhys;
 	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_FALCON_BASE + GA10B_FALCON_MAILBOX0, static_cast<uint32_t>(mbAddr));
