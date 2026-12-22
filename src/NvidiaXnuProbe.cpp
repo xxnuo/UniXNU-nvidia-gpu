@@ -50,7 +50,23 @@ constexpr uint64_t kSelfTest3dSemValue = 0xCAFEBABE87654321ULL;
 constexpr uint32_t kSelfTestPattern    = 0x11223344U;
 constexpr uint32_t kSelfTestLenBytes   = 4096U;
 
+static bool nvprobe_debug_enabled(void) {
+	static int cached = -1;
+	if (cached < 0) {
+		unsigned v = 0;
+		cached = (PE_parse_boot_argn("nvidia-gpu-debug", &v, sizeof(v)) && v == 1u) ? 1 : 0;
+	}
+	return cached == 1;
+}
+
 #define NVLOG(fmt, ...) do { \
+	if (nvprobe_debug_enabled()) { \
+		kprintf(fmt, ##__VA_ARGS__); \
+		IOLog(fmt, ##__VA_ARGS__); \
+	} \
+} while (0)
+
+#define NVINFO(fmt, ...) do { \
 	kprintf(fmt, ##__VA_ARGS__); \
 	IOLog(fmt, ##__VA_ARGS__); \
 } while (0)
@@ -213,7 +229,7 @@ static void logBpmpDiag(Ga10bXnuState *st, const char *op, uint32_t id, int rc, 
 	}
 	tegra_bpmp_diag_t d{};
 	tegra_bpmp_snapshot(&st->bpmp, &d);
-	NVLOG("NvidiaGpu: BPMP %s id=0x%x FAIL rc=%d bpmp_err=%d db_raw=0x%x db_pend=0x%x tx=(w=%u st=%u r=%u) rx=(w=%u st=%u r=%u)\n",
+	NVINFO("NvidiaGpu: BPMP %s id=0x%x FAIL rc=%d bpmp_err=%d db_raw=0x%x db_pend=0x%x tx=(w=%u st=%u r=%u) rx=(w=%u st=%u r=%u)\n",
 	      op, id, rc, static_cast<int>(bpmpErr), d.db_raw, d.db_pending,
 	      d.tx_w_count, d.tx_state, d.tx_r_count,
 	      d.rx_w_count, d.rx_state, d.rx_r_count);
@@ -315,30 +331,12 @@ static inline void cleanInvCacheRange(const void *ptr, size_t bytes) {
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
-static bool allocDmaEx(void *ctx, size_t bytes, size_t, uint64_t *physOut, void **cpuOut, void **backingObjOut) {
-	auto *st = static_cast<Ga10bXnuState *>(ctx);
-	size_t allocBytes = (bytes < 16384U) ? 16384U : ((bytes + 16383U) & ~static_cast<size_t>(16383U));
-	int slot = -1;
-	for (size_t i = 0U; i < kMaxAllocRecs; ++i) {
-		if (!st->allocs[i].inUse) {
-			slot = static_cast<int>(i);
-			break;
-		}
-	}
-	if (slot < 0) {
-		return false;
-	}
-	const bool needContig = (backingObjOut == nullptr) || (allocBytes <= 16384U);
-	IOOptionBits opts = static_cast<IOOptionBits>(kIODirectionInOut) |
-	                    static_cast<IOOptionBits>(kIOMemoryMapperNone);
-	if (needContig) {
-		opts |= static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
-	}
-	IOBufferMemoryDescriptor *desc = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
-		kernel_task,
-		opts,
-		static_cast<mach_vm_size_t>(allocBytes),
-		kGa10bDmaMask40);
+static bool prepareAndValidateDmaDesc(
+	IOBufferMemoryDescriptor *desc,
+	size_t allocBytes,
+	bool needContig,
+	void **cpuOut,
+	uint64_t *physOut) {
 	if (!desc) {
 		return false;
 	}
@@ -364,7 +362,8 @@ static bool allocDmaEx(void *ctx, size_t bytes, size_t, uint64_t *physOut, void 
 		while (off < allocBytes) {
 			IOByteCount slen = 0U;
 			uint64_t sp = static_cast<uint64_t>(desc->getPhysicalSegment(off, &slen, kIOMemoryMapperNone));
-			if (sp == 0ULL || (sp & 0xFFFULL) != 0ULL || slen == 0U || (sp + slen) > (1ULL << 40U)) {
+			if (sp == 0ULL || (sp & 0xFFFULL) != 0ULL || slen == 0U ||
+			    sp >= (1ULL << 40U) || slen > (1ULL << 40U) - sp) {
 				desc->complete(kIODirectionInOut);
 				desc->release();
 				return false;
@@ -372,8 +371,55 @@ static bool allocDmaEx(void *ctx, size_t bytes, size_t, uint64_t *physOut, void 
 			off += slen;
 		}
 	}
+	*cpuOut  = cpu;
+	*physOut = phys;
+	return true;
+}
+
+static bool allocDmaEx(void *ctx, size_t bytes, size_t, uint64_t *physOut, void **cpuOut, void **backingObjOut) {
+	auto *st = static_cast<Ga10bXnuState *>(ctx);
+	size_t allocBytes = (bytes < 16384U) ? 16384U : ((bytes + 16383U) & ~static_cast<size_t>(16383U));
+	int slot = -1;
+	for (size_t i = 0U; i < kMaxAllocRecs; ++i) {
+		if (!st->allocs[i].inUse) {
+			slot = static_cast<int>(i);
+			break;
+		}
+	}
+	if (slot < 0) {
+		return false;
+	}
+	const bool needContig = (backingObjOut == nullptr) || (allocBytes <= 16384U);
+	const IOOptionBits baseOpts = static_cast<IOOptionBits>(kIODirectionInOut) |
+	                              static_cast<IOOptionBits>(kIOMemoryMapperNone);
+	IOBufferMemoryDescriptor *desc = nullptr;
+	void *cpu = nullptr;
+	uint64_t phys = 0ULL;
+
+	// Use inTaskWithPhysicalMask for normal WB-cacheable kernel_task pages so ARM64
+	// dc zva inside _bzero does not fault (kIOMemoryPageable faults with ESR 0x96000061).
+	// Omit kIOMemoryPhysicallyContiguous when !needContig to avoid contiguous scans.
+	IOOptionBits maskOpts = baseOpts;
+	if (needContig) {
+		maskOpts |= static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous);
+	}
+	IOBufferMemoryDescriptor *candidate = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
+		kernel_task,
+		maskOpts,
+		static_cast<mach_vm_size_t>(allocBytes),
+		kGa10bDmaMask40);
+	if (prepareAndValidateDmaDesc(candidate, allocBytes, needContig, &cpu, &phys)) {
+		desc = candidate;
+	}
+	if (!desc) {
+		return false;
+	}
 	memset(cpu, 0, allocBytes);
-	cleanInvCacheRange(cpu, allocBytes);
+	if (!needContig && st->hal && st->hal->isIoCoherent()) {
+		__asm__ volatile("dsb ish" ::: "memory");
+	} else {
+		cleanInvCacheRange(cpu, allocBytes);
+	}
 	st->allocs[slot] = {desc, phys, cpu, allocBytes, true, true, needContig};
 	*physOut = phys;
 	*cpuOut  = cpu;
@@ -543,21 +589,21 @@ static bool initBpmp() {
 	gState.bpmpTxMap = mapPhysRange(TEGRA234_BPMP_SHMEM_TX_PHYS, TEGRA234_BPMP_SHMEM_TX_SIZE);
 	gState.bpmpRxMap = mapPhysRange(TEGRA234_BPMP_SHMEM_RX_PHYS, TEGRA234_BPMP_SHMEM_RX_SIZE);
 	if (!gState.hspMap || !gState.bpmpTxMap || !gState.bpmpRxMap) {
-		NVLOG("NvidiaGpu: BPMP MMIO map failed\n");
+		NVINFO("NvidiaGpu: BPMP MMIO map failed\n");
 		return false;
 	}
 	auto *hsp = reinterpret_cast<volatile uint8_t *>(gState.hspMap->getVirtualAddress());
 	auto *tx  = reinterpret_cast<volatile uint8_t *>(gState.bpmpTxMap->getVirtualAddress());
 	auto *rx  = reinterpret_cast<volatile uint8_t *>(gState.bpmpRxMap->getVirtualAddress());
 	if (tegra_bpmp_init(&gState.bpmp, hsp, TEGRA234_HSP_TOP0_SIZE, tx, rx, delayUsCb, nullptr) != 0) {
-		NVLOG("NvidiaGpu: tegra_bpmp_init failed\n");
+		NVINFO("NvidiaGpu: tegra_bpmp_init failed\n");
 		return false;
 	}
 	int src = tegra_bpmp_channel_sync(&gState.bpmp, 500000U);
 	if (src != 0) {
 		tegra_bpmp_diag_t d{};
 		tegra_bpmp_snapshot(&gState.bpmp, &d);
-		NVLOG("NvidiaGpu: BPMP SYNC failed (%d) dim=0x%x db_off=0x%x en=0x%x raw=0x%x pend=0x%x tx=%u/%u/%u rx=%u/%u/%u sync=%u\n",
+		NVINFO("NvidiaGpu: BPMP SYNC failed (%d) dim=0x%x db_off=0x%x en=0x%x raw=0x%x pend=0x%x tx=%u/%u/%u rx=%u/%u/%u sync=%u\n",
 		      src, d.hsp_dimensioning, d.db_offset, d.db_enable, d.db_raw, d.db_pending,
 		      d.tx_w_count, d.tx_state, d.tx_r_count, d.rx_w_count, d.rx_state, d.rx_r_count, d.synced);
 		return false;
@@ -567,7 +613,7 @@ static bool initBpmp() {
 	if (prc != 0) {
 		tegra_bpmp_diag_t d{};
 		tegra_bpmp_snapshot(&gState.bpmp, &d);
-		NVLOG("NvidiaGpu: BPMP MRQ_PING failed (%d) dim=0x%x db_off=0x%x en=0x%x raw=0x%x pend=0x%x tx=%u/%u/%u rx=%u/%u/%u sync=%u\n",
+		NVINFO("NvidiaGpu: BPMP MRQ_PING failed (%d) dim=0x%x db_off=0x%x en=0x%x raw=0x%x pend=0x%x tx=%u/%u/%u rx=%u/%u/%u sync=%u\n",
 		      prc, d.hsp_dimensioning, d.db_offset, d.db_enable, d.db_raw, d.db_pending,
 		      d.tx_w_count, d.tx_state, d.tx_r_count, d.rx_w_count, d.rx_state, d.rx_r_count, d.synced);
 		return false;
@@ -786,7 +832,7 @@ static bool initGr0GoldenContext(
 	    mem.allocBo(4096U, kCtrlFlags, NNV_PAGE_SIZE_4K, &hdrBo, nullptr, nullptr) != NNV_OK ||
 	    mem.allocBo(4096U, kCtrlFlags, NNV_PAGE_SIZE_4K, &patchBo, nullptr, nullptr) != NNV_OK ||
 	    mem.allocBo(grCtxAligned, kCtrlFlags, NNV_PAGE_SIZE_4K, &grBo, nullptr, nullptr) != NNV_OK) {
-		NVLOG("NvidiaGpu: GR0 golden ctx BO alloc failed\n");
+		NVINFO("NvidiaGpu: GR0 golden ctx BO alloc failed\n");
 		return false;
 	}
 
@@ -798,7 +844,7 @@ static bool initGr0GoldenContext(
 	    mem.mapBo(hdrBo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, kCtrlFlags, &hdrVa, nullptr) != NNV_OK ||
 	    mem.mapBo(patchBo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, kCtrlFlags, &patchVa, nullptr) != NNV_OK ||
 	    mem.mapBo(grBo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, kCtrlFlags, &grVa, nullptr) != NNV_OK) {
-		NVLOG("NvidiaGpu: GR0 golden ctx GMMU map failed\n");
+		NVINFO("NvidiaGpu: GR0 golden ctx GMMU map failed\n");
 		return false;
 	}
 
@@ -945,7 +991,7 @@ static void runSelfTest(
 						NVLOG("NvidiaGpu: GA10B bare-metal self-test stage1 PASS (copy=%uB sem64=0x%016llx nonstall_irq=%u)\n",
 						      kSelfTestLenBytes, static_cast<unsigned long long>(gotSem), irqAfter - irqBefore);
 					} else {
-						NVLOG("NvidiaGpu: GA10B bare-metal self-test stage1 FAIL (src=%d sem64=0x%016llx payload=%d rl=0x%08x bad_tsg=0x%x bus=0x%08x)\n",
+						NVINFO("NvidiaGpu: GA10B bare-metal self-test stage1 FAIL (src=%d sem64=0x%016llx payload=%d rl=0x%08x bad_tsg=0x%x bus=0x%08x)\n",
 						      src, static_cast<unsigned long long>(gotSem), payloadOk ? 1 : 0,
 						      mmioRead32(&gState, 0U, ceTarget.rlPriBase + GA10B_RUNLIST_INTR_0),
 						      mmioRead32(&gState, 0U, ceTarget.rlPriBase + 0x174U),
@@ -957,7 +1003,7 @@ static void runSelfTest(
 				(void)chm.destroyChannel(chHandle);
 			}
 		} else {
-			NVLOG("NvidiaGpu: self-test stage1 FAIL (BO/GMMU)\n");
+			NVINFO("NvidiaGpu: self-test stage1 FAIL (BO/GMMU)\n");
 		}
 		if (pbVa) (void)mem.unmapBo(pbVa, 0ULL);
 		if (semVa) (void)mem.unmapBo(semVa, 0ULL);
@@ -984,7 +1030,7 @@ static void runSelfTest(
 	    mem.allocBo(4096U, kCtrlFlags, NNV_PAGE_SIZE_4K, &pb2Bo, nullptr, nullptr) != NNV_OK ||
 	    mem.mapBo(sem2Bo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, kCtrlFlags, &sem2Va, nullptr) != NNV_OK ||
 	    mem.mapBo(pb2Bo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, kCtrlFlags, &pb2Va, nullptr) != NNV_OK) {
-		NVLOG("NvidiaGpu: self-test stage2 FAIL (BO/GMMU)\n");
+		NVINFO("NvidiaGpu: self-test stage2 FAIL (BO/GMMU)\n");
 		if (pb2Va) (void)mem.unmapBo(pb2Va, 0ULL);
 		if (sem2Va) (void)mem.unmapBo(sem2Va, 0ULL);
 		if (pb2Bo) (void)mem.freeBo(pb2Bo);
@@ -997,7 +1043,7 @@ static void runSelfTest(
 	mmioWrite32(&gState, 0U, GA10B_BUS_INTR_0, 0xFFFFFFFFU);
 	int c2rc = chm.createChannel(0xC797U, 64U, 0U, &ch2Handle, &hwChid2, nullptr, nullptr);
 	if (c2rc != NNV_OK) {
-		NVLOG("NvidiaGpu: self-test stage2 FAIL (createChannel %d)\n", c2rc);
+		NVINFO("NvidiaGpu: self-test stage2 FAIL (createChannel %d)\n", c2rc);
 		(void)mem.unmapBo(pb2Va, 0ULL);
 		(void)mem.unmapBo(sem2Va, 0ULL);
 		(void)mem.freeBo(pb2Bo);
@@ -1008,7 +1054,7 @@ static void runSelfTest(
 	if (HalGa10b::build3dSem64Pushbuf(
 		    static_cast<uint32_t *>(mem.findBo(pb2Bo)->cpuVirt), 1024U,
 		    sem2Va, kSelfTest3dSemValue, &pb2Words) != NNV_OK) {
-		NVLOG("NvidiaGpu: self-test stage2 FAIL (pushbuf encode)\n");
+		NVINFO("NvidiaGpu: self-test stage2 FAIL (pushbuf encode)\n");
 		(void)chm.destroyChannel(ch2Handle);
 		(void)mem.unmapBo(pb2Va, 0ULL);
 		(void)mem.unmapBo(sem2Va, 0ULL);
@@ -1099,11 +1145,11 @@ static void runSelfTest(
 						NVLOG("NvidiaGpu: GA10B bare-metal self-test stage2b GR0 CROP PASS (pixel0=0x%08x pixelN=0x%08x cbc_max=0x%08x)\n",
 						      p0, pN, cbcMax);
 					} else {
-						NVLOG("NvidiaGpu: GA10B bare-metal self-test stage2b GR0 CROP FAIL (pixel0=0x%08x pixelN=0x%08x cbc_max=0x%08x ltc_mgmt2=0x%08x)\n",
+						NVINFO("NvidiaGpu: GA10B bare-metal self-test stage2b GR0 CROP FAIL (pixel0=0x%08x pixelN=0x%08x cbc_max=0x%08x ltc_mgmt2=0x%08x)\n",
 						      p0, pN, cbcMax, mmioRead32(&gState, 0U, GA10B_LTC_TSTG_SET_MGMT_2));
 					}
 				} else {
-					NVLOG("NvidiaGpu: GA10B bare-metal self-test stage2b GR0 CROP FAIL (src=%d sem64=0x%016llx gr_st=0x%08x intr=0x%08x exc=0x%08x trap=(0x%08x:0x%08x) crop_st1=0x%08x zrop_st=0x%08x cbc_max=0x%08x ltc_mgmt2=0x%08x tex_rm=(0x%08x,0x%08x))\n",
+					NVINFO("NvidiaGpu: GA10B bare-metal self-test stage2b GR0 CROP FAIL (src=%d sem64=0x%016llx gr_st=0x%08x intr=0x%08x exc=0x%08x trap=(0x%08x:0x%08x) crop_st1=0x%08x zrop_st=0x%08x cbc_max=0x%08x ltc_mgmt2=0x%08x tex_rm=(0x%08x,0x%08x))\n",
 					      s2brc, static_cast<unsigned long long>(gotSem2b),
 					      mmioRead32(&gState, 0U, 0x00400700U),
 					      mmioRead32(&gState, 0U, GA10B_GR_INTR),
@@ -1137,7 +1183,7 @@ static void runSelfTest(
 			(void)mem.freeBo(pb2bBo);
 			(void)mem.freeBo(rt2bBo);
 		} else {
-			NVLOG("NvidiaGpu: self-test stage2b FAIL (BO/GMMU)\n");
+			NVINFO("NvidiaGpu: self-test stage2b FAIL (BO/GMMU)\n");
 			if (pb2bVa) (void)mem.unmapBo(pb2bVa, 0ULL);
 			if (rt2bVa) (void)mem.unmapBo(rt2bVa, 0ULL);
 			if (pb2bBo) (void)mem.freeBo(pb2bBo);
@@ -1146,7 +1192,7 @@ static void runSelfTest(
 	} else {
 		const NvidiaChannelSlot *ch2 = chm.findChannel(ch2Handle);
 		auto *u2 = (ch2 && mem.findBo(ch2->userdBo)) ? static_cast<volatile uint32_t *>(mem.findBo(ch2->userdBo)->cpuVirt) : nullptr;
-		NVLOG("NvidiaGpu: GA10B bare-metal self-test stage2 GR0 FAIL (src=%d sem64=0x%016llx rl=0x%08x bad_tsg=0x%x bus=0x%08x gp_get=%u gp_put=%u fault_put=%u gr_intr_isr=%u gr_intr_poll=%u)\n",
+		NVINFO("NvidiaGpu: GA10B bare-metal self-test stage2 GR0 FAIL (src=%d sem64=0x%016llx rl=0x%08x bad_tsg=0x%x bus=0x%08x gp_get=%u gp_put=%u fault_put=%u gr_intr_isr=%u gr_intr_poll=%u)\n",
 		      s2rc, static_cast<unsigned long long>(gotSem2),
 		      mmioRead32(&gState, 0U, grTarget.rlPriBase + GA10B_RUNLIST_INTR_0),
 		      mmioRead32(&gState, 0U, grTarget.rlPriBase + 0x174U),
@@ -1170,7 +1216,7 @@ static void onUserSubmitTimeout(void *ctx, uint32_t clientId) {
 	if (!st || !st->bar0) {
 		return;
 	}
-	NVLOG("NvidiaGpu: usr_to[cid=%u] gr_st=0x%08x intr=0x%08x last_intr=0x%08x exc=0x%08x last_exc=0x%08x trap=(0x%08x:0x%08x) last_trap=(0x%08x:0x%08x)\n",
+	NVINFO("NvidiaGpu: usr_to[cid=%u] gr_st=0x%08x intr=0x%08x last_intr=0x%08x exc=0x%08x last_exc=0x%08x trap=(0x%08x:0x%08x) last_trap=(0x%08x:0x%08x)\n",
 	      clientId,
 	      mmioRead32(st, 0U, 0x00400700U),
 	      mmioRead32(st, 0U, GA10B_GR_INTR),
@@ -1181,7 +1227,7 @@ static void onUserSubmitTimeout(void *ctx, uint32_t clientId) {
 	      mmioRead32(st, 0U, 0x00400708U),
 	      st->lastGrTrapAddr,
 	      st->lastGrTrapData);
-	NVLOG("NvidiaGpu: usr_to[cid=%u] fe_esr=0x%08x mme_esr=0x%08x sked_esr=0x%08x sm_esr=0x%08x last_sm_esr=0x%08x fecs_ctx=0x%08x gpccs0_exc=0x%08x stall_irq=%u gr_isr=%u nonstall_irq=%u\n",
+	NVINFO("NvidiaGpu: usr_to[cid=%u] fe_esr=0x%08x mme_esr=0x%08x sked_esr=0x%08x sm_esr=0x%08x last_sm_esr=0x%08x fecs_ctx=0x%08x gpccs0_exc=0x%08x stall_irq=%u gr_isr=%u nonstall_irq=%u\n",
 	      clientId,
 	      mmioRead32(st, 0U, 0x00404000U),
 	      mmioRead32(st, 0U, 0x00404490U),
@@ -1193,7 +1239,7 @@ static void onUserSubmitTimeout(void *ctx, uint32_t clientId) {
 	      st->stallIrqCount,
 	      st->grIntrClearedIsr,
 	      st->nonStallIrqCount);
-	NVLOG("NvidiaGpu: usr_to[cid=%u] act=(0x%08x,0x%08x,0x%08x) gpc0_act=0x%08x gpc1_act=0x%08x gpccs1_exc=0x%08x fe_idle=0x%08x sked_act=0x%08x ds_mpipe=0x%08x crop_st1=0x%08x zrop_st=0x%08x cbc_max=0x%08x ltc_mgmt2=0x%08x tex_rm=(0x%08x,0x%08x)\n",
+	NVINFO("NvidiaGpu: usr_to[cid=%u] act=(0x%08x,0x%08x,0x%08x) gpc0_act=0x%08x gpc1_act=0x%08x gpccs1_exc=0x%08x fe_idle=0x%08x sked_act=0x%08x ds_mpipe=0x%08x crop_st1=0x%08x zrop_st=0x%08x cbc_max=0x%08x ltc_mgmt2=0x%08x tex_rm=(0x%08x,0x%08x)\n",
 	      clientId,
 	      mmioRead32(st, 0U, 0x00400380U),
 	      mmioRead32(st, 0U, 0x00400384U),
@@ -1225,7 +1271,7 @@ static void onUserSubmitTimeout(void *ctx, uint32_t clientId) {
 				uint32_t wvalid1 = mmioRead32(st, 0U, 0x0050470cU + gpcOff + tpcOff + smOff);
 				if ((gpc == 0U && tpc == 0U && sm == 0U) || warpEsr != 0U || globEsr != 0U ||
 				    warpPc != 0U || wvalid0 != 0U || wvalid1 != 0U || (sm == 0U && tpcAct != 0U)) {
-					NVLOG("NvidiaGpu: usr_to sm[%u,%u,%u] warp_esr=0x%08x glob_esr=0x%08x pc=0x%08x dbgr0=0x%08x wv=(0x%08x,0x%08x) tpc_act=0x%08x\n",
+					NVINFO("NvidiaGpu: usr_to sm[%u,%u,%u] warp_esr=0x%08x glob_esr=0x%08x pc=0x%08x dbgr0=0x%08x wv=(0x%08x,0x%08x) tpc_act=0x%08x\n",
 					      gpc, tpc, sm, warpEsr, globEsr, warpPc, dbgr0, wvalid0, wvalid1, tpcAct);
 				}
 			}
@@ -1246,7 +1292,7 @@ static void onUserSubmitTimeout(void *ctx, uint32_t clientId) {
 			gpGet = u[34U];
 			gpPut = u[35U];
 		}
-		NVLOG("NvidiaGpu: usr_to ch slot=%u h=%u hw=%u cls=0x%x owner=%u get=%u put=%u gp_get=%u gp_put=%u\n",
+		NVINFO("NvidiaGpu: usr_to ch slot=%u h=%u hw=%u cls=0x%x owner=%u get=%u put=%u gp_get=%u gp_put=%u\n",
 		      static_cast<unsigned>(i), ch->handle, ch->hwChannelId, ch->engineClass,
 		      ch->ownerClientId, get, put, gpGet, gpPut);
 		if (ch->runlistBound) {
@@ -1261,7 +1307,7 @@ static void onUserSubmitTimeout(void *ctx, uint32_t clientId) {
 	}
 	uint32_t faultPut = mmioRead32(st, 0U, GA10B_FB_MMU_FAULT_BUF_PUT(0U)) & 0xFFFFFU;
 	uint32_t faultSt = mmioRead32(st, 0U, GA10B_FB_MMU_FAULT_STATUS);
-	NVLOG("NvidiaGpu: usr_to mmu fault_st=0x%08x fault_put=%u addr=(0x%08x,0x%08x) inst=(0x%08x,0x%08x) info=0x%08x\n",
+	NVINFO("NvidiaGpu: usr_to mmu fault_st=0x%08x fault_put=%u addr=(0x%08x,0x%08x) inst=(0x%08x,0x%08x) info=0x%08x\n",
 	      faultSt, faultPut,
 	      mmioRead32(st, 0U, GA10B_FB_MMU_FAULT_ADDR_LO),
 	      mmioRead32(st, 0U, GA10B_FB_MMU_FAULT_ADDR_HI),
@@ -1274,7 +1320,7 @@ static void onUserSubmitTimeout(void *ctx, uint32_t clientId) {
 		cleanInvCacheRange(fb, 64U);
 		memcpy(faultWords, fb, sizeof(faultWords));
 		GmmuFaultInfo fi = NvidiaGmmu::decodeFaultEntry(faultWords);
-		NVLOG("NvidiaGpu: usr_to mmu_buf0 inst=0x%llx addr=0x%llx eng=%u type=%u ct=%u cli=%u acc=%u valid=%u\n",
+		NVINFO("NvidiaGpu: usr_to mmu_buf0 inst=0x%llx addr=0x%llx eng=%u type=%u ct=%u cli=%u acc=%u valid=%u\n",
 		      static_cast<unsigned long long>(fi.instPtr),
 		      static_cast<unsigned long long>(fi.faultAddr),
 		      fi.engineId, fi.faultType, fi.clientType, fi.clientId, fi.accessType, fi.valid ? 1U : 0U);
@@ -1299,12 +1345,12 @@ extern "C" void nvidia_gpu_probe(void) {
 	// 1. Late OSMetaClass init for AGXAccelerator (matching OrinLegacyDisplayProbe.cpp).
 	void *modHandle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
 	if (!modHandle) {
-		NVLOG("NvidiaGpu: preModLoad failed\n");
+		NVINFO("NvidiaGpu: preModLoad failed\n");
 		return;
 	}
 	nvidia_accelerator_static_init();
 	if (OSMetaClass::postModLoad(modHandle) != 0) {
-		NVLOG("NvidiaGpu: postModLoad failed\n");
+		NVINFO("NvidiaGpu: postModLoad failed\n");
 		return;
 	}
 	gState.metaLoaded = true;
@@ -1314,7 +1360,7 @@ extern "C" void nvidia_gpu_probe(void) {
 	gState.bar1Map = mapPhysRange(GA10B_BAR1_PHYS, GA10B_BAR1_SIZE);
 	gState.ctrlMap = mapPhysRange(GA10B_CTRL_PHYS, GA10B_CTRL_SIZE);
 	if (!gState.bar0Map || !gState.bar1Map || !gState.ctrlMap) {
-		NVLOG("NvidiaGpu: GPU MMIO mapping failed\n");
+		NVINFO("NvidiaGpu: GPU MMIO mapping failed\n");
 		return;
 	}
 	gState.bar0 = reinterpret_cast<volatile uint8_t *>(gState.bar0Map->getVirtualAddress());
@@ -1329,7 +1375,7 @@ extern "C" void nvidia_gpu_probe(void) {
 	ir |= armcpu_spi_attach(kGa10bIntidStall2, false, ga10bStallIsr, &gState, &rb, &rt);
 	ir |= armcpu_spi_attach(kGa10bIntidNonStall, false, ga10bNonStallIsr, &gState, &rb, &rt);
 	if (ir != kIOReturnSuccess) {
-		NVLOG("NvidiaGpu: armcpu_spi_attach failed (0x%x)\n", static_cast<unsigned>(ir));
+		NVINFO("NvidiaGpu: armcpu_spi_attach failed (0x%x)\n", static_cast<unsigned>(ir));
 		return;
 	}
 
@@ -1353,7 +1399,7 @@ extern "C" void nvidia_gpu_probe(void) {
 	GmmuPageAllocator ptAlloc{&gState, allocPtPage, freePtPage};
 	NvidiaBoBackingOps boOps{&gState, allocDma, freeDma, allocDmaEx, getPhysPages4KCb};
 	if (!gState.core.attach(&hal, mmio, ptAlloc, boOps)) {
-		NVLOG("NvidiaGpu: NvidiaAcceleratorCore::attach failed step=%s rc=%d hal_step=%s hal_rc=%d hal_reg=0x%08x mcBoot0=0x%08x activeLtcs=%u pri_res=0x%08x pri_stat0=0x%08x\n",
+		NVINFO("NvidiaGpu: NvidiaAcceleratorCore::attach failed step=%s rc=%d hal_step=%s hal_rc=%d hal_reg=0x%08x mcBoot0=0x%08x activeLtcs=%u pri_res=0x%08x pri_stat0=0x%08x\n",
 		      gState.core.lastFailStep(), gState.core.lastFailRc(),
 		      hal.lastStep(), hal.lastRc(), hal.lastReg(),
 		      hal.mcBoot0(), hal.activeLtcs(),
@@ -1399,7 +1445,7 @@ extern "C" void nvidia_gpu_probe(void) {
 		      static_cast<unsigned long long>(gState.mmuDebugWrPhys),
 		      static_cast<unsigned long long>(gState.mmuDebugRdPhys));
 	} else {
-		NVLOG("NvidiaGpu: initFbHw DMA alloc failed\n");
+		NVINFO("NvidiaGpu: initFbHw DMA alloc failed\n");
 	}
 
 	Ga10bTopDevice devs[32]{};
@@ -1453,10 +1499,10 @@ extern "C" void nvidia_gpu_probe(void) {
 						GA10B_BAR2_ENG_METHOD_VA_BASE, GA10B_ENG_METHOD_BUF_BYTES);
 				}
 			} else {
-				NVLOG("NvidiaGpu: BAR2 method buffer setup failed\n");
+				NVINFO("NvidiaGpu: BAR2 method buffer setup failed\n");
 			}
 		} else {
-			NVLOG("NvidiaGpu: BAR2 VM init failed\n");
+			NVINFO("NvidiaGpu: BAR2 VM init failed\n");
 		}
 		if (gState.faultBufPhys != 0ULL) {
 			uint64_t fbAddr = gState.bar2Ready ? GA10B_BAR2_FAULT_BUF_VA : gState.faultBufPhys;
@@ -1634,7 +1680,7 @@ extern "C" void nvidia_gpu_probe(void) {
 							gState.pmuGmmu.mapRange(GA10B_PMU_SUPER_SURFACE_VA, gState.pmuSuperSurfacePhys,
 							                        GA10B_PMU_SUPER_SURFACE_DMA_BYTES, NNV_PAGE_SIZE_4K, pmuAttrs) == NNV_OK;
 						if (!pmuReady) {
-							NVLOG("NvidiaGpu: LS-PMU DMA/GMMU setup failed\n");
+							NVINFO("NvidiaGpu: LS-PMU DMA/GMMU setup failed\n");
 						} else {
 							gState.pmuGmmu.encodeRaminPdb(static_cast<uint32_t *>(gState.pmuInstBlkCpu));
 							Ga10bPmuBootParams bootParams{};
@@ -1660,7 +1706,7 @@ extern "C" void nvidia_gpu_probe(void) {
 							      mmioRead32(&gState, 0U, GA10B_PPWR_FALCON2_BASE + GA10B_PRISCV_CPUCTL),
 							      mmioRead32(&gState, 0U, GA10B_PPWR_PMU_BAR0_ERR_STATUS));
 							if (pmurc == NNV_OK) {
-								NVLOG("NvidiaGpu: LS-PMU bootstrap PASS (pops=%u initMsg=(0x%x,0x%x) fecs_plm=(0x%08x,0x%08x) gpccs0_plm=(0x%08x,0x%08x))\n",
+								NVINFO("NvidiaGpu: LS-PMU bootstrap PASS (pops=%u initMsg=(0x%x,0x%x) fecs_plm=(0x%08x,0x%08x) gpccs0_plm=(0x%08x,0x%08x))\n",
 								      ptcbDiag.popCount, ptcbDiag.initMsgHead, ptcbDiag.initMsgTail,
 								      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_IMEM_PLM),
 								      mmioRead32(&gState, 0U, GA10B_GR_FECS_BASE + GA10B_FALCON_DMEM_PLM),
@@ -1715,12 +1761,12 @@ extern "C" void nvidia_gpu_probe(void) {
 									__asm__ volatile("dsb sy" ::: "memory");
 									memcpy(faultWords, fb, sizeof(faultWords));
 									GmmuFaultInfo fi = NvidiaGmmu::decodeFaultEntry(faultWords);
-									NVLOG("NvidiaGpu: pmu_fault inst=0x%llx addr=0x%llx eng=%u type=%u ct=%u cli=%u acc=%u valid=%u\n",
+									NVINFO("NvidiaGpu: pmu_fault inst=0x%llx addr=0x%llx eng=%u type=%u ct=%u cli=%u acc=%u valid=%u\n",
 									      static_cast<unsigned long long>(fi.instPtr),
 									      static_cast<unsigned long long>(fi.faultAddr),
 									      fi.engineId, fi.faultType, fi.clientType, fi.clientId, fi.accessType, fi.valid ? 1U : 0U);
 								}
-								NVLOG("NvidiaGpu: pmu_mmu_fault st=0x%08x addr=(0x%08x,0x%08x) inst=(0x%08x,0x%08x) info=0x%08x dbg=(0x%x,0x%x,0x%x,0x%x)\n",
+								NVINFO("NvidiaGpu: pmu_mmu_fault st=0x%08x addr=(0x%08x,0x%08x) inst=(0x%08x,0x%08x) info=0x%08x dbg=(0x%x,0x%x,0x%x,0x%x)\n",
 								      mmioRead32(&gState, 0U, GA10B_FB_MMU_FAULT_STATUS),
 								      mmioRead32(&gState, 0U, GA10B_FB_MMU_FAULT_ADDR_LO),
 								      mmioRead32(&gState, 0U, GA10B_FB_MMU_FAULT_ADDR_HI),
@@ -1821,14 +1867,14 @@ extern "C" void nvidia_gpu_probe(void) {
 		accel->setTimeoutDiagHook(onUserSubmitTimeout, &gState);
 		if (accel->start(parent)) {
 			gState.service = accel;
-			NVLOG("NvidiaGpu: AGXAccelerator registered (GA10B SM87)\n");
+			NVINFO("NvidiaGpu: AGXAccelerator registered (GA10B SM87)\n");
 		} else {
-			NVLOG("NvidiaGpu: AGXAccelerator start failed\n");
+			NVINFO("NvidiaGpu: AGXAccelerator start failed\n");
 			accel->detach(parent);
 			accel->release();
 		}
 	} else {
-		NVLOG("NvidiaGpu: AGXAccelerator start failed\n");
+		NVINFO("NvidiaGpu: AGXAccelerator start failed\n");
 		if (accel) accel->release();
 	}
 }

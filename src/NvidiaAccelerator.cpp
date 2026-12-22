@@ -98,9 +98,38 @@ extern "C" void proc_selfname(char *buf, int size);
 namespace {
 constexpr UInt32 kNvFenceMemType = 0x4E46564EU; // 'NVFN'
 
+static bool nvacc_debug_enabled(void) {
+	static int cached = -1;
+	if (cached < 0) {
+		unsigned v = 0;
+		cached = (PE_parse_boot_argn("nvidia-gpu-debug", &v, sizeof(v)) && v == 1u) ? 1 : 0;
+	}
+	return cached == 1;
+}
+
+static bool nvacc_kprintf_enabled(void) {
+	static int cached = -1;
+	if (cached < 0) {
+		unsigned v = 0;
+		cached = (PE_parse_boot_argn("nvidia-gpu-kprintf", &v, sizeof(v)) && v == 1u) ? 1 : 0;
+	}
+	return cached == 1;
+}
+
 #define NVACC_LOG(fmt, ...) do { \
-	kprintf(fmt, ##__VA_ARGS__); \
+	if (nvacc_debug_enabled()) { \
+		IOLog(fmt, ##__VA_ARGS__); \
+		if (nvacc_kprintf_enabled()) { \
+			kprintf(fmt, ##__VA_ARGS__); \
+		} \
+	} \
+} while (0)
+
+#define NVACC_INFO(fmt, ...) do { \
 	IOLog(fmt, ##__VA_ARGS__); \
+	if (nvacc_kprintf_enabled()) { \
+		kprintf(fmt, ##__VA_ARGS__); \
+	} \
 } while (0)
 
 struct UserImportCtx {
@@ -211,10 +240,18 @@ bool AGXAccelerator::start(IOService *provider) {
 	setProperty("IOAcceleratorFamily", "Metal3");
 	setProperty("UniXNU-GPU-Stack", "NativeMetal-NAK-BareMetal");
 	setProperty("NativeSandboxGrantProcess",
-	            "WindowServer,loginwindow,Dock,Finder,SystemUIServer,ControlCenter,WallpaperAgent,"
-	            "NotificationCen,Spotlight,Safari,com.apple.WebKi,talagentd,replayd,iconservicesage,"
-	            "ViewBridgeAuxil,TextInputMenuAg,SystemSettings,CursorUIViewSer,universalaccess,"
-	            "MenuBarAgent,coreservicesd,lsd");
+	            "WindowServer,loginwindow,Dock,com.apple.dock.extra,Finder,SystemUIServer,"
+	            "ControlCenter,MenuBarAgent,WallpaperAgent,WallpaperAerialsExtension,"
+	            "WallpaperImageExtension,WallpaperVideoExtension,WallpaperTahoeExtension,"
+	            "WallpaperMacintoshExtension,WallpaperSequoiaExtension,WallpaperSonomaExtension,"
+	            "WallpaperDynamicExtension,wallpaperexportd,LegacyScreenSaver,"
+	            "iconservicesagent,iconservicesd,NotificationCenter,Spotlight,Safari,"
+	            "com.apple.WebKit.GPU,com.apple.WebKit.WebContent,talagentd,replayd,"
+	            "ViewBridgeAuxiliary,TextInputMenuAgent,SystemSettings,System Settings,"
+	            "CursorUIViewService,universalaccessd,WidgetRenderer,PosterBoard,ChronoCore,"
+	            "UIKitSystem,QuickLookUIService,QuickLookThumbnailing,QuickLookSatellite,"
+	            "Preview,Photos,Weather,Terminal,Console,Activity Monitor,"
+	            "VTDecoderXPCService,mediaanalysisd,photoanalysisd,coreservicesd,lsd,screencapture");
 	registerService();
 	return true;
 }
@@ -416,7 +453,7 @@ IOReturn AGXDeviceUserClient::externalMethod(
 					req.message[i] = ' ';
 				}
 			}
-			NVACC_LOG("NvidiaMetal[cid=%u]: %s\n", clientId_, req.message);
+			NVACC_INFO("NvidiaMetal[cid=%u]: %s\n", clientId_, req.message);
 			owner_->maybeRunTimeoutDiag(clientId_, req.message);
 		}
 		args->structureOutputSize = 0U;

@@ -378,6 +378,7 @@ int NvidiaMemoryManager::mapBo(
 	attrs.readOnly = (mapFlags & NNV_MEM_FLAG_READ_ONLY) != 0U;
 	attrs.priv     = (mapFlags & NNV_MEM_FLAG_PRIVILEGED) != 0U;
 	attrs.vol      = ((bo->memFlags | mapFlags) & NNV_MEM_FLAG_VOLATILE) != 0U;
+	attrs.kind     = static_cast<uint8_t>((mapFlags >> NNV_MEM_FLAG_PTE_KIND_SHIFT) & NNV_MEM_FLAG_PTE_KIND_MASK);
 
 	int rc = NNV_OK;
 	if (ops_.getPhysPages4K && bo->backingObj && bo->nonContig && pgSz == NNV_PAGE_SIZE_4K) {

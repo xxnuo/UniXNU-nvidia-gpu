@@ -67,6 +67,11 @@ enum NativeNvidiaStatus {
 #define NNV_MEM_FLAG_VOLATILE     (1U << 3)
 #define NNV_MEM_FLAG_PRIVILEGED   (1U << 4)
 #define NNV_MEM_FLAG_USER_VISIBLE (1U << 5)
+#define NNV_MEM_FLAG_PTE_KIND_SHIFT 8U
+#define NNV_MEM_FLAG_PTE_KIND_MASK  0xFFU
+#define NNV_MEM_FLAG_PTE_KIND(k)    (((uint32_t)(k) & NNV_MEM_FLAG_PTE_KIND_MASK) << NNV_MEM_FLAG_PTE_KIND_SHIFT)
+#define NNV_PTE_KIND_PITCH          0x00U
+#define NNV_PTE_KIND_GENERIC_MEMORY 0x06U
 
 // Page size selectors matching Ampere/Blackwell GMMU.
 #define NNV_PAGE_SIZE_4K          4096U
