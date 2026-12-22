@@ -66,6 +66,7 @@ struct GmmuFaultInfo {
 	uint32_t engineId;
 	uint32_t faultType;
 	uint32_t clientId;
+	uint32_t clientType;
 	uint32_t accessType;
 	uint32_t gpcId;
 	bool valid;

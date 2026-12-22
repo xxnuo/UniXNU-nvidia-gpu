@@ -38,7 +38,51 @@ bool NvidiaMemoryManager::init(const NvidiaBoBackingOps &ops, NvidiaGmmu *gmmu) 
 	fencePageBackingObj_   = backingObj;
 	fencePage_->magic      = NATIVE_NV_FENCE_MAGIC;
 	fencePage_->abiVersion = NATIVE_NV_ABI_VERSION;
+	nvCleanInvalidateRange(fencePage_, sizeof(NativeNvidiaFencePage));
+
+	uint64_t guardPhys = 0ULL;
+	void *guardCpu = nullptr;
+	void *guardBackingObj = nullptr;
+	bool guardOk = ops_.allocBoEx
+		? ops_.allocBoEx(ops_.ctx, NNV_PAGE_SIZE_4K, NNV_PAGE_SIZE_4K, &guardPhys, &guardCpu, &guardBackingObj)
+		: ops_.allocBo(ops_.ctx, NNV_PAGE_SIZE_4K, NNV_PAGE_SIZE_4K, &guardPhys, &guardCpu);
+	if (!guardOk || !guardCpu) {
+		ops_.freeBo(ops_.ctx, fencePagePhys_, fencePage_, sizeof(NativeNvidiaFencePage));
+		fencePage_           = nullptr;
+		fencePagePhys_       = 0ULL;
+		fencePageBackingObj_ = nullptr;
+		return false;
+	}
+	memset(guardCpu, 0, NNV_PAGE_SIZE_4K);
+	nvCleanInvalidateRange(guardCpu, NNV_PAGE_SIZE_4K);
+	guardPageCpu_        = guardCpu;
+	guardPagePhys_       = guardPhys;
+	guardPageBackingObj_ = guardBackingObj;
 	return true;
+}
+
+int NvidiaMemoryManager::mapTrailingGuardPages(uint64_t endVa, uint64_t guardBytes) {
+	if (guardBytes == 0ULL || guardPagePhys_ == 0ULL) {
+		return NNV_OK;
+	}
+	if (!gmmu_ || (guardBytes & (NNV_PAGE_SIZE_4K - 1ULL)) != 0ULL) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	GmmuMapAttrs guardAttrs{};
+	guardAttrs.coherent = true;
+	guardAttrs.readOnly = true;
+	guardAttrs.priv     = false;
+	guardAttrs.vol      = false;
+	for (uint64_t off = 0ULL; off < guardBytes; off += NNV_PAGE_SIZE_4K) {
+		int rc = gmmu_->mapRange(endVa + off, guardPagePhys_, NNV_PAGE_SIZE_4K, NNV_PAGE_SIZE_4K, guardAttrs);
+		if (rc != NNV_OK) {
+			if (off > 0ULL) {
+				(void)gmmu_->unmapRange(endVa, off);
+			}
+			return rc;
+		}
+	}
+	return NNV_OK;
 }
 
 void NvidiaMemoryManager::shutdown() {
@@ -47,8 +91,8 @@ void NvidiaMemoryManager::shutdown() {
 	}
 	for (auto &m : maps_) {
 		if (m.inUse && gmmu_) {
-			(void)gmmu_->unmapRange(m.gpuVa, m.lengthBytes);
-			m.inUse = false;
+			(void)gmmu_->unmapRange(m.gpuVa, m.lengthBytes + m.guardBytes);
+			m = NvidiaMappingRecord{};
 		}
 	}
 	for (auto &b : bos_) {
@@ -68,6 +112,12 @@ void NvidiaMemoryManager::shutdown() {
 		fencePage_           = nullptr;
 		fencePagePhys_       = 0ULL;
 		fencePageBackingObj_ = nullptr;
+	}
+	if (guardPageCpu_) {
+		ops_.freeBo(ops_.ctx, guardPagePhys_, guardPageCpu_, NNV_PAGE_SIZE_4K);
+		guardPageCpu_        = nullptr;
+		guardPagePhys_       = 0ULL;
+		guardPageBackingObj_ = nullptr;
 	}
 	gmmu_ = nullptr;
 }
@@ -108,9 +158,11 @@ int NvidiaMemoryManager::allocBo(
 		return NNV_ERR_NO_MEMORY;
 	}
 	memset(cpu, 0, static_cast<size_t>(allocSize));
+	nvCleanInvalidateRange(cpu, static_cast<size_t>(allocSize));
 
 	slot->inUse         = true;
 	slot->imported      = false;
+	slot->nonContig     = (ops_.getPhysPages4K != nullptr && backingObj != nullptr && allocSize > 16384ULL);
 	slot->handle        = nextHandle_++;
 	slot->ownerClientId = ownerClientId;
 	slot->mapCount      = 0U;
@@ -163,19 +215,27 @@ int NvidiaMemoryManager::importExternalPages(
 		return NNV_ERR_NO_MEMORY;
 	}
 	uint64_t len = static_cast<uint64_t>(pageCount) * NNV_PAGE_SIZE_4K;
+	uint64_t guardBytes = (guardPagePhys_ != 0ULL) ? NNV_AUTO_VA_GUARD_BYTES : 0ULL;
 	uint64_t va = 0ULL;
-	if (!gmmu_->allocVa(len, NNV_PAGE_SIZE_4K, &va)) {
+	if (!gmmu_->allocVa(len + guardBytes, NNV_PAGE_SIZE_4K, &va)) {
 		return NNV_ERR_NO_MEMORY;
 	}
 	GmmuMapAttrs attrs{};
 	attrs.coherent = true;
-	attrs.vol      = true;
+	attrs.vol      = (memFlags & NNV_MEM_FLAG_VOLATILE) != 0U;
 	attrs.readOnly = (memFlags & NNV_MEM_FLAG_READ_ONLY) != 0U;
 	attrs.priv     = (memFlags & NNV_MEM_FLAG_PRIVILEGED) != 0U;
 
 	int rc = gmmu_->mapPages(va, physPages4K, pageCount, attrs);
 	if (rc != NNV_OK) {
 		return rc;
+	}
+	if (guardBytes > 0ULL) {
+		rc = mapTrailingGuardPages(va + len, guardBytes);
+		if (rc != NNV_OK) {
+			(void)gmmu_->unmapRange(va, len);
+			return rc;
+		}
 	}
 	if (cpuVirt) {
 		nvCleanInvalidateRange(cpuVirt, static_cast<size_t>(len));
@@ -186,7 +246,7 @@ int NvidiaMemoryManager::importExternalPages(
 	bslot->handle        = nextHandle_++;
 	bslot->ownerClientId = ownerClientId;
 	bslot->mapCount      = 1U;
-	bslot->memFlags      = memFlags | NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_VOLATILE;
+	bslot->memFlags      = memFlags | NNV_MEM_FLAG_COHERENT;
 	bslot->physAddr      = physPages4K[0];
 	bslot->cpuVirt       = cpuVirt;
 	bslot->backingObj    = nullptr;
@@ -198,6 +258,7 @@ int NvidiaMemoryManager::importExternalPages(
 	mslot->boHandle    = bslot->handle;
 	mslot->gpuVa       = va;
 	mslot->lengthBytes = len;
+	mslot->guardBytes  = guardBytes;
 
 	*handleOut = bslot->handle;
 	*gpuVaOut  = va;
@@ -227,7 +288,7 @@ int NvidiaMemoryManager::freeBo(uint32_t boHandle, uint32_t ownerClientId, bool 
 				for (auto &m : maps_) {
 					if (m.inUse && m.boHandle == b.handle) {
 						if (gmmu_) {
-							(void)gmmu_->unmapRange(m.gpuVa, m.lengthBytes);
+							(void)gmmu_->unmapRange(m.gpuVa, m.lengthBytes + m.guardBytes);
 						}
 						m = NvidiaMappingRecord{};
 						if (b.mapCount > 0U) b.mapCount--;
@@ -302,9 +363,12 @@ int NvidiaMemoryManager::mapBo(
 	}
 
 	uint64_t va = requestedVa;
+	bool useGuard = (requestedVa == 0ULL) && (guardPagePhys_ != 0ULL) &&
+	                (pgSz == NNV_PAGE_SIZE_4K || pgSz == NNV_PAGE_SIZE_16K_XNU);
+	uint64_t guardBytes = useGuard ? NNV_AUTO_VA_GUARD_BYTES : 0ULL;
 	if (va == 0ULL) {
 		uint64_t align = (pgSz == NNV_PAGE_SIZE_2M) ? NNV_PAGE_SIZE_2M : pgSz;
-		if (!gmmu_->allocVa(len, align, &va)) {
+		if (!gmmu_->allocVa(len + guardBytes, align, &va)) {
 			return NNV_ERR_NO_MEMORY;
 		}
 	}
@@ -313,16 +377,49 @@ int NvidiaMemoryManager::mapBo(
 	attrs.coherent = ((bo->memFlags | mapFlags) & NNV_MEM_FLAG_COHERENT) != 0U || gmmu_->isIoCoherent();
 	attrs.readOnly = (mapFlags & NNV_MEM_FLAG_READ_ONLY) != 0U;
 	attrs.priv     = (mapFlags & NNV_MEM_FLAG_PRIVILEGED) != 0U;
-	attrs.vol      = ((mapFlags & NNV_MEM_FLAG_VOLATILE) != 0U) || attrs.coherent;
+	attrs.vol      = ((bo->memFlags | mapFlags) & NNV_MEM_FLAG_VOLATILE) != 0U;
 
-	int rc = gmmu_->mapRange(va, bo->physAddr + offsetBytes, len, pgSz, attrs);
+	int rc = NNV_OK;
+	if (ops_.getPhysPages4K && bo->backingObj && bo->nonContig && pgSz == NNV_PAGE_SIZE_4K) {
+		constexpr size_t kChunkPages = 256U;
+		uint64_t chunkPages[kChunkPages];
+		uint64_t totalPages = len / NNV_PAGE_SIZE_4K;
+		uint64_t mapped = 0ULL;
+		while (mapped < totalPages && rc == NNV_OK) {
+			size_t batch = static_cast<size_t>(totalPages - mapped);
+			if (batch > kChunkPages) {
+				batch = kChunkPages;
+			}
+			uint64_t chunkOff = mapped * NNV_PAGE_SIZE_4K;
+			uint64_t chunkLen = static_cast<uint64_t>(batch) * NNV_PAGE_SIZE_4K;
+			if (!ops_.getPhysPages4K(ops_.ctx, bo->backingObj, offsetBytes + chunkOff, chunkLen, chunkPages, batch)) {
+				rc = NNV_ERR_NO_MEMORY;
+				break;
+			}
+			rc = gmmu_->mapPages(va + chunkOff, chunkPages, batch, attrs);
+			mapped += static_cast<uint64_t>(batch);
+		}
+		if (rc != NNV_OK && mapped > 0ULL) {
+			(void)gmmu_->unmapRange(va, mapped * NNV_PAGE_SIZE_4K);
+		}
+	} else {
+		rc = gmmu_->mapRange(va, bo->physAddr + offsetBytes, len, pgSz, attrs);
+	}
 	if (rc != NNV_OK) {
 		return rc;
+	}
+	if (guardBytes > 0ULL) {
+		rc = mapTrailingGuardPages(va + len, guardBytes);
+		if (rc != NNV_OK) {
+			(void)gmmu_->unmapRange(va, len);
+			return rc;
+		}
 	}
 	mslot->inUse       = true;
 	mslot->boHandle    = boHandle;
 	mslot->gpuVa       = va;
 	mslot->lengthBytes = len;
+	mslot->guardBytes  = guardBytes;
 	bo->mapCount++;
 
 	*gpuVaOut = va;
@@ -342,7 +439,7 @@ int NvidiaMemoryManager::unmapBo(uint64_t gpuVa, uint64_t lengthBytes, uint32_t 
 					return NNV_ERR_NOT_FOUND;
 				}
 			}
-			int rc = gmmu_->unmapRange(m.gpuVa, m.lengthBytes);
+			int rc = gmmu_->unmapRange(m.gpuVa, m.lengthBytes + m.guardBytes);
 			if (rc != NNV_OK) {
 				return rc;
 			}
@@ -400,7 +497,7 @@ void NvidiaMemoryManager::freeAllForClient(uint32_t ownerClientId) {
 		for (auto &m : maps_) {
 			if (m.inUse && m.boHandle == b.handle) {
 				if (gmmu_) {
-					(void)gmmu_->unmapRange(m.gpuVa, m.lengthBytes);
+					(void)gmmu_->unmapRange(m.gpuVa, m.lengthBytes + m.guardBytes);
 				}
 				m = NvidiaMappingRecord{};
 			}

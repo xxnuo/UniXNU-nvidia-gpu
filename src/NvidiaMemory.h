@@ -12,19 +12,22 @@
 
 namespace unixnu::nv {
 
-constexpr uint32_t NNV_MAX_BOS      = 2048U;
-constexpr uint32_t NNV_MAX_MAPPINGS = 2048U;
+constexpr uint32_t NNV_MAX_BOS      = 4096U;
+constexpr uint32_t NNV_MAX_MAPPINGS = 4096U;
+constexpr uint64_t NNV_AUTO_VA_GUARD_BYTES = 4ULL * NNV_PAGE_SIZE_4K;
 
 struct NvidiaBoBackingOps {
 	void *ctx;
 	bool (*allocBo)(void *ctx, size_t bytes, size_t alignBytes, uint64_t *physOut, void **cpuOut);
 	void (*freeBo)(void *ctx, uint64_t phys, void *cpu, size_t bytes);
 	bool (*allocBoEx)(void *ctx, size_t bytes, size_t alignBytes, uint64_t *physOut, void **cpuOut, void **backingObjOut) = nullptr;
+	bool (*getPhysPages4K)(void *ctx, void *backingObj, uint64_t offsetBytes, uint64_t lengthBytes, uint64_t *outPages4K, size_t maxPages) = nullptr;
 };
 
 struct NvidiaBoRecord {
 	bool inUse = false;
 	bool imported = false;
+	bool nonContig = false;
 	uint32_t handle = 0U;
 	uint32_t ownerClientId = 0U;
 	uint32_t mapCount = 0U;
@@ -42,6 +45,7 @@ struct NvidiaMappingRecord {
 	uint32_t boHandle = 0U;
 	uint64_t gpuVa = 0ULL;
 	uint64_t lengthBytes = 0ULL;
+	uint64_t guardBytes = 0ULL;
 };
 
 class NvidiaMemoryManager {
@@ -79,6 +83,8 @@ public:
 	uint32_t liveMappingCount() const;
 
 private:
+	int mapTrailingGuardPages(uint64_t endVa, uint64_t guardBytes);
+
 	NvidiaBoBackingOps ops_{};
 	NvidiaGmmu *gmmu_ = nullptr;
 	uint32_t nextHandle_ = 1U;
@@ -87,6 +93,9 @@ private:
 	NativeNvidiaFencePage *fencePage_ = nullptr;
 	uint64_t fencePagePhys_ = 0ULL;
 	void *fencePageBackingObj_ = nullptr;
+	void *guardPageCpu_ = nullptr;
+	uint64_t guardPagePhys_ = 0ULL;
+	void *guardPageBackingObj_ = nullptr;
 };
 
 } // namespace unixnu::nv

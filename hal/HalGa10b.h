@@ -10,6 +10,14 @@
 
 namespace unixnu::nv {
 
+constexpr uint32_t GA10B_SMCARB_TIMESTAMP_CTRL = 0x0000cc8cU;
+constexpr uint64_t GA10B_BAR2_VA_START = 0x0000000000010000ULL;
+constexpr uint64_t GA10B_BAR2_VA_END   = 0x0000000020000000ULL;
+constexpr uint64_t GA10B_BAR2_ENG_METHOD_VA_BASE = 0x0000000000100000ULL;
+constexpr uint32_t GA10B_ENG_METHOD_BUF_BYTES    = 16384U;
+constexpr uint64_t GA10B_BAR2_FAULT_BUF_VA       = 0x0000000000300000ULL;
+constexpr uint32_t GA10B_FAULT_BUF_BYTES         = 16384U;
+
 // Verified live Orin DT `gpu@17000000` MMIO ranges (`tegra234-soc-overlay.dtsi:363-387`).
 constexpr uint64_t GA10B_BAR0_PHYS       = 0x17000000ULL;
 constexpr uint64_t GA10B_BAR0_SIZE       = 0x01000000ULL;
@@ -63,7 +71,15 @@ constexpr uint32_t GA10B_FB_MMU_FAULT_INST_LO       = 0x00100e54U;
 constexpr uint32_t GA10B_FB_MMU_FAULT_INST_HI       = 0x00100e58U;
 constexpr uint32_t GA10B_FB_MMU_FAULT_INFO          = 0x00100e5cU;
 constexpr uint32_t GA10B_FB_MMU_FAULT_STATUS        = 0x00100e60U;
+constexpr uint32_t GA10B_FLUSH_FB_FLUSH               = 0x00070000U;
+constexpr uint32_t GA10B_FLUSH_L2_SYSTEM_INVALIDATE = 0x00070004U;
+constexpr uint32_t GA10B_FLUSH_L2_CLEAN_COMPTAGS    = 0x0007000cU;
+constexpr uint32_t GA10B_FLUSH_L2_FLUSH_DIRTY       = 0x00070010U;
 constexpr uint32_t GA10B_FB_MMU_NUM_ACTIVE_LTCS     = 0x00100ec0U;
+constexpr uint32_t GA10B_FB_MMU_CBC_BASE            = 0x00100ec4U;
+constexpr uint32_t GA10B_FB_MMU_CBC_TOP             = 0x00100ec8U;
+constexpr uint32_t GA10B_FB_MMU_CBC_MAX             = 0x00100eccU;
+constexpr uint32_t GA10B_FB_MMU_CBC_MAX_SAFE        = 0x80000000U;
 constexpr uint32_t GA10B_CE_LCE_INTR_EN(uint32_t i)          { return 0x0010440cU + i * 128U; }
 constexpr uint32_t GA10B_CE_INTR_STATUS(uint32_t i)          { return 0x00104410U + i * 128U; }
 constexpr uint32_t GA10B_CE_LCE_INTR_NOTIFY_CTRL(uint32_t i) { return 0x00104424U + i * 128U; }
@@ -95,13 +111,27 @@ constexpr uint32_t GA10B_PRI_SYS_PRIV_ERROR_ADR       = 0x00122120U;
 constexpr uint32_t GA10B_PRI_SYS_PRIV_ERROR_WRDAT     = 0x00122124U;
 constexpr uint32_t GA10B_PRI_SYS_PRIV_ERROR_INFO      = 0x00122128U;
 constexpr uint32_t GA10B_PRI_SYS_PRIV_ERROR_CODE      = 0x0012212cU;
+constexpr uint32_t GA10B_LTC0_LTS0_CBC_CTRL1        = 0x0014046cU;
+constexpr uint32_t GA10B_LTC_STRIDE                 = 0x00002000U;
+constexpr uint32_t GA10B_LTS_STRIDE                 = 0x00000200U;
 constexpr uint32_t GA10B_LTC_CBC_CTRL1              = 0x0017e26cU;
+constexpr uint32_t GA10B_LTC_CBC_CTRL2              = 0x0017e270U;
+constexpr uint32_t GA10B_LTC_CBC_CTRL3              = 0x0017e274U;
+constexpr uint32_t GA10B_LTC_CBC_BASE               = 0x0017e278U;
+constexpr uint32_t GA10B_LTC_CBC_PARAM2             = 0x0017e3f4U;
+constexpr uint32_t GA10B_LTC_TSTG_SET_MGMT_2        = 0x0017e2b0U;
+constexpr uint32_t GA10B_LTC_TSTG_SET_MGMT_2_L2_BYPASS = 0x10000000U;
 constexpr uint32_t GA10B_GR_FECS_BASE               = 0x00409000U;
 constexpr uint32_t GA10B_GR_GPCCS_BASE              = 0x0041a000U;
 constexpr uint32_t GA10B_GR_GPCS_GPCCS_ENGINE_RESET_CTL = 0x0041a610U;
 constexpr uint32_t GA10B_GR_GPC0_GPCCS_ENGINE_RESET_CTL = 0x00502610U;
 
+constexpr uint32_t GA10B_LTC_TSTG_SET_MGMT_1        = 0x0017e39cU;
 constexpr uint32_t GA10B_LTC_TSTG_SET_MGMT_3        = 0x0017e2b4U;
+constexpr uint32_t GA10B_LTC_DSTG_ZBC_INDEX         = 0x0017e338U;
+constexpr uint32_t GA10B_LTC_DSTG_ZBC_COLOR(uint32_t i) { return 0x0017e33cU + i * 4U; }
+constexpr uint32_t GA10B_GR_ROPS_CROP_ZBC_INDEX     = 0x0041bcb4U;
+constexpr uint32_t GA10B_GR_ROPS_CROP_ZBC_COLOR(uint32_t i) { return 0x0041bcecU + i * 4U; }
 
 // GR0 / FECS / GPCCS / SCC / SWDX / CWD / GPC0 registers (`hw_gr_ga10b.h`, `hw_proj_ga10b.h`).
 constexpr uint32_t GA10B_GR_DEBUG_0                 = 0x00400080U;
@@ -185,10 +215,24 @@ constexpr uint32_t GA10B_GR_GPCS_GCC_PAGEPOOL       = 0x00419008U;
 constexpr uint32_t GA10B_GR_GPCS_GCC_RM_RTV_CB_BASE = 0x00419034U;
 constexpr uint32_t GA10B_GR_GPCS_TPCS_PE_VAF        = 0x0041980cU;
 constexpr uint32_t GA10B_GR_GPCS_TPCS_PE_PIN_CB_GLOBAL_BASE = 0x00419848U;
+constexpr uint32_t GA10B_GR_GPC0_TPC0_SM_DISP_CTRL  = 0x005043a4U;
+constexpr uint32_t GA10B_GR_GPC0_TPC0_SM_L1TAG_CTRL = 0x005043f0U;
+constexpr uint32_t GA10B_GR_GPC0_TPC0_SM0_HWW_WARP_ESR_REPORT_MASK = 0x00504728U;
+constexpr uint32_t GA10B_GR_GPCS_SETUP_DEBUG        = 0x00418800U;
+constexpr uint32_t GA10B_GR_GPCS_ZCULL_SM_IN_GPC_NUMBER_MAP(uint32_t i) { return 0x00418980U + i * 4U; }
+constexpr uint32_t GA10B_GR_GPCS_TPCS_TEX_LOD_DBG   = 0x00419a04U;
 constexpr uint32_t GA10B_GR_GPCS_TPCS_SM_DISP_CTRL  = 0x00419ba4U;
+constexpr uint32_t GA10B_GR_GPCS_TPCS_SM_L1TAG_CTRL = 0x00419bf0U;
+constexpr uint32_t GA10B_GR_GPCS_TPCS_SMS_HWW_WARP_ESR_REPORT_MASK = 0x00419ea8U;
+constexpr uint32_t GA10B_GR_GPCS_PPCS_WWDX_SM_NUM_RCP = 0x0041bfd4U;
+constexpr uint32_t GA10B_GR_GPC0_ZCULL_FS           = 0x00500910U;
+constexpr uint32_t GA10B_GR_GPC0_ZCULL_RAM_ADDR     = 0x00500914U;
+constexpr uint32_t GA10B_GR_GPC0_ZCULL_SM_NUM_RCP   = 0x00500918U;
 constexpr uint32_t GA10B_GR_GPCS_TPCS_SM_TEXIO_CTRL = 0x00419bd8U;
 constexpr uint32_t GA10B_GR_GPCS_TPCS_MPC_PIX_DEBUG = 0x00419c04U;
 constexpr uint32_t GA10B_GR_GPCS_TPCS_MPC_VTG_CB_GLOBAL_BASE = 0x00419c2cU;
+constexpr uint32_t GA10B_GR_GPCS_TPCS_TEX_RM_CB_0   = 0x00419e00U;
+constexpr uint32_t GA10B_GR_GPCS_TPCS_TEX_RM_CB_1   = 0x00419e04U;
 constexpr uint32_t GA10B_GR_GPCS_TPCS_TPCCS_TPC_EXCEPTION_EN = 0x00419d0cU;
 constexpr uint32_t GA10B_GR_GPCS_TPCS_SMS_HWW_GLOBAL_ESR = 0x00419eb4U;
 constexpr uint32_t GA10B_GR_GPCCS_CPUCTL_ALIAS      = 0x0041a130U;
@@ -305,7 +349,12 @@ constexpr uint32_t GA10B_RUNLIST_SUBMIT_BASE_LO     = 0x00000080U;
 constexpr uint32_t GA10B_RUNLIST_SUBMIT_BASE_HI     = 0x00000084U;
 constexpr uint32_t GA10B_RUNLIST_SUBMIT             = 0x00000088U;
 constexpr uint32_t GA10B_RUNLIST_SUBMIT_INFO        = 0x0000008cU;
+constexpr uint32_t GA10B_RUNLIST_SUBMIT_INFO_PENDING = 0x00008000U;
 constexpr uint32_t GA10B_RUNLIST_SCHED_DISABLE      = 0x00000094U;
+constexpr uint32_t GA10B_RUNLIST_PREEMPT            = 0x00000098U;
+constexpr uint32_t GA10B_RUNLIST_PREEMPT_PENDING_MASK = 0x00300000U;
+constexpr uint32_t GA10B_RUNLIST_PREEMPT_TYPE_RUNLIST = 0x00000000U;
+constexpr uint32_t GA10B_RUNLIST_PREEMPT_TYPE_TSG     = 0x01000000U;
 constexpr uint32_t GA10B_RUNLIST_INTR_0             = 0x00000100U;
 constexpr uint32_t GA10B_RUNLIST_INTR_0_EN_SET_TREE(uint32_t i) { return 0x00000120U + i * 8U; }
 constexpr uint32_t GA10B_RUNLIST_ENGINE_STATUS0(uint32_t i) { return 0x00000200U + i * 64U; }
@@ -327,6 +376,9 @@ constexpr uint32_t GA10B_PBDMA_STATUS_SCHED         = 0x0000015cU;
 constexpr uint32_t GA10B_CHRAM_CHANNEL(uint32_t i)  { return i * 4U; }
 constexpr uint32_t GA10B_CHRAM_UPDATE_ENABLE        = 0x00000002U;
 constexpr uint32_t GA10B_CHRAM_UPDATE_DISABLE       = 0x00000003U;
+constexpr uint32_t GA10B_CHRAM_UPDATE_FORCE_CTX_RELOAD = 0x00000200U;
+constexpr uint32_t GA10B_CHRAM_CTX_RELOAD           = (1U << 9U);
+constexpr uint32_t GA10B_CHRAM_ACTIVE_MASK          = (1U << 3U) | (1U << 6U) | (1U << 7U) | (1U << 10U) | (1U << 11U);
 constexpr uint32_t GA10B_CHRAM_UPDATE_CLEAR         = 0xFFFFFFFFU;
 
 // Device type enums (`nvgpu/device.h`).
@@ -692,9 +744,11 @@ struct Ga10bNonSafetyLsfItem {
 // Tegra234 BPMP power-domain, reset, and clock IDs (`TegraBpmp.h`).
 constexpr uint32_t GA10B_BPMP_PD_GPU                = 0x23U;
 constexpr uint32_t GA10B_BPMP_RESET_GPU             = 0x13U;
+constexpr uint32_t GA10B_BPMP_CLK_FUSE              = 0x28U;
 constexpr uint32_t GA10B_BPMP_CLK_GPU_SYS           = 0x130U;
 constexpr uint32_t GA10B_BPMP_CLK_GPU_GPC0          = 0x29U;
 constexpr uint32_t GA10B_BPMP_CLK_GPU_GPC1          = 0xecU;
+constexpr int64_t  GA10B_BPMP_DEFAULT_CLK_HZ        = 1300500000LL;
 
 // ACR generic header & RISC-V descriptor wrapper (`nvgpu_acr_interface_v2.h`).
 constexpr uint32_t GA10B_WPR_HDR_ID_ACR_DESC        = 5U;
@@ -729,11 +783,13 @@ struct Ga10bRmRiscvAcrDescWrapper {
 static_assert(sizeof(Ga10bRmRiscvAcrDescWrapper) == 176, "RM_RISCV_ACR_DESC_WRAPPER must be 176 bytes");
 
 struct Ga10bBpmpOps {
-	void *ctx;
-	int (*pgSetState)(void *ctx, uint32_t pdId, uint32_t state);
-	int (*resetAssert)(void *ctx, uint32_t resetId);
-	int (*resetDeassert)(void *ctx, uint32_t resetId);
-	int (*clkEnable)(void *ctx, uint32_t clkId);
+	void *ctx = nullptr;
+	int (*pgSetState)(void *ctx, uint32_t pdId, uint32_t state) = nullptr;
+	int (*resetAssert)(void *ctx, uint32_t resetId) = nullptr;
+	int (*resetDeassert)(void *ctx, uint32_t resetId) = nullptr;
+	int (*clkEnable)(void *ctx, uint32_t clkId) = nullptr;
+	int (*clkSetRate)(void *ctx, uint32_t clkId, int64_t rateHz, int64_t *actualHz) = nullptr;
+	int (*clkGetRate)(void *ctx, uint32_t clkId, int64_t *rateHz) = nullptr;
 };
 
 // Golden ctxsw firmware image metadata descriptors (populated from NET{A,B,C,D}).
@@ -807,8 +863,30 @@ public:
 		uint64_t patchCtxVa,
 		uint64_t privAccessMapVa);
 
+	// Set main GR image zcull mode to no_ctxsw right before GOLDEN_IMAGE_SAVE (`ctx.c:656-664`).
+	static void initMainGrCtxHeaderPreSave(uint32_t *mainImgW);
+
+	// Patch main GR image header control fields without overwriting FECS magic/layout words (`ctx.c:426-477`).
+	static void initMainGrCtxHeaderFields(
+		uint32_t *mainImgW,
+		uint64_t patchCtxVa,
+		uint64_t privAccessMapVa,
+		uint32_t patchCount = 0U);
+
 	// Point RAMIN engine_wfi_ptr (`raminW[132..133]`) at a virtual ctx_header GPU VA.
 	static void setRaminGrPtr(uint32_t *raminW, uint64_t ctxHeaderVa);
+
+	// Point RAMIN eng_method_buffer_addr (`raminW[136..137]`) at a BAR2 GPU VA (`ramin_gv11b_fusa.c:122-132`).
+	static void setRaminEngMethodBuffer(uint32_t *raminW, uint64_t engMethodBufGpuVa);
+
+	// Bind BAR2 VM instance block to GA10B_BUS_BAR2_BLOCK and wait for idle (`bus_gp10b_fusa.c:15-48`).
+	int bindBar2Block(const NvidiaMmioOps &mmio, uint64_t bar2InstBlkPhys) const;
+
+	// Program pre-ACR non-GR SLCG/BLCG `.prod` tables (`ga10b_gating_reglist.c`) and smcarb timestamp ctrl.
+	int loadEarlyClockGatingProd(
+		const NvidiaMmioOps &mmio,
+		const Ga10bTopDevice *devs,
+		size_t devCount) const;
 
 	// Program FB NISO flush and MMU debug WR/RD buffers (`fb_gm20b_fusa.c:23-53`, `fb_ga10b_fusa.c:149`).
 	int initFbHw(
@@ -876,6 +954,31 @@ public:
 		uint64_t semValue,
 		uint32_t *wordsOut);
 
+	// Encode NVC797 pitch-linear CLEAR_SURFACE + 64-bit semaphore release for Stage 2B CROP check.
+	static int build3dClearAndSem64Pushbuf(
+		uint32_t *outWords,
+		size_t maxWords,
+		uint64_t rtVa,
+		uint32_t pitchBytes,
+		uint32_t width,
+		uint32_t height,
+		const uint32_t clearRgbaBits[4],
+		uint64_t semVa,
+		uint64_t semValue,
+		uint32_t *wordsOut);
+
+	// Flush FB hub (`flush_fb_flush_r`) and L2 cache (`gv11b_mm_l2_flush` + `gk20a_mm_l2_flush`).
+	int flushFb(const NvidiaMmioOps &mmio) const;
+	int flushL2(const NvidiaMmioOps &mmio, bool invalidate) const;
+
+	// Configure GA10B CBC backing store and clear comptags (`fb_ga10b.c:20-85`, `cbc_gp10b.c:115-185`).
+	int configureCbc(
+		const NvidiaMmioOps &mmio,
+		uint64_t cbcStorePhys64K,
+		uint32_t cbcStoreBytes,
+		uint32_t maxComptagLines,
+		uint32_t *cbcMaxReadbackOut = nullptr) const;
+
 	// Build exact non-safety LSF WPR blob (`acr_blob_construct.c`: lsf_wpr_header + lsf_lsb_header_v1 + bl_dmem_desc).
 	static int buildNonSafetyLsfWprBlob(
 		uint64_t wprBase,
@@ -934,6 +1037,14 @@ public:
 		uint32_t chramBar0Offset,
 		uint32_t chid,
 		bool enable) const;
+
+	// Disable, preempt TSG/runlist, drain stalled PBDMA intrs, and clear CHRAM (`channel_ga10b_fusa.c:83-131`).
+	int teardownChannelHw(
+		const NvidiaMmioOps &mmio,
+		uint32_t rlPriBase,
+		uint32_t chramBar0Offset,
+		uint32_t chid,
+		bool *hadCtxReloadOut = nullptr) const;
 
 	// Pack LSF WPR header wrappers + aligned image/signature payloads into non-WPR sysmem.
 	static int buildLsfWprBlob(

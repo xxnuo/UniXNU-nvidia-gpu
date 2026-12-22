@@ -28,6 +28,7 @@ public:
 	NvidiaGmmu &gmmu() { return gmmu_; }
 	const NvidiaHal *hal() const { return hal_; }
 	void invalidateTlbIfDirty();
+	void flushGpuL2(bool invalidate);
 	bool isAttached() const { return attached_; }
 	const char *lastFailStep() const { return lastFailStep_; }
 	int lastFailRc() const { return lastFailRc_; }
@@ -76,9 +77,15 @@ public:
 	void lock() const;
 	void unlock() const;
 	bool takeDebugLogSlot();
+	using TimeoutDiagHookFn = void (*)(void *ctx, uint32_t clientId);
+	void setTimeoutDiagHook(TimeoutDiagHookFn fn, void *ctx);
+	void maybeRunTimeoutDiag(uint32_t clientId, const char *msg);
 private:
 	unixnu::nv::NvidiaAcceleratorCore *externalCore_ = nullptr;
 	IOLock *ioLock_ = nullptr;
+	TimeoutDiagHookFn timeoutDiagFn_ = nullptr;
+	void *timeoutDiagCtx_ = nullptr;
+	uint32_t timeoutDiagCount_ = 0U;
 	uint32_t nextClientId_ = 1U;
 	uint32_t foreignOpenLogCount_ = 0U;
 	uint32_t debugLogCount_ = 0U;

@@ -88,21 +88,33 @@ int HalGa10b::powerAndReset(const NvidiaMmioOps &mmio) {
 				return NNV_ERR_HW_FAULT;
 			}
 		}
-		// Match `linux-nvgpu` `ga10b_tegra_unrailgate`: unrailgate PD 0x23, enable clocks
-		// (`sysclk`, `gpc0clk`, `gpc1clk`), then release reset 0x13 without asserting it first.
+		// Match `linux-nvgpu` `ga10b_tegra_unrailgate` & `platform_ga10b_tegra.c:66-72,314-316`:
+		// unrailgate PD 0x23, enable clocks (`fuse`, `sysclk`, `gpc0clk`, `gpc1clk`),
+		// and lock GPU clock rates to matched frequency.
 		if (bpmp_.clkEnable) {
-			const uint32_t clks[3] = {
+			const uint32_t clks[4] = {
+				GA10B_BPMP_CLK_FUSE,
 				GA10B_BPMP_CLK_GPU_SYS,
 				GA10B_BPMP_CLK_GPU_GPC0,
 				GA10B_BPMP_CLK_GPU_GPC1,
 			};
-			const char *names[3] = {"clk_sys", "clk_gpc0", "clk_gpc1"};
-			for (size_t i = 0U; i < 3U; ++i) {
+			const char *names[4] = {"clk_fuse", "clk_sys", "clk_gpc0", "clk_gpc1"};
+			for (size_t i = 0U; i < 4U; ++i) {
 				int prc = bpmp_.clkEnable(bpmp_.ctx, clks[i]);
 				if (prc != 0) {
 					recordStep(names[i], prc, clks[i]);
 					return NNV_ERR_HW_FAULT;
 				}
+			}
+		}
+		if (bpmp_.clkSetRate) {
+			const uint32_t rateClks[3] = {
+				GA10B_BPMP_CLK_GPU_SYS,
+				GA10B_BPMP_CLK_GPU_GPC0,
+				GA10B_BPMP_CLK_GPU_GPC1,
+			};
+			for (size_t i = 0U; i < 3U; ++i) {
+				(void)bpmp_.clkSetRate(bpmp_.ctx, rateClks[i], GA10B_BPMP_DEFAULT_CLK_HZ, nullptr);
 			}
 		}
 		if (mmio.delayUs) {
@@ -262,6 +274,20 @@ int HalGa10b::enableEngines(
 		}
 		mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_GPCCS_ENGINE_RESET_CTL, 1U);
 		(void)mmio.read32(mmio.ctx, 0U, GA10B_GR_GPCS_GPCCS_ENGINE_RESET_CTL);
+		if (mmio.delayUs) {
+			mmio.delayUs(mmio.ctx, 20U);
+		}
+		for (uint32_t g = 0U; g < caps_.numGpc; ++g) {
+			uint32_t gpcRstReg = GA10B_GR_GPC0_GPCCS_ENGINE_RESET_CTL + g * GA10B_GR_GPC_STRIDE;
+			for (uint32_t retry = 0U; retry < 10U; ++retry) {
+				if ((mmio.read32(mmio.ctx, 0U, gpcRstReg) & 0x1U) == 1U) {
+					break;
+				}
+				if (mmio.delayUs) {
+					mmio.delayUs(mmio.ctx, 10U);
+				}
+			}
+		}
 
 		cur = mmio.read32(mmio.ctx, 0U, GA10B_MC_DEVICE_ENABLE(0U));
 		uint32_t en = cur | grMask;
@@ -370,7 +396,21 @@ int HalGa10b::submitRunlist(
 	if (!mmio.write32 || (runlistPhys & 0x3FFULL) != 0ULL || numEntries == 0U) {
 		return NNV_ERR_INVALID_ARG;
 	}
-	// Exact `hw_runlist_ga10b.h:122-129` + `runlist_fifo_ga10b_fusa.c:39-52`:
+	if (mmio.read32) {
+		bool ready = false;
+		for (uint32_t i = 0U; i < 2000U; ++i) {
+			if ((mmio.read32(mmio.ctx, 0U, runlistPriBase + GA10B_RUNLIST_SUBMIT_INFO) &
+			     GA10B_RUNLIST_SUBMIT_INFO_PENDING) == 0U) {
+				ready = true;
+				break;
+			}
+			if (mmio.delayUs) mmio.delayUs(mmio.ctx, 2U);
+		}
+		if (!ready) {
+			return NNV_ERR_TIMEOUT;
+		}
+	}
+	// Exact `hw_runlist_ga10b.h:122-134` + `runlist_fifo_ga10b_fusa.c:39-76`:
 	// align shift = 10, target bits [1:0] = sys_mem_coherent(2) / noncoherent(3), hi[7:0].
 	uint32_t target = isIoCoherent() ? 0x2U : 0x3U;
 	uint32_t lo = ((static_cast<uint32_t>(runlistPhys >> 10U) & 0x3FFFFFU) << 10U) | target;
@@ -379,6 +419,20 @@ int HalGa10b::submitRunlist(
 	mmio.write32(mmio.ctx, 0U, runlistPriBase + GA10B_RUNLIST_SUBMIT_BASE_HI, hi);
 	// Submit count in [15:0] (HW runlist submission).
 	mmio.write32(mmio.ctx, 0U, runlistPriBase + GA10B_RUNLIST_SUBMIT, numEntries & 0xFFFFU);
+	if (mmio.read32) {
+		bool done = false;
+		for (uint32_t i = 0U; i < 2000U; ++i) {
+			if ((mmio.read32(mmio.ctx, 0U, runlistPriBase + GA10B_RUNLIST_SUBMIT_INFO) &
+			     GA10B_RUNLIST_SUBMIT_INFO_PENDING) == 0U) {
+				done = true;
+				break;
+			}
+			if (mmio.delayUs) mmio.delayUs(mmio.ctx, 2U);
+		}
+		if (!done) {
+			return NNV_ERR_TIMEOUT;
+		}
+	}
 	return NNV_OK;
 }
 
@@ -474,6 +528,138 @@ int HalGa10b::configureFbAtomicMode(const NvidiaMmioOps &mmio) const {
 			mmio.write32(mmio.ctx, 0U, GA10B_FB_HSHUB_NUM_ACTIVE_LTCS(i), fbhub);
 		}
 	}
+
+	// Match `ga10b_ltc_init_fs_state` (`ltc_ga10b_fusa.c:41-57`): disable Post-L2 Compression.
+	uint32_t mgmt1 = mmio.read32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_1);
+	mgmt1 &= ~((1U << 7U) | (1U << 29U));
+	mmio.write32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_1, mgmt1);
+
+	// Match `NVGPU_ERRATA_200601972` (`ltc_ga10b_fusa.c:60-73`, `hal_ga10b.c:2047`):
+	// run post-ACR (`nvgpu_init.c:1150-1158`) to set disallow_clean_ce_imm | disallow_clean_fclr_imm.
+	uint32_t mgmt3 = mmio.read32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_3);
+	mgmt3 |= (1U << 23U) | (1U << 21U);
+	mmio.write32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_3, mgmt3);
+
+	// Match `nvgpu_ltc_set_enabled(g, true)` (`ltc_gm20b.c:94-108`): ensure L2 bypass is cleared.
+	uint32_t mgmt2 = mmio.read32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_2);
+	mmio.write32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_2, mgmt2 & ~GA10B_LTC_TSTG_SET_MGMT_2_L2_BYPASS);
+
+	// Match post-ACR LTC clock-gating `.prod` tables (`nvgpu_init.c:1174`, `ga10b_gating_reglist.c:103-107,281-287`).
+	mmio.write32(mmio.ctx, 0U, 0x0017e050U, 0x00000000U);
+	mmio.write32(mmio.ctx, 0U, 0x0017e35cU, 0x00000000U);
+	mmio.write32(mmio.ctx, 0U, 0x0017e030U, 0x00000044U);
+	mmio.write32(mmio.ctx, 0U, 0x0017e040U, 0x00000044U);
+	mmio.write32(mmio.ctx, 0U, 0x0017e3e0U, 0x00000044U);
+	mmio.write32(mmio.ctx, 0U, 0x0017e3c8U, 0x00000044U);
+	return NNV_OK;
+}
+
+int HalGa10b::flushFb(const NvidiaMmioOps &mmio) const {
+	if (!mmio.read32 || !mmio.write32) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	mmio.write32(mmio.ctx, 0U, GA10B_FLUSH_FB_FLUSH, 1U);
+	for (uint32_t i = 0U; i < 2000U; ++i) {
+		if ((mmio.read32(mmio.ctx, 0U, GA10B_FLUSH_FB_FLUSH) & 0x3U) == 0U) {
+			return NNV_OK;
+		}
+		if (mmio.delayUs) mmio.delayUs(mmio.ctx, 5U);
+	}
+	return NNV_ERR_TIMEOUT;
+}
+
+int HalGa10b::flushL2(const NvidiaMmioOps &mmio, bool invalidate) const {
+	if (!mmio.read32 || !mmio.write32) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	int rc = flushFb(mmio);
+	if (rc != NNV_OK) {
+		return rc;
+	}
+	mmio.write32(mmio.ctx, 0U, GA10B_FLUSH_L2_FLUSH_DIRTY, 1U);
+	bool cleanDone = false;
+	for (uint32_t i = 0U; i < 4000U; ++i) {
+		if ((mmio.read32(mmio.ctx, 0U, GA10B_FLUSH_L2_FLUSH_DIRTY) & 0x3U) == 0U) {
+			cleanDone = true;
+			break;
+		}
+		if (mmio.delayUs) mmio.delayUs(mmio.ctx, 5U);
+	}
+	if (!cleanDone) {
+		return NNV_ERR_TIMEOUT;
+	}
+	if (invalidate) {
+		mmio.write32(mmio.ctx, 0U, GA10B_FLUSH_L2_SYSTEM_INVALIDATE, 1U);
+		bool invDone = false;
+		for (uint32_t i = 0U; i < 4000U; ++i) {
+			if ((mmio.read32(mmio.ctx, 0U, GA10B_FLUSH_L2_SYSTEM_INVALIDATE) & 0x3U) == 0U) {
+				invDone = true;
+				break;
+			}
+			if (mmio.delayUs) mmio.delayUs(mmio.ctx, 5U);
+		}
+		if (!invDone) {
+			return NNV_ERR_TIMEOUT;
+		}
+	}
+	return flushFb(mmio);
+}
+
+int HalGa10b::configureCbc(
+	const NvidiaMmioOps &mmio,
+	uint64_t cbcStorePhys64K,
+	uint32_t cbcStoreBytes,
+	uint32_t maxComptagLines,
+	uint32_t *cbcMaxReadbackOut) const {
+	if (!mmio.read32 || !mmio.write32 ||
+	    cbcStorePhys64K == 0ULL || (cbcStorePhys64K & 0xFFFFULL) != 0ULL ||
+	    cbcStoreBytes < 65536U || (cbcStoreBytes & 0xFFFFU) != 0U ||
+	    maxComptagLines == 0U || maxComptagLines > 0xFFFFFU) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	uint32_t ltcCount = (activeLtcs_ != 0U) ? activeLtcs_ : 2U;
+	uint64_t divisor = static_cast<uint64_t>(ltcCount) << 11U;
+	uint32_t cbcTop = static_cast<uint32_t>((cbcStoreBytes / divisor) & 0x7FFFU);
+	uint32_t cbcBase = static_cast<uint32_t>((cbcStorePhys64K / divisor) & 0x03FFFFFFU);
+
+	// Order required by `ga10b_fb_cbc_configure`: CBC_TOP, CBC_MAX, then CBC_BASE.
+	mmio.write32(mmio.ctx, 0U, GA10B_FB_MMU_CBC_TOP, cbcTop);
+	uint32_t cbcMax = mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_CBC_MAX);
+	cbcMax = (cbcMax & ~0x00FFFFFFU) | (maxComptagLines & 0x00FFFFFFU);
+	mmio.write32(mmio.ctx, 0U, GA10B_FB_MMU_CBC_MAX, cbcMax);
+	mmio.write32(mmio.ctx, 0U, GA10B_FB_MMU_CBC_BASE, cbcBase);
+
+	uint32_t cbcMaxRb = mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_CBC_MAX);
+	if (cbcMaxReadbackOut) {
+		*cbcMaxReadbackOut = cbcMaxRb;
+	}
+
+	uint32_t slicesPerLtc = (mmio.read32(mmio.ctx, 0U, GA10B_LTC_CBC_PARAM2) >> 28U) & 0xFU;
+	if (slicesPerLtc == 0U || slicesPerLtc > 8U) {
+		slicesPerLtc = 4U;
+	}
+
+	mmio.write32(mmio.ctx, 0U, GA10B_LTC_CBC_CTRL2, 0U);
+	mmio.write32(mmio.ctx, 0U, GA10B_LTC_CBC_CTRL3, maxComptagLines - 1U);
+	uint32_t ctrl1 = mmio.read32(mmio.ctx, 0U, GA10B_LTC_CBC_CTRL1);
+	mmio.write32(mmio.ctx, 0U, GA10B_LTC_CBC_CTRL1, ctrl1 | 0x4U);
+
+	for (uint32_t ltc = 0U; ltc < ltcCount; ++ltc) {
+		for (uint32_t slice = 0U; slice < slicesPerLtc; ++slice) {
+			uint32_t reg = GA10B_LTC0_LTS0_CBC_CTRL1 + ltc * GA10B_LTC_STRIDE + slice * GA10B_LTS_STRIDE;
+			bool cleared = false;
+			for (uint32_t i = 0U; i < 2000U; ++i) {
+				if ((mmio.read32(mmio.ctx, 0U, reg) & 0x4U) == 0U) {
+					cleared = true;
+					break;
+				}
+				if (mmio.delayUs) mmio.delayUs(mmio.ctx, 5U);
+			}
+			if (!cleared) {
+				return NNV_ERR_TIMEOUT;
+			}
+		}
+	}
 	return NNV_OK;
 }
 
@@ -481,11 +667,42 @@ int HalGa10b::invalidateMmuTlb(const NvidiaMmioOps &mmio, uint64_t pdbPhys) cons
 	if (!mmio.write32) {
 		return NNV_ERR_INVALID_ARG;
 	}
-	uint32_t pdbVal = (isIoCoherent() ? 0x2U : 0x2U) | // sys_mem aperture = 2
+	// Exact `gm20b_fb_tlb_invalidate` (`fb_gm20b_fusa.c:84-120`, `hw_fb_ga10b.h:47-62`):
+	// wait for PRI FIFO space before issuing invalidate, then wait for PRI FIFO empty.
+	if (mmio.read32) {
+		bool haveSpace = false;
+		for (uint32_t i = 0U; i < 1000U; ++i) {
+			uint32_t ctrl = mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_CTRL);
+			if (((ctrl >> 16U) & 0xFFU) != 0U) {
+				haveSpace = true;
+				break;
+			}
+			if (mmio.delayUs) mmio.delayUs(mmio.ctx, 2U);
+		}
+		if (!haveSpace) {
+			return NNV_ERR_TIMEOUT;
+		}
+	}
+	uint32_t pdbVal = 0x2U | // sys_mem aperture = 2
 	                  ((static_cast<uint32_t>(pdbPhys >> 12U) & 0x0FFFFFFFU) << 4U);
 	mmio.write32(mmio.ctx, 0U, GA10B_FB_MMU_INVALIDATE_PDB, pdbVal);
-	// ALL_VA (0x1) | ALL_PDB (0x2) | TRIGGER (1<<31).
-	mmio.write32(mmio.ctx, 0U, GA10B_FB_MMU_INVALIDATE, 0x80000003U);
+	// ALL_VA (0x1) | TRIGGER (1<<31) for specific PDB, or ALL_VA | ALL_PDB (0x2) | TRIGGER if pdbPhys == 0.
+	uint32_t invVal = (pdbPhys != 0ULL) ? 0x80000001U : 0x80000003U;
+	mmio.write32(mmio.ctx, 0U, GA10B_FB_MMU_INVALIDATE, invVal);
+	if (mmio.read32) {
+		bool empty = false;
+		for (uint32_t i = 0U; i < 1000U; ++i) {
+			uint32_t ctrl = mmio.read32(mmio.ctx, 0U, GA10B_FB_MMU_CTRL);
+			if (((ctrl >> 15U) & 0x1U) != 0U) {
+				empty = true;
+				break;
+			}
+			if (mmio.delayUs) mmio.delayUs(mmio.ctx, 2U);
+		}
+		if (!empty) {
+			return NNV_ERR_TIMEOUT;
+		}
+	}
 	return NNV_OK;
 }
 
@@ -536,6 +753,76 @@ int HalGa10b::enableChannel(
 	}
 	uint32_t cmd = enable ? GA10B_CHRAM_UPDATE_ENABLE : GA10B_CHRAM_UPDATE_DISABLE;
 	mmio.write32(mmio.ctx, 0U, chramBar0Offset + GA10B_CHRAM_CHANNEL(chid), cmd);
+	return NNV_OK;
+}
+
+int HalGa10b::teardownChannelHw(
+	const NvidiaMmioOps &mmio,
+	uint32_t rlPriBase,
+	uint32_t chramBar0Offset,
+	uint32_t chid,
+	bool *hadCtxReloadOut) const {
+	if (hadCtxReloadOut) {
+		*hadCtxReloadOut = false;
+	}
+	if (!mmio.write32 || rlPriBase == 0U || chramBar0Offset == 0U || chid >= 2048U) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	(void)enableChannel(mmio, chramBar0Offset, chid, false);
+	mmio.write32(mmio.ctx, 0U, rlPriBase + GA10B_RUNLIST_PREEMPT,
+	             GA10B_RUNLIST_PREEMPT_TYPE_TSG | (chid & 0xFFFU));
+	if (mmio.read32) {
+		uint32_t pbdmaCfg = mmio.read32(mmio.ctx, 0U, rlPriBase + GA10B_RUNLIST_PBDMA_CONFIG(0U));
+		uint32_t pbBase = ((pbdmaCfg >> 31U) != 0U) ? (((pbdmaCfg >> 10U) & 0xFFFFU) << 10U) : 0U;
+		auto clearStalledPbdma = [&]() {
+			if (pbBase != 0U && pbBase + GA10B_PBDMA_INTR_1 <= GA10B_BAR0_SIZE - 4U) {
+				uint32_t i0 = mmio.read32(mmio.ctx, 0U, pbBase + GA10B_PBDMA_INTR_0);
+				if (i0 != 0U) {
+					mmio.write32(mmio.ctx, 0U, pbBase + GA10B_PBDMA_INTR_0, i0);
+				}
+				uint32_t i1 = mmio.read32(mmio.ctx, 0U, pbBase + GA10B_PBDMA_INTR_1);
+				if (i1 != 0U) {
+					mmio.write32(mmio.ctx, 0U, pbBase + GA10B_PBDMA_INTR_1, i1);
+				}
+			}
+		};
+		uint32_t chramVal = 0U;
+		for (uint32_t i = 0U; i < 4000U; ++i) {
+			clearStalledPbdma();
+			uint32_t preemptVal = mmio.read32(mmio.ctx, 0U, rlPriBase + GA10B_RUNLIST_PREEMPT);
+			chramVal = mmio.read32(mmio.ctx, 0U, chramBar0Offset + GA10B_CHRAM_CHANNEL(chid));
+			if ((preemptVal & GA10B_RUNLIST_PREEMPT_PENDING_MASK) == 0U &&
+			    (chramVal & GA10B_CHRAM_ACTIVE_MASK) == 0U) {
+				break;
+			}
+			if (mmio.delayUs) {
+				mmio.delayUs(mmio.ctx, 10U);
+			}
+		}
+		if ((chramVal & GA10B_CHRAM_ACTIVE_MASK) != 0U) {
+			mmio.write32(mmio.ctx, 0U, rlPriBase + GA10B_RUNLIST_PREEMPT,
+			             GA10B_RUNLIST_PREEMPT_TYPE_RUNLIST);
+			for (uint32_t i = 0U; i < 2000U; ++i) {
+				clearStalledPbdma();
+				uint32_t preemptVal = mmio.read32(mmio.ctx, 0U, rlPriBase + GA10B_RUNLIST_PREEMPT);
+				chramVal = mmio.read32(mmio.ctx, 0U, chramBar0Offset + GA10B_CHRAM_CHANNEL(chid));
+				if ((preemptVal & GA10B_RUNLIST_PREEMPT_PENDING_MASK) == 0U &&
+				    (chramVal & GA10B_CHRAM_ACTIVE_MASK) == 0U) {
+					break;
+				}
+				if (mmio.delayUs) {
+					mmio.delayUs(mmio.ctx, 10U);
+				}
+			}
+		}
+		if (hadCtxReloadOut) {
+			*hadCtxReloadOut = ((chramVal & GA10B_CHRAM_CTX_RELOAD) != 0U);
+		}
+	}
+	mmio.write32(mmio.ctx, 0U, chramBar0Offset + GA10B_CHRAM_CHANNEL(chid), GA10B_CHRAM_UPDATE_CLEAR);
+	if (mmio.read32) {
+		(void)mmio.read32(mmio.ctx, 0U, chramBar0Offset + GA10B_CHRAM_CHANNEL(chid));
+	}
 	return NNV_OK;
 }
 
@@ -1146,6 +1433,50 @@ void HalGa10b::initGrCtxHeader(
 	hdrW[0xa8U / 4U] = static_cast<uint32_t>(privAccessMapVa >> 32U);
 }
 
+void HalGa10b::initMainGrCtxHeaderPreSave(uint32_t *mainImgW) {
+	if (!mainImgW) {
+		return;
+	}
+	// Match `nvgpu_gr_ctx_init_zcull` (`ctx.c:656-664`) right before GOLDEN_IMAGE_SAVE.
+	mainImgW[0x1cU / 4U] = 1U; // ctxsw_prog_main_image_zcull_mode_no_ctxsw_v()
+	mainImgW[0x20U / 4U] = 0U; // zcull_ptr_lo
+	mainImgW[0x60U / 4U] = 0U; // zcull_ptr_hi
+}
+
+void HalGa10b::initMainGrCtxHeaderFields(
+	uint32_t *mainImgW,
+	uint64_t patchCtxVa,
+	uint64_t privAccessMapVa,
+	uint32_t patchCount) {
+	if (!mainImgW) {
+		return;
+	}
+	// Update ONLY control fields from `nvgpu_gr_ctx_load_golden_ctx_image` (`ctx.c:426-477`)
+	// and `nvgpu_gr_ctx_set_preemption_modes` (`ctx.c:596-615`), preserving FECS saved
+	// magic/layout words (`0x08`, `0xe4`, `0xec`, `0xfc`, `0x100`, `0x1fc`, `0x200`, `0x2fc`).
+	mainImgW[0xd0U / 4U] = 0U; // num_wfi_save_ops
+	mainImgW[0xd4U / 4U] = 0U; // num_cta_save_ops
+	mainImgW[0xd8U / 4U] = 0U; // num_gfxp_save_ops
+	mainImgW[0xdcU / 4U] = 0U; // num_cilp_save_ops
+	mainImgW[0xf4U / 4U] = 0U; // num_save_ops
+	mainImgW[0xf8U / 4U] = 0U; // num_restore_ops
+	mainImgW[0x10U / 4U] = patchCount;
+	mainImgW[0x14U / 4U] = static_cast<uint32_t>(patchCtxVa);
+	mainImgW[0x18U / 4U] = static_cast<uint32_t>(patchCtxVa >> 32U);
+	mainImgW[0x1cU / 4U] = 1U; // zcull_mode_no_ctxsw
+	mainImgW[0x20U / 4U] = 0U;
+	mainImgW[0x60U / 4U] = 0U;
+	mainImgW[0x28U / 4U] = 0U; // pm_mode_no_ctxsw
+	mainImgW[0x2cU / 4U] = 0U;
+	mainImgW[0x94U / 4U] = 0U;
+	mainImgW[0x3cU / 4U] &= ~(1U << 3U); // verif_features_disabled
+	mainImgW[0x80U / 4U] = 0U; // graphics_preemption_options = WFI
+	mainImgW[0x84U / 4U] = 1U; // compute_preemption_options = CTA
+	mainImgW[0xa0U / 4U] = 2U; // priv_access_map_config_mode_use_map
+	mainImgW[0xa4U / 4U] = static_cast<uint32_t>(privAccessMapVa);
+	mainImgW[0xa8U / 4U] = static_cast<uint32_t>(privAccessMapVa >> 32U);
+}
+
 void HalGa10b::setRaminGrPtr(uint32_t *raminW, uint64_t ctxHeaderVa) {
 	if (!raminW) {
 		return;
@@ -1153,6 +1484,36 @@ void HalGa10b::setRaminGrPtr(uint32_t *raminW, uint64_t ctxHeaderVa) {
 	// `ramin_gv11b_fusa.c:32-46`: engine_cs_wfi(0) | wfi_mode_virtual(1<<2) | ptr_lo[31:12].
 	raminW[132U] = 0x4U | static_cast<uint32_t>(ctxHeaderVa & 0xFFFFF000ULL);
 	raminW[133U] = static_cast<uint32_t>(ctxHeaderVa >> 32U) & 0xFFU;
+}
+
+void HalGa10b::setRaminEngMethodBuffer(uint32_t *raminW, uint64_t engMethodBufGpuVa) {
+	if (!raminW) {
+		return;
+	}
+	// `ramin_gv11b_fusa.c:122-132`: hw_ram_gv11b.h words 136/137 (hi[16:0]).
+	raminW[136U] = static_cast<uint32_t>(engMethodBufGpuVa);
+	raminW[137U] = static_cast<uint32_t>(engMethodBufGpuVa >> 32U) & 0x1FFFFU;
+}
+
+int HalGa10b::bindBar2Block(const NvidiaMmioOps &mmio, uint64_t bar2InstBlkPhys) const {
+	if (!mmio.read32 || !mmio.write32 ||
+	    bar2InstBlkPhys == 0ULL ||
+	    (bar2InstBlkPhys & 0xFFFULL) != 0ULL ||
+	    (bar2InstBlkPhys >> 40U) != 0ULL) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	uint32_t ptrV = static_cast<uint32_t>((bar2InstBlkPhys >> 12U) & 0x0FFFFFFFU);
+	uint32_t target = isIoCoherent() ? 0x20000000U : 0x30000000U;
+	mmio.write32(mmio.ctx, 0U, GA10B_BUS_BAR2_BLOCK, 0x80000000U | target | ptrV);
+	for (uint32_t i = 0U; i < 1000U; ++i) {
+		if ((mmio.read32(mmio.ctx, 0U, GA10B_BUS_BIND_STATUS) & 0xCU) == 0U) {
+			return NNV_OK;
+		}
+		if (mmio.delayUs) {
+			mmio.delayUs(mmio.ctx, 5U);
+		}
+	}
+	return NNV_ERR_TIMEOUT;
 }
 
 static void fecsClearMailbox(const NvidiaMmioOps &mmio, uint32_t idx, uint32_t mask) {
@@ -1435,6 +1796,45 @@ static void programRopMapping(
 		j += 4U;
 	}
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_RSTR2D_MAP_TABLE_CFG, cfg);
+
+	// Match `nvgpu_gr_zcull_init_hw` (`zcull.c:103-179`), `gv11b_gr_program_zcull_mapping`,
+	// and `gm20b_gr_init_zcull_hw` (`zcull_gm20b.c:17-92`).
+	uint32_t zcullMapTiles[8]{};
+	uint32_t bankCounters[2]{};
+	for (uint32_t m = 0U; m < tileCount && m < 8U; ++m) {
+		uint32_t g = tiles[m] & 1U;
+		zcullMapTiles[m] = bankCounters[g]++;
+	}
+	uint32_t mapVal = 0U;
+	for (uint32_t k = 0U; k < 8U; ++k) {
+		mapVal |= (zcullMapTiles[k] & 0x7U) << (k * 4U);
+	}
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_ZCULL_SM_IN_GPC_NUMBER_MAP(0U), mapVal);
+
+	uint32_t rcpConserv = (0x00800000U + totalTpcs - 1U) / totalTpcs;
+	bool floorsweep = false;
+	uint32_t gpcZcbs[2] = {gpcTpcCounts[0], gpcTpcCounts[1]};
+	for (uint32_t g = 0U; g < gpcCap; ++g) {
+		uint32_t fsGpc = mmio.read32(mmio.ctx, 0U, GA10B_GR_GPC0_FS_GPC + g * GA10B_GR_GPC_STRIDE);
+		uint32_t zcb = (fsGpc >> 16U) & 0x1FU;
+		if (zcb == 0U || zcb > 4U) {
+			zcb = gpcTpcCounts[g];
+		}
+		gpcZcbs[g] = zcb;
+		if (zcb != 4U && zcb != 0U) {
+			floorsweep = true;
+		}
+	}
+	for (uint32_t g = 0U; g < gpcCap; ++g) {
+		uint32_t off = g * GA10B_GR_GPC_STRIDE;
+		uint32_t tilesPerRow = floorsweep ? 4U : gpcTpcCounts[g];
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_GPC0_ZCULL_RAM_ADDR + off,
+		             ((rowOffset & 0xFU) << 8U) | (tilesPerRow & 0xFU));
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_GPC0_ZCULL_FS + off,
+		             ((gpcZcbs[g] & 0xFU) << 16U) | (totalTpcs & 0x1FFU));
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_GPC0_ZCULL_SM_NUM_RCP + off, rcpConserv & 0xFFFFFFU);
+	}
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_PPCS_WWDX_SM_NUM_RCP, rcpConserv & 0xFFFFFFU);
 }
 
 static int setupGrHwPostFecs(
@@ -1474,17 +1874,37 @@ static int setupGrHwPostFecs(
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_ROPS_CROP_HWW_ESR, 0xC0000000U);
 	uint32_t maxTpcPerGpc = 4U;
 	uint32_t tpcMask = (1U << maxTpcPerGpc) - 1U;
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_GPCCS_GPC_EXCEPTION_EN, 0xFC006004U | (tpcMask << 16U));
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_GPCCS_GPC_EXCEPTION_EN, 0xFC00603FU | (tpcMask << 16U));
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_EXCEPTION1_EN, (1U << numGpcs) - 1U);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_EXCEPTION_EN, 0x010003BFU);
 
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_PD_NUM_TPC_PER_GPC(0U), pdTpc);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_DS_NUM_TPC_PER_GPC(0U), pdTpc);
 	programRopMapping(mmio, numGpcs, gpcTpcCounts, tpcCount);
+	// Match `nvgpu_gr_zbc_load_table` + `ga10b_gr_zbc_load_static_table` (`gr.c:285`, `zbc_ga10b.c:39-111`).
+	static const uint32_t kZbcColors[3][4] = {
+		{0xFF000000U, 0xFF000000U, 0xFF000000U, 0xFF000000U},
+		{0x00000000U, 0x00000000U, 0x00000000U, 0x00000000U},
+		{0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU, 0xFFFFFFFFU},
+	};
+	for (uint32_t idx = 1U; idx <= 3U; ++idx) {
+		const uint32_t *c = kZbcColors[idx - 1U];
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_ROPS_CROP_ZBC_INDEX, idx & 0x1FU);
+		for (uint32_t w = 0U; w < 4U; ++w) {
+			mmio.write32(mmio.ctx, 0U, GA10B_GR_ROPS_CROP_ZBC_COLOR(w), c[w]);
+		}
+		mmio.write32(mmio.ctx, 0U, GA10B_LTC_DSTG_ZBC_INDEX, idx & 0x1FU);
+		for (uint32_t w = 0U; w < 4U; ++w) {
+			mmio.write32(mmio.ctx, 0U, GA10B_LTC_DSTG_ZBC_COLOR(w), c[w]);
+		}
+	}
 	for (uint32_t i = 0U; i < 8U; ++i) {
 		mmio.write32(mmio.ctx, 0U, GA10B_GR_PD_DIST_SKIP_TABLE(i), 0U);
 	}
 	programCwdTopology(mmio, numGpcs, order, tpcCount, true);
+	// Match `NVGPU_ERRATA_2557724` (`ga100_gr_init_set_sm_l1tag_surface_collector`, `hal_ga10b.c:2064`).
+	uint32_t l1tag = mmio.read32(mmio.ctx, 0U, GA10B_GR_GPC0_TPC0_SM_L1TAG_CTRL);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_SM_L1TAG_CTRL, l1tag | 0x20000000U);
 	return grWaitIdle(mmio, false);
 }
 
@@ -1573,6 +1993,84 @@ int HalGa10b::loadGrClockGatingProd(const NvidiaMmioOps &mmio) const {
 	for (const Ga10bGatingProdEntry &e : kGa10bBlcgGrProd) {
 		mmio.write32(mmio.ctx, 0U, e.addr, e.prod);
 	}
+	return NNV_OK;
+}
+
+static const Ga10bGatingProdEntry kGa10bEarlyGatingProd[] = {
+	{0x001200a8U, 0x00000000U}, // slcg_priring
+	{0x00001c04U, 0x00000000U}, // slcg_bus
+	{0x00001c00U, 0x00000042U}, // blcg_bus
+	{0x0010e07cU, 0x00000000U}, // slcg_chiplet
+	{0x0010e17cU, 0x00000000U},
+	{0x00009600U, 0x00000000U}, // slcg_timer
+	{0x00100d14U, 0x00010c20U}, // slcg_fb
+	{0x00100c9cU, 0x00000000U},
+	{0x00100d10U, 0x0000c270U}, // blcg_fb
+	{0x00100d30U, 0x0000c270U},
+	{0x00100c98U, 0x00004242U},
+	{0x0013c824U, 0x00000000U}, // slcg_xbar
+	{0x0013dc08U, 0x00000000U},
+	{0x0013c924U, 0x00000000U},
+	{0x0013cb84U, 0x00000000U},
+	{0x0013cb8cU, 0x00000000U},
+	{0x0013c820U, 0x0001004aU}, // blcg_xbar
+	{0x0013dc04U, 0x0001004aU},
+	{0x0013c920U, 0x0000004aU},
+	{0x0013cb80U, 0x00000042U},
+	{0x0013cb88U, 0x00000042U},
+	{0x000043f4U, 0x00000000U}, // slcg_hshub
+	{0x000047f4U, 0x00000000U},
+	{0x00004bf4U, 0x00000000U},
+	{0x000043f0U, 0x0000c242U}, // blcg_hshub
+	{0x000047f0U, 0x0000c242U},
+	{0x00004bf0U, 0x0000c242U},
+	{0x00128048U, 0x00000000U}, // slcg_rs_ctrl_{fbp,gpc,sys}
+	{0x00124048U, 0x00000000U},
+	{0x00122048U, 0x00000000U},
+	{0x00128250U, 0x00000000U}, // slcg_rs_{fbp,gpc,sys}
+	{0x00121250U, 0x00000000U},
+	{0x00124250U, 0x00000000U},
+	{0x00120a50U, 0x00000000U},
+	{0x00122250U, 0x00000000U},
+	{0x00104204U, 0x00000000U}, // slcg_ce2
+	{0x00104200U, 0x0000c244U}, // blcg_ce
+	{0x00b66a00U, 0x00000000U}, // slcg_ctrl
+};
+
+int HalGa10b::loadEarlyClockGatingProd(
+	const NvidiaMmioOps &mmio,
+	const Ga10bTopDevice *devs,
+	size_t devCount) const {
+	if (!mmio.read32 || !mmio.write32) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	for (const Ga10bGatingProdEntry &e : kGa10bEarlyGatingProd) {
+		mmio.write32(mmio.ctx, 0U, e.addr, e.prod);
+	}
+	if (devs && devCount > 0U) {
+		uint32_t seen[32]{};
+		size_t seenCount = 0U;
+		for (size_t i = 0U; i < devCount; ++i) {
+			uint32_t rlBase = devs[i].rlPriBase;
+			if (rlBase == 0U) {
+				continue;
+			}
+			bool dup = false;
+			for (size_t j = 0U; j < seenCount; ++j) {
+				if (seen[j] == rlBase) {
+					dup = true;
+					break;
+				}
+			}
+			if (!dup && seenCount < 32U) {
+				seen[seenCount++] = rlBase;
+				mmio.write32(mmio.ctx, 0U, rlBase + 0x54U, 0x00000000U); // slcg_runlist
+				mmio.write32(mmio.ctx, 0U, rlBase + 0x50U, 0x00004042U); // blcg_runlist
+			}
+		}
+	}
+	uint32_t tsCtrl = mmio.read32(mmio.ctx, 0U, GA10B_SMCARB_TIMESTAMP_CTRL);
+	mmio.write32(mmio.ctx, 0U, GA10B_SMCARB_TIMESTAMP_CTRL, tsCtrl & ~0x1U);
 	return NNV_OK;
 }
 
@@ -1853,6 +2351,8 @@ int HalGa10b::initFbHw(
 	             0x2U | ((static_cast<uint32_t>(mmuDebugWrPhys >> 12U) & 0x0FFFFFFFU) << 4U));
 	mmio.write32(mmio.ctx, 0U, GA10B_FB_MMU_DEBUG_RD,
 	             0x2U | ((static_cast<uint32_t>(mmuDebugRdPhys >> 12U) & 0x0FFFFFFFU) << 4U));
+	(void)flushFb(mmio);
+	(void)flushFb(mmio);
 	return NNV_OK;
 }
 
@@ -1985,7 +2485,29 @@ int HalGa10b::buildAndSaveGoldenGrCtx(
 		memcpy(&aiv, net.swCtxLoad + static_cast<size_t>(i) * sizeof(aiv), sizeof(aiv));
 		mmio.write32(mmio.ctx, 0U, aiv.addr, aiv.value);
 	}
+	// Re-assert LTC mgmt1 (no PLC), mgmt2 (L2 bypass disabled), and mgmt3 (NVGPU_ERRATA_200601972).
+	{
+		uint32_t mgmt1 = mmio.read32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_1);
+		mmio.write32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_1, mgmt1 & ~((1U << 7U) | (1U << 29U)));
+		uint32_t mgmt2 = mmio.read32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_2);
+		mmio.write32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_2, mgmt2 & ~GA10B_LTC_TSTG_SET_MGMT_2_L2_BYPASS);
+		uint32_t mgmt3 = mmio.read32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_3);
+		mmio.write32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_3, mgmt3 | (1U << 23U) | (1U << 21U));
+	}
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_SMS_HWW_GLOBAL_ESR, 0xFFFFFFFFU);
+	// Match `gv11b_gr_init_preemption_state` (`obj_ctx.c:684`): gfxp_wfi_timeout_unit_usec (clear bit 27).
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_DEBUG_2,
+	             mmio.read32(mmio.ctx, 0U, GA10B_GR_DEBUG_2) & ~(1U << 27U));
+	// Match `nvgpu_cg_blcg_gr_load_enable` (`obj_ctx.c:690`).
+	(void)loadGrClockGatingProd(mmio);
+	// Re-program GPC/MMU/ROP/ZBC/CWD/L1TAG registers wiped by `CTXSW_RESET_CTL` + `sw_ctx_load`.
+	uint32_t numGpcs = caps_.numGpc;
+	ScgTpcSlot postRstOrder[8]{};
+	uint32_t postRstGpcTpcCounts[2]{};
+	uint32_t postRstPdTpc = 0U;
+	uint32_t postRstTpcCount = buildScgTpcOrder(mmio, numGpcs, postRstOrder, 8U, postRstGpcTpcCounts, &postRstPdTpc);
+	programLivePesMask(mmio, numGpcs);
+	(void)setupGrHwPostFecs(mmio, numGpcs, activeLtcs_, postRstOrder, postRstTpcCount, postRstGpcTpcCounts, postRstPdTpc);
 	(void)grWaitIdle(mmio, false);
 
 	// 4. Disable fe_go_idle timeouts and commit global ctx buffers (`obj_ctx.c:707-715`).
@@ -2009,11 +2531,14 @@ int HalGa10b::buildAndSaveGoldenGrCtx(
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_PD_AB_DIST_CFG2, (stateLim << 16U) | 0x480U);
 
 	uint32_t attrAddr = static_cast<uint32_t>(gctx.attribVa >> 12U);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_SETUP_ATTRIB_CB_BASE, attrAddr | 0x80000000U);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_PE_PIN_CB_GLOBAL_BASE, attrAddr | 0x10000000U);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_MPC_VTG_CB_GLOBAL_BASE, attrAddr | 0x10000000U);
+	uint32_t attrAddr28 = attrAddr & 0x0FFFFFFFU;
+	uint32_t attrDiv128 = (gctx.attribSize / 128U) & 0x1FFFFFU;
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_SETUP_ATTRIB_CB_BASE, attrAddr28 | 0x80000000U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_PE_PIN_CB_GLOBAL_BASE, attrAddr28 | 0x10000000U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_MPC_VTG_CB_GLOBAL_BASE, attrAddr28 | 0x10000000U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_TEX_RM_CB_0, attrAddr);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_TEX_RM_CB_1, attrDiv128 | 0x80000000U);
 
-	uint32_t numGpcs = caps_.numGpc;
 	uint32_t totalTpcs = 0U;
 	uint32_t pesTpcCount[2][2] = {{2U, 2U}, {2U, 2U}};
 	for (uint32_t g = 0U; g < numGpcs && g < 2U; ++g) {
@@ -2062,12 +2587,20 @@ int HalGa10b::buildAndSaveGoldenGrCtx(
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_GCC_RM_RTV_CB_BASE, rtvAddr);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_SCC_RM_GFXP_RESERVE, 0U);
 
-	// 5. Program SM ID numbering (`gr_init_gv11b_fusa.c:446-529`, `gr_init_ga10b_fusa.c:154-196`).
+	// 5. Program full `nvgpu_gr_fs_state_init` topology (`fs_state.c:36-135`, `obj_ctx.c:729`)
+	// after global CB buffers so GOLDEN_IMAGE_SAVE captures true Orin 2-GPC/8-TPC/2-LTC routing.
 	ScgTpcSlot scgOrder[8]{};
 	uint32_t gpcTpcCounts[2]{};
-	uint32_t tpcCount = buildScgTpcOrder(mmio, numGpcs, scgOrder, 8U, gpcTpcCounts, nullptr);
+	uint32_t pdTpc = 0U;
+	uint32_t tpcCount = buildScgTpcOrder(mmio, numGpcs, scgOrder, 8U, gpcTpcCounts, &pdTpc);
 	programSmIdEarly(mmio, numGpcs, scgOrder, tpcCount);
-	programCwdTopology(mmio, numGpcs, scgOrder, tpcCount, false);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_PD_NUM_TPC_PER_GPC(0U), pdTpc);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_DS_NUM_TPC_PER_GPC(0U), pdTpc);
+	programRopMapping(mmio, numGpcs, gpcTpcCounts, tpcCount);
+	for (uint32_t i = 0U; i < 8U; ++i) {
+		mmio.write32(mmio.ctx, 0U, GA10B_GR_PD_DIST_SKIP_TABLE(i), 0U);
+	}
+	programCwdTopology(mmio, numGpcs, scgOrder, tpcCount, true);
 
 	// 6. Global timeslice & GA10B fs_state (`gr_init_ga10b_fusa.c:259-329`).
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_PE_VAF,
@@ -2080,7 +2613,24 @@ int HalGa10b::buildAndSaveGoldenGrCtx(
 	uint32_t texio = mmio.read32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_SM_TEXIO_CTRL);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_SM_TEXIO_CTRL, (texio & ~(0x7U << 8U)) | 0x100U);
 	uint32_t disp = mmio.read32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_SM_DISP_CTRL);
-	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_SM_DISP_CTRL, (disp & ~(0x3U << 11U)) | 0x1000U);
+	if (disp == 0U) {
+		disp = mmio.read32(mmio.ctx, 0U, GA10B_GR_GPC0_TPC0_SM_DISP_CTRL);
+	}
+	// Clear bit 3 for FP helper invocation loads (matches Mesa nvk_cmd_draw.c:193).
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_SM_DISP_CTRL, (disp & ~((0x3U << 11U) | (1U << 3U))) | 0x1000U);
+	// Match `gv11b_gr_init_set_default_gfx_regs` (`gr_init_gv11b_fusa.c:937-979`, `hal_ga10b.c:688`).
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_SETUP_DEBUG,
+	             mmio.read32(mmio.ctx, 0U, GA10B_GR_GPCS_SETUP_DEBUG) | 0x1U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_TEX_LOD_DBG,
+	             mmio.read32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_TEX_LOD_DBG) | 0x2U);
+	// Suppress OOR_ADDR(14), MISALIGNED_ADDR(15), INVALID_CONST_ADDR_LDC(18), TEX_FORMAT(24).
+	// Read unicast register because broadcast 0x00419ea8 may return 0 on GA10B.
+	uint32_t esrMask = mmio.read32(mmio.ctx, 0U, GA10B_GR_GPC0_TPC0_SM0_HWW_WARP_ESR_REPORT_MASK);
+	if (esrMask == 0U) {
+		esrMask = 0x0067FEFFU;
+	}
+	constexpr uint32_t kSuppressMask = (1U << 14U) | (1U << 15U) | (1U << 18U) | (1U << 24U);
+	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_SMS_HWW_WARP_ESR_REPORT_MASK, esrMask & ~kSuppressMask);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_DEBUG_0, mmio.read32(mmio.ctx, 0U, GA10B_GR_DEBUG_0) | 0x800U);
 	mmio.write32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_MPC_PIX_DEBUG,
 	             mmio.read32(mmio.ctx, 0U, GA10B_GR_GPCS_TPCS_MPC_PIX_DEBUG) & ~(1U << 13U));
@@ -2200,6 +2750,106 @@ int HalGa10b::build3dSem64Pushbuf(
 	size_t n = 0U;
 	outWords[n++] = pbHdrInc(GA10B_SUBCH_3D, GA10B_3D_SET_OBJECT, 1U);
 	outWords[n++] = 0xC797U;
+
+	uint64_t hiAddr = semVa + 4ULL;
+	outWords[n++] = pbHdrInc(GA10B_SUBCH_3D, GA10B_3D_SET_REPORT_SEM_PAYLOAD_LO, 5U);
+	outWords[n++] = static_cast<uint32_t>(semValue >> 32U);
+	outWords[n++] = 0U;
+	outWords[n++] = static_cast<uint32_t>(hiAddr);
+	outWords[n++] = static_cast<uint32_t>(hiAddr >> 32U);
+	outWords[n++] = kExecRelease1W;
+
+	outWords[n++] = pbHdrInc(GA10B_SUBCH_3D, GA10B_3D_SET_REPORT_SEM_PAYLOAD_LO, 5U);
+	outWords[n++] = static_cast<uint32_t>(semValue);
+	outWords[n++] = 0U;
+	outWords[n++] = static_cast<uint32_t>(semVa);
+	outWords[n++] = static_cast<uint32_t>(semVa >> 32U);
+	outWords[n++] = kExecRelease1W;
+
+	*wordsOut = static_cast<uint32_t>(n);
+	return NNV_OK;
+}
+
+int HalGa10b::build3dClearAndSem64Pushbuf(
+	uint32_t *outWords,
+	size_t maxWords,
+	uint64_t rtVa,
+	uint32_t pitchBytes,
+	uint32_t width,
+	uint32_t height,
+	const uint32_t clearRgbaBits[4],
+	uint64_t semVa,
+	uint64_t semValue,
+	uint32_t *wordsOut) {
+	if (!outWords || !wordsOut || !clearRgbaBits || width == 0U || height == 0U ||
+	    pitchBytes == 0U || rtVa == 0ULL || (semVa & 7ULL) != 0ULL) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	constexpr size_t kNeeded = 104U;
+	if (maxWords < kNeeded) {
+		return NNV_ERR_NO_MEMORY;
+	}
+	constexpr uint32_t kExecRelease1W = (0xFU << 2U) | (1U << 13U);
+	size_t n = 0U;
+	auto emit1 = [&](uint32_t mthd, uint32_t val) {
+		outWords[n++] = pbHdrInc(GA10B_SUBCH_3D, mthd, 1U);
+		outWords[n++] = val;
+	};
+
+	emit1(GA10B_3D_SET_OBJECT, 0xC797U);
+	emit1(0x0310U, 0x0807U); // NVC797_SET_SPA_VERSION = 8.7
+	outWords[n++] = pbHdrInc(GA10B_SUBCH_3D, 0x19e0U, 8U); // SET_COLOR_COMPRESSION(0..7) = 0
+	for (uint32_t i = 0U; i < 8U; ++i) {
+		outWords[n++] = 0U;
+	}
+	emit1(0x19ccU, 0U); // SET_Z_COMPRESSION = FALSE
+	for (uint32_t rt = 1U; rt < 8U; ++rt) {
+		emit1(0x0810U + rt * 64U, 0U); // SET_COLOR_TARGET_FORMAT(1..7) = DISABLED
+	}
+	// SET_L2_CACHE_CONTROL_FOR_ROP_* = POLICY_EVICT_NORMAL (1 << 4 = 0x10)
+	emit1(0x0218U, 0x10U);
+	emit1(0x10fcU, 0x10U);
+	emit1(0x1290U, 0x10U);
+	emit1(0x12d8U, 0x10U);
+	emit1(0x12dcU, 0x10U);
+	emit1(0x0facU, 1U);      // SET_CT_MRT_ENABLE = TRUE
+	emit1(0x0f90U, 1U);      // SET_SINGLE_CT_WRITE_CONTROL = TRUE
+
+	// SET_COLOR_TARGET_A..LAYER(0): pitch-linear BGRA8 (0xCF), MEMORY_LAYOUT_PITCH (1<<12)
+	outWords[n++] = pbHdrInc(GA10B_SUBCH_3D, 0x0800U, 9U);
+	outWords[n++] = static_cast<uint32_t>(rtVa >> 32U);
+	outWords[n++] = static_cast<uint32_t>(rtVa);
+	outWords[n++] = pitchBytes;
+	outWords[n++] = height;
+	outWords[n++] = 0xCFU;
+	outWords[n++] = (1U << 12U);
+	outWords[n++] = 1U;
+	outWords[n++] = 0U;
+	outWords[n++] = 0U;
+
+	emit1(0x121cU, 1U);      // NVC797_SET_CT_SELECT = 1
+	emit1(0x1a00U, 0x1111U); // NVC797_SET_CT_WRITE(0) = R|G|B|A
+	emit1(0x1538U, 0U);      // NVC797_SET_ZT_SELECT = 0
+	emit1(0x0ff4U, width << 16U);  // NVC797_SET_SURFACE_CLIP_HORIZONTAL
+	emit1(0x0ff8U, height << 16U); // NVC797_SET_SURFACE_CLIP_VERTICAL
+	outWords[n++] = pbHdrInc(GA10B_SUBCH_3D, 0x0e00U, 3U); // NVC797_SET_SCISSOR_ENABLE/H/V(0)
+	outWords[n++] = 1U;
+	outWords[n++] = width << 16U;
+	outWords[n++] = height << 16U;
+
+	emit1(0x194cU, 0U);      // SET_WINDOW_CLIP_ENABLE = FALSE
+	emit1(0x1944U, 1U);      // SET_RENDER_ENABLE_OVERRIDE = ALWAYS_RENDER
+	emit1(0x10f8U, 1U << 4U); // SET_CLEAR_SURFACE_CONTROL = USE_CLEAR_RECT_TRUE
+	outWords[n++] = pbHdrInc(GA10B_SUBCH_3D, 0x0d6cU, 2U); // SET_CLEAR_RECT_H/V
+	outWords[n++] = width << 16U;
+	outWords[n++] = height << 16U;
+	outWords[n++] = pbHdrInc(GA10B_SUBCH_3D, 0x0d80U, 4U); // NVC797_SET_COLOR_CLEAR_VALUE(0..3)
+	outWords[n++] = clearRgbaBits[0];
+	outWords[n++] = clearRgbaBits[1];
+	outWords[n++] = clearRgbaBits[2];
+	outWords[n++] = clearRgbaBits[3];
+	emit1(0x19d0U, 0x3CU);   // CLEAR_SURFACE = R|G|B|A
+	emit1(0x1944U, 0U);      // SET_RENDER_ENABLE_OVERRIDE = USE_RENDER_ENABLE
 
 	uint64_t hiAddr = semVa + 4ULL;
 	outWords[n++] = pbHdrInc(GA10B_SUBCH_3D, GA10B_3D_SET_REPORT_SEM_PAYLOAD_LO, 5U);

@@ -57,6 +57,7 @@ NvidiaGmmu::TableNode *NvidiaGmmu::allocNode(size_t childCount) {
 		return nullptr;
 	}
 	memset(cpu, 0, NNV_PAGE_SIZE_4K);
+	nvCleanInvalidateRange(cpu, NNV_PAGE_SIZE_4K);
 	auto *node = static_cast<TableNode *>(gmmuZeroAlloc(sizeof(TableNode)));
 	if (!node) {
 		if (alloc_.freePage4K) {
@@ -451,6 +452,7 @@ GmmuFaultInfo NvidiaGmmu::decodeFaultEntry(const uint32_t words[8]) {
 	info.faultType  = words[7] & 0x1FU;
 	info.replayable = ((words[7] >> 7U) & 0x1U) != 0U;
 	info.clientId   = (words[7] >> 8U) & 0x7FU;
+	info.clientType = (words[7] >> 20U) & 0x1U;
 	info.accessType = (words[7] >> 16U) & 0xFU;
 	info.gpcId      = (words[7] >> 24U) & 0x1FU;
 	info.valid      = ((words[7] >> 31U) & 0x1U) != 0U;

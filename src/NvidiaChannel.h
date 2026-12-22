@@ -32,7 +32,8 @@ struct NvidiaRunlistTarget {
 
 struct NvidiaRunlistBuffer {
 	uint32_t runlistId = 0U;
-	uint32_t boHandle = 0U;
+	uint32_t boHandles[2]{0U, 0U};
+	uint32_t activeIdx = 0U;
 	uint32_t capEntries = 0U;
 	bool inUse = false;
 };
@@ -83,6 +84,7 @@ public:
 	bool init(NvidiaHal *hal, NvidiaGmmu *gmmu, NvidiaMemoryManager *mem, const NvidiaMmioOps &mmio);
 	void configureRunlistTargets(const NvidiaRunlistTarget &grTarget, const NvidiaRunlistTarget &ceTarget);
 	void setGrGoldenContext(const void *goldenCpu, uint32_t goldenBytes, uint64_t privAccessMapVa);
+	void setBar2EngMethodBufferPool(uint64_t baseGpuVa, uint32_t strideBytes);
 	bool targetForClass(uint32_t engineClass, NvidiaRunlistTarget *out) const;
 	int rebuildAndSubmitRunlist(uint32_t runlistId);
 
@@ -112,6 +114,9 @@ public:
 
 	uint32_t liveChannelCount() const;
 	const NvidiaChannelSlot *findChannel(uint32_t channelHandle) const;
+	const NvidiaChannelSlot *channelAt(size_t idx) const {
+		return (idx < NNV_MAX_CHANNELS && channels_[idx].inUse) ? &channels_[idx] : nullptr;
+	}
 
 private:
 	NvidiaHal *hal_ = nullptr;
@@ -119,9 +124,12 @@ private:
 	NvidiaMemoryManager *mem_ = nullptr;
 	NvidiaMmioOps mmio_{};
 	uint32_t nextHandle_ = 1U;
+	uint32_t nextSlotHint_ = 0U;
 	NvidiaRunlistTarget grTarget_{};
 	NvidiaRunlistTarget ceTarget_{};
 	NvidiaGrGoldenCtxTemplate grGolden_{};
+	uint64_t bar2EngMethodBaseVa_ = 0ULL;
+	uint32_t bar2EngMethodStride_ = 0U;
 	NvidiaRunlistBuffer runlistBufs_[NNV_MAX_RUNLISTS]{};
 	NvidiaChannelSlot channels_[NNV_MAX_CHANNELS]{};
 };

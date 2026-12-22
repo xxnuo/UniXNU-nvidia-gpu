@@ -68,6 +68,12 @@ void NvidiaAcceleratorCore::invalidateTlbIfDirty() {
 	}
 }
 
+void NvidiaAcceleratorCore::flushGpuL2(bool invalidate) {
+	if (attached_ && hal_ && hal_->caps().chipId == NATIVE_NV_CHIP_GA10B && mmio_.write32) {
+		(void)static_cast<HalGa10b *>(hal_)->flushL2(mmio_, invalidate);
+	}
+}
+
 void NvidiaAcceleratorCore::detach() {
 	if (!attached_) {
 		return;
@@ -158,12 +164,37 @@ void AGXAccelerator::unlock() const {
 
 bool AGXAccelerator::takeDebugLogSlot() {
 	lock();
-	bool allowed = (debugLogCount_ < 128U);
+	bool allowed = (debugLogCount_ < 512U);
 	if (allowed) {
 		++debugLogCount_;
 	}
 	unlock();
 	return allowed;
+}
+
+void AGXAccelerator::setTimeoutDiagHook(TimeoutDiagHookFn fn, void *ctx) {
+	lock();
+	timeoutDiagFn_ = fn;
+	timeoutDiagCtx_ = ctx;
+	unlock();
+}
+
+void AGXAccelerator::maybeRunTimeoutDiag(uint32_t clientId, const char *msg) {
+	if (!msg || strncmp(msg, "sem TIMEOUT", 11) != 0) {
+		return;
+	}
+	TimeoutDiagHookFn fn = nullptr;
+	void *ctx = nullptr;
+	lock();
+	if (timeoutDiagFn_ && timeoutDiagCount_ < 4U) {
+		++timeoutDiagCount_;
+		fn = timeoutDiagFn_;
+		ctx = timeoutDiagCtx_;
+	}
+	unlock();
+	if (fn) {
+		fn(ctx, clientId);
+	}
 }
 
 bool AGXAccelerator::start(IOService *provider) {
@@ -386,6 +417,7 @@ IOReturn AGXDeviceUserClient::externalMethod(
 				}
 			}
 			NVACC_LOG("NvidiaMetal[cid=%u]: %s\n", clientId_, req.message);
+			owner_->maybeRunTimeoutDiag(clientId_, req.message);
 		}
 		args->structureOutputSize = 0U;
 		return kIOReturnSuccess;
@@ -487,6 +519,16 @@ IOReturn AGXDeviceUserClient::externalMethod(
 		owner_->unlock();
 		return kIOReturnNotReady;
 	}
+	uint32_t syncFlags = 0U;
+	if (selector == NNV_SEL_SYNC_BO && args->structureInput &&
+	    args->structureInputSize == sizeof(NativeNvidiaSyncBoReq)) {
+		NativeNvidiaSyncBoReq sreq{};
+		memcpy(&sreq, args->structureInput, sizeof(sreq));
+		syncFlags = sreq.syncFlags;
+		if ((syncFlags & NNV_SYNC_FLAG_FOR_CPU) != 0U) {
+			core->flushGpuL2(false);
+		}
+	}
 	size_t outLen = args->structureOutputSize;
 	int rc = core->client().dispatchForClient(
 		clientId_,
@@ -495,6 +537,9 @@ IOReturn AGXDeviceUserClient::externalMethod(
 		args->structureInputSize,
 		args->structureOutput,
 		&outLen);
+	if (selector == NNV_SEL_SYNC_BO && rc == NNV_OK && (syncFlags & NNV_SYNC_FLAG_FOR_GPU) != 0U) {
+		core->flushGpuL2(true);
+	}
 	if (selector == NNV_SEL_MAP_BO || selector == NNV_SEL_UNMAP_BO) {
 		core->invalidateTlbIfDirty();
 	}

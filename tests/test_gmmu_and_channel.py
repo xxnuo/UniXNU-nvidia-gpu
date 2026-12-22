@@ -74,6 +74,17 @@ struct MockMmio {
     uint32_t gpccsRstWrites = 0;
     uint64_t timer = 0x0000000100001234ULL;
     int bpmpCalls = 0;
+    std::vector<uint32_t> enabledClks;
+    std::vector<std::pair<uint32_t, int64_t>> setRates;
+    uint32_t mmuCtrlReads = 0;
+    uint32_t mmuCtrlReadBeforeInv = 0;
+    uint32_t mmuCtrlReadAfterInv = 0;
+    uint32_t invWrites = 0;
+    uint32_t runlistSubmitInfoReads = 0;
+    std::vector<uint64_t> submittedRunlistAddrs;
+    uint32_t mmuSpaceDelay = 0;
+    uint32_t mmuEmptyDelay = 0;
+    uint32_t rlPendingDelay = 0;
 
     static uint32_t rd(void *ctx, uint32_t, uint32_t off) {
         auto *m = static_cast<MockMmio *>(ctx);
@@ -81,14 +92,77 @@ struct MockMmio {
         if (off == GA10B_TIMER_TIME_1) return static_cast<uint32_t>(m->timer >> 32);
         if (off == GA10B_PRI_RINGMASTER_CMD) return 0U;
         if (off == GA10B_PRI_RINGMASTER_START_RESULTS) return 1U;
+        if (off == GA10B_FLUSH_FB_FLUSH || off == GA10B_FLUSH_L2_FLUSH_DIRTY ||
+            off == GA10B_FLUSH_L2_SYSTEM_INVALIDATE) return 0U;
+        if (off == GA10B_FB_MMU_CBC_MAX) {
+            auto it = m->regs.find(off);
+            return it == m->regs.end() ? 0U : it->second;
+        }
+        if (off == GA10B_LTC_CBC_PARAM2) return (4U << 28U);
+        if (off >= GA10B_LTC0_LTS0_CBC_CTRL1 && off < GA10B_LTC0_LTS0_CBC_CTRL1 + 0x4000U) return 0U;
+        if (off == GA10B_FB_MMU_CTRL) {
+            m->mmuCtrlReads++;
+            if (m->invWrites == 0) {
+                m->mmuCtrlReadBeforeInv++;
+                if (m->mmuSpaceDelay > 0) { m->mmuSpaceDelay--; return 0x00008000U; } // space=0, empty=1
+                return 0x00018000U; // pri_fifo_space=1, pri_fifo_empty=1
+            } else {
+                m->mmuCtrlReadAfterInv++;
+                if (m->mmuEmptyDelay > 0) { m->mmuEmptyDelay--; return 0x00010000U; } // space=1, empty=0
+                return 0x00018000U;
+            }
+        }
+        if ((off & 0xFFFFU) == GA10B_RUNLIST_SUBMIT_INFO) {
+            m->runlistSubmitInfoReads++;
+            if (m->rlPendingDelay > 0) { m->rlPendingDelay--; return GA10B_RUNLIST_SUBMIT_INFO_PENDING; }
+            return 0U;
+        }
         auto it = m->regs.find(off);
         return it == m->regs.end() ? 0U : it->second;
     }
     static void wr(void *ctx, uint32_t, uint32_t off, uint32_t val) {
         auto *m = static_cast<MockMmio *>(ctx);
+        if (off == GA10B_FB_MMU_CBC_BASE) {
+            m->regs[off] = val;
+            m->regs[GA10B_FB_MMU_CBC_MAX] |= GA10B_FB_MMU_CBC_MAX_SAFE;
+            return;
+        }
+        if ((off & 0xFFFF0000U) == 0x00C20000U) {
+            if (val == GA10B_CHRAM_UPDATE_ENABLE) {
+                m->regs[off] = 0x00000002U;
+            } else if (val == GA10B_CHRAM_UPDATE_DISABLE) {
+                m->regs[off] &= ~0x00000002U;
+            } else if (val == GA10B_CHRAM_UPDATE_CLEAR) {
+                m->regs[off] = 0U;
+            } else {
+                m->regs[off] = val;
+            }
+            return;
+        }
+        if ((off & 0xFFFFU) == GA10B_RUNLIST_PREEMPT) {
+            m->regs[off] = val & ~GA10B_RUNLIST_PREEMPT_PENDING_MASK;
+            uint32_t rlBase = off & ~0xFFFFU;
+            uint32_t chBase = (rlBase == 0x00C00000U) ? 0x00C20000U : 0x00C22000U;
+            if ((val & GA10B_RUNLIST_PREEMPT_TYPE_TSG) != 0U) {
+                uint32_t chid = val & 0xFFFU;
+                m->regs[chBase + GA10B_CHRAM_CHANNEL(chid)] &= ~GA10B_CHRAM_ACTIVE_MASK;
+            } else {
+                for (uint32_t c = 0U; c < 64U; ++c) {
+                    m->regs[chBase + GA10B_CHRAM_CHANNEL(c)] &= ~GA10B_CHRAM_ACTIVE_MASK;
+                }
+            }
+            return;
+        }
         m->regs[off] = val;
         if (off == GA10B_PRI_RINGMASTER_CMD) m->lastPriCmd = val;
         if (off == GA10B_GR_GPCS_GPCCS_ENGINE_RESET_CTL) m->gpccsRstWrites++;
+        if (off == GA10B_FB_MMU_INVALIDATE) m->invWrites++;
+        if ((off & 0xFFFFU) == GA10B_RUNLIST_SUBMIT && val != 0U) {
+            uint32_t base = off & ~0xFFFFU;
+            uint64_t lo = m->regs[base + GA10B_RUNLIST_SUBMIT_BASE_LO] & ~0x3FFU;
+            uint64_t hi = m->regs[base + GA10B_RUNLIST_SUBMIT_BASE_HI] & 0xFFU;
+            m->submittedRunlistAddrs.push_back((hi << 32U) | lo);
+        }
         if (off == GA10B_FUNC_DOORBELL_BAR0) {
             m->lastDoorbell = val;
             m->doorbellCount++;
@@ -97,7 +171,19 @@ struct MockMmio {
     static void delay(void *, uint32_t) {}
     static int pg(void *ctx, uint32_t, uint32_t) { ++static_cast<MockMmio *>(ctx)->bpmpCalls; return 0; }
     static int rst(void *ctx, uint32_t) { ++static_cast<MockMmio *>(ctx)->bpmpCalls; return 0; }
-    static int clk(void *ctx, uint32_t) { ++static_cast<MockMmio *>(ctx)->bpmpCalls; return 0; }
+    static int clk(void *ctx, uint32_t id) {
+        auto *m = static_cast<MockMmio *>(ctx);
+        ++m->bpmpCalls;
+        m->enabledClks.push_back(id);
+        return 0;
+    }
+    static int clkSet(void *ctx, uint32_t id, int64_t hz, int64_t *actualHz) {
+        auto *m = static_cast<MockMmio *>(ctx);
+        ++m->bpmpCalls;
+        m->setRates.push_back({id, hz});
+        if (actualHz) *actualHz = hz;
+        return 0;
+    }
 };
 
 static void testGmmu5Level() {
@@ -146,11 +232,14 @@ static void testGmmu5Level() {
     assert((ramin[128] & RAMIN_PDB_BIG_PAGE_64KB) != 0U);
     assert(ramin[166] == 1U && ramin[168] == ramin[128] && ramin[169] == ramin[129]);
 
-    // 8. Fault buffer decode
-    uint32_t fw[8] = {0x00123000U, 0x00000001U, 0x00456000U, 0x00000002U, 0x5566U, 0x77U, 0x40U, 0x80000202U};
+    // 8. Fault buffer decode (including client_type bit 20)
+    uint32_t fw[8] = {0x00123000U, 0x00000001U, 0x00456000U, 0x00000002U, 0x5566U, 0x77U, 0x40U, 0x80100202U};
     auto fi = NvidiaGmmu::decodeFaultEntry(fw);
     assert(fi.valid && fi.instPtr == 0x100123000ULL && fi.faultAddr == 0x200456000ULL);
-    assert(fi.engineId == 0x40U && fi.faultType == 2U && fi.clientId == 2U);
+    assert(fi.engineId == 0x40U && fi.faultType == 2U && fi.clientId == 2U && fi.clientType == 1U);
+    uint32_t fwGpc[8] = {0x00123000U, 0x00000001U, 0x00456000U, 0x00000002U, 0x5566U, 0x77U, 0x40U, 0x80001102U};
+    auto fiGpc = NvidiaGmmu::decodeFaultEntry(fwGpc);
+    assert(fiGpc.valid && fiGpc.clientId == 0x11U && fiGpc.clientType == 0U);
 
     gmmu.destroy();
     assert(mem.pages.empty());
@@ -164,7 +253,7 @@ static void testHalGa10bAndGspRm() {
     mmioState.regs[GA10B_FB_MMU_WPR1_ADDR_LO] = 0x00010000U << 4U; // 0x10000000
     mmioState.regs[GA10B_FB_MMU_WPR1_ADDR_HI] = 0x00018000U << 4U; // 0x18000000
     NvidiaMmioOps mmio{&mmioState, MockMmio::rd, MockMmio::wr, MockMmio::delay};
-    Ga10bBpmpOps bpmp{&mmioState, MockMmio::pg, MockMmio::rst, MockMmio::rst, MockMmio::clk};
+    Ga10bBpmpOps bpmp{&mmioState, MockMmio::pg, MockMmio::rst, MockMmio::rst, MockMmio::clk, MockMmio::clkSet, nullptr};
 
     HalGa10b ga(&bpmp);
     assert(ga.isIoCoherent());
@@ -174,7 +263,19 @@ static void testHalGa10bAndGspRm() {
     assert(ga.barRegion(1).physBase == 0x18000000ULL);
     assert(ga.barRegion(2).physBase == 0x03b41000ULL);
     assert(ga.irqInfo().stall0Spi == 0x44U && ga.irqInfo().nonStallSpi == 0x43U);
-    assert(ga.powerAndReset(mmio) == NNV_OK && mmioState.bpmpCalls == 4);
+    assert(ga.powerAndReset(mmio) == NNV_OK && mmioState.bpmpCalls == 8);
+    assert(mmioState.enabledClks.size() == 4U &&
+           mmioState.enabledClks[0] == GA10B_BPMP_CLK_FUSE &&
+           mmioState.enabledClks[1] == GA10B_BPMP_CLK_GPU_SYS &&
+           mmioState.enabledClks[2] == GA10B_BPMP_CLK_GPU_GPC0 &&
+           mmioState.enabledClks[3] == GA10B_BPMP_CLK_GPU_GPC1);
+    assert(mmioState.setRates.size() == 3U &&
+           mmioState.setRates[0].first == GA10B_BPMP_CLK_GPU_SYS &&
+           mmioState.setRates[0].second == GA10B_BPMP_DEFAULT_CLK_HZ &&
+           mmioState.setRates[1].first == GA10B_BPMP_CLK_GPU_GPC0 &&
+           mmioState.setRates[1].second == GA10B_BPMP_DEFAULT_CLK_HZ &&
+           mmioState.setRates[2].first == GA10B_BPMP_CLK_GPU_GPC1 &&
+           mmioState.setRates[2].second == GA10B_BPMP_DEFAULT_CLK_HZ);
     assert(ga.mcBoot0() == 0x17b000a1U);
 
     uint64_t wBase = 0, wSize = 0;
@@ -189,6 +290,14 @@ static void testHalGa10bAndGspRm() {
     assert(ga.submitRunlist(mmio, 0x00800000U, 0x0000000212345000ULL, 4U) == NNV_OK);
     assert(mmioState.regs[0x00800000U + GA10B_RUNLIST_SUBMIT_BASE_LO] == (0x12345000U | 0x2U));
     assert(mmioState.regs[0x00800000U + GA10B_RUNLIST_SUBMIT_BASE_HI] == 0x2U);
+    assert(mmioState.runlistSubmitInfoReads >= 2U);
+    mmioState.mmuCtrlReads = 0; mmioState.mmuCtrlReadBeforeInv = 0; mmioState.mmuCtrlReadAfterInv = 0;
+    mmioState.invWrites = 0; mmioState.mmuSpaceDelay = 2; mmioState.mmuEmptyDelay = 3;
+    assert(ga.invalidateMmuTlb(mmio, 0x0000000123450000ULL) == NNV_OK);
+    assert(mmioState.mmuCtrlReadBeforeInv == 3U && mmioState.mmuCtrlReadAfterInv == 4U);
+    assert(mmioState.regs[GA10B_FB_MMU_INVALIDATE] == 0x80000001U);
+    assert(ga.invalidateMmuTlb(mmio, 0ULL) == NNV_OK);
+    assert(mmioState.regs[GA10B_FB_MMU_INVALIDATE] == 0x80000003U);
     assert(ga.ringDoorbell(mmio, 0U, 0x1ABCDU) == NNV_OK);
     assert(mmioState.lastDoorbell == 0x00000BCDU); // 12-bit vector mask
     assert(ga.readGpuTimerNs(mmio) == 0x0000000100001234ULL);
@@ -356,6 +465,22 @@ static void testEndToEndClientAndChannel() {
     // Teardown cleanly -> zero leaked mock pages
     NativeNvidiaDestroyChannelReq dReq{{NATIVE_NV_ABI_VERSION, NNV_SEL_DESTROY_CHANNEL, sizeof(NativeNvidiaDestroyChannelReq), 0}, cResp.channelHandle, 0};
     assert(core.client().dispatch(NNV_SEL_DESTROY_CHANNEL, &dReq, sizeof(dReq), nullptr, nullptr) == NNV_OK);
+    // Verify ping-pong runlist buffers alternate physical addresses without mutating the live page
+    NvidiaRunlistTarget ceTgt{};
+    ceTgt.configured = true; ceTgt.runlistId = 1U; ceTgt.rlengId = 0U;
+    ceTgt.rlPriBase = 0x00800000U; ceTgt.chramBase = 0x00820000U; ceTgt.intrId = 31U;
+    core.channels().configureRunlistTargets(NvidiaRunlistTarget{}, ceTgt);
+    mmioState.submittedRunlistAddrs.clear();
+    mmioState.rlPendingDelay = 1;
+    uint32_t h1 = 0, h2 = 0;
+    assert(core.channels().createChannel(0xC7B5U, 64, 0, &h1, nullptr, nullptr, nullptr) == NNV_OK);
+    assert(core.channels().createChannel(0xC7B5U, 64, 1, &h2, nullptr, nullptr, nullptr) == NNV_OK);
+    assert(mmioState.submittedRunlistAddrs.size() == 2U);
+    assert(mmioState.submittedRunlistAddrs[0] != mmioState.submittedRunlistAddrs[1]);
+    assert(core.channels().destroyChannel(h1) == NNV_OK);
+    assert(core.channels().destroyChannel(h2) == NNV_OK);
+    assert(mmioState.submittedRunlistAddrs.size() == 3U);
+    assert(mmioState.submittedRunlistAddrs[2] == mmioState.submittedRunlistAddrs[0]);
     NativeNvidiaUnmapBoReq uReq{{NATIVE_NV_ABI_VERSION, NNV_SEL_UNMAP_BO, sizeof(NativeNvidiaUnmapBoReq), 0}, mResp.gpuVa, 16384};
     assert(core.client().dispatch(NNV_SEL_UNMAP_BO, &uReq, sizeof(uReq), nullptr, nullptr) == NNV_OK);
     assert(core.client().dispatch(NNV_SEL_FREE_BO, &fReq, sizeof(fReq), nullptr, nullptr) == NNV_OK);
@@ -572,16 +697,45 @@ static void testGr0GoldenCtxAndRouting() {
     };
     assert(hasReg(0x418380U) && hasReg(0x419eacU) && !hasReg(0x418384U));
 
-    // 3. ctx_header + RAMIN GR pointer + NVC797 64-bit report semaphore pushbuf.
+    // 3. ctx_header + main header + RAMIN GR/method pointers + NVC797 64-bit report semaphore pushbuf.
     uint32_t hdr[0x300U / 4U]{};
     HalGa10b::initGrCtxHeader(hdr, 0x100008000ULL, 0x100009000ULL, 0x10000A000ULL);
     assert(hdr[0x0cU / 4U] == 0x21U && hdr[0x1cU / 4U] == 1U && hdr[0xa0U / 4U] == 2U);
     assert(hdr[0x78U / 4U] == 1U && hdr[0x7cU / 4U] == 0x00008000U);
     assert(hdr[0xa4U / 4U] == 0x0000A000U && hdr[0xa8U / 4U] == 1U);
 
+    uint32_t mainHdr[0x300U / 4U]{};
+    mainHdr[0x08U / 4U] = 2U;
+    mainHdr[0x3cU / 4U] = 0xFFFFU;
+    mainHdr[0xe4U / 4U] = 2U;
+    mainHdr[0xfcU / 4U] = 0x600dc0deU;
+    mainHdr[0x100U / 4U] = 0xdeadce11U;
+    mainHdr[0x1fcU / 4U] = 0xfaceb00cU;
+    mainHdr[0x200U / 4U] = 0x0baff1edU;
+    mainHdr[0x2fcU / 4U] = 0xca5cadedU;
+    mainHdr[0xd0U / 4U] = 9U;
+    mainHdr[0xf4U / 4U] = 7U;
+    mainHdr[0xf8U / 4U] = 5U;
+    HalGa10b::initMainGrCtxHeaderPreSave(mainHdr);
+    assert(mainHdr[0x1cU / 4U] == 1U && mainHdr[0x20U / 4U] == 0U && mainHdr[0x60U / 4U] == 0U);
+    HalGa10b::initMainGrCtxHeaderFields(mainHdr, 0x100009000ULL, 0x10000A000ULL, 0U);
+    assert(mainHdr[0x08U / 4U] == 2U && mainHdr[0xe4U / 4U] == 2U);
+    assert(mainHdr[0xfcU / 4U] == 0x600dc0deU && mainHdr[0x100U / 4U] == 0xdeadce11U);
+    assert(mainHdr[0x1fcU / 4U] == 0xfaceb00cU && mainHdr[0x200U / 4U] == 0x0baff1edU);
+    assert(mainHdr[0x2fcU / 4U] == 0xca5cadedU);
+    assert(mainHdr[0x1cU / 4U] == 1U && mainHdr[0xa0U / 4U] == 2U);
+    assert(mainHdr[0x80U / 4U] == 0U && mainHdr[0x84U / 4U] == 1U);
+    assert((mainHdr[0x3cU / 4U] & (1U << 3U)) == 0U && mainHdr[0x3cU / 4U] == 0xFFF7U);
+    assert(mainHdr[0xd0U / 4U] == 0U && mainHdr[0xd4U / 4U] == 0U && mainHdr[0xd8U / 4U] == 0U &&
+           mainHdr[0xdcU / 4U] == 0U && mainHdr[0xf4U / 4U] == 0U && mainHdr[0xf8U / 4U] == 0U);
+    assert(mainHdr[0x14U / 4U] == 0x00009000U && mainHdr[0x18U / 4U] == 1U);
+    assert(mainHdr[0xa4U / 4U] == 0x0000A000U && mainHdr[0xa8U / 4U] == 1U);
+
     uint32_t ramin[256]{};
     HalGa10b::setRaminGrPtr(ramin, 0x10000B000ULL);
+    HalGa10b::setRaminEngMethodBuffer(ramin, 0x0000000100104000ULL);
     assert(ramin[132U] == 0x0000B004U && ramin[133U] == 1U);
+    assert(ramin[136U] == 0x00104000U && ramin[137U] == 1U);
 
     uint32_t pb3d[16]{};
     uint32_t pb3dLen = 0U;
@@ -620,10 +774,34 @@ static void testGr0GoldenCtxAndRouting() {
             }
             if (off == GA10B_GR_GPCCS_CPUCTL_ALIAS) g->gpccsStartVal = val;
             if (off == GA10B_GR_FECS_METHOD_PUSH) g->lastMethod = val;
+            // Simulate CTXSW_RESET_CTL wiping context-switched SYS/GPC/ROP/ZBC registers!
+            if ((off == GA10B_GR_FECS_CTXSW_RESET_CTL && val == 0x00000010U) ||
+                (off == GA10B_GR_GPCCS_CTXSW_RESET_CTL && val == 0x00000020U)) {
+                g->regs[GA10B_GR_RSTR2D_MAP_TABLE_CFG] = 0U;
+                g->regs[GA10B_GR_RSTR2D_GPC_MAP(0U)] = 0U;
+                g->regs[GA10B_GR_RSTR2D_GPC_MAP(1U)] = 0U;
+                g->regs[GA10B_GR_CRSTR_MAP_TABLE_CFG] = 0U;
+                g->regs[GA10B_GR_PPCS_WWDX_MAP_TABLE_CFG] = 0U;
+                g->regs[GA10B_GR_PD_NUM_TPC_PER_GPC(0U)] = 0U;
+                g->regs[GA10B_GR_DS_NUM_TPC_PER_GPC(0U)] = 0U;
+                g->regs[GA10B_GR_CWD_FS] = 0U;
+                g->regs[GA10B_GR_GPCS_MMU_NUM_ACTIVE_LTCS] = 0U;
+                for (uint32_t w = 0U; w < 4U; ++w) {
+                    g->regs[GA10B_GR_ROPS_CROP_ZBC_COLOR(w)] = 0U;
+                }
+            }
         }
     } grMock;
     NvidiaMmioOps grMmio{&grMock, GrMock::rd, GrMock::wr, MockMmio::delay};
     HalGa10b ga;
+    // Verify early clock gating & BAR2 bind helpers.
+    Ga10bTopDevice mockDev{};
+    mockDev.rlPriBase = 0x00800000U;
+    assert(ga.loadEarlyClockGatingProd(grMmio, &mockDev, 1U) == NNV_OK);
+    assert(grMock.regs[0x001200a8U] == 0U && grMock.regs[0x00100d14U] == 0x00010c20U);
+    assert(grMock.regs[0x00800050U] == 0x00004042U && grMock.regs[0x00800054U] == 0U);
+    assert(ga.bindBar2Block(grMmio, 0x0000000123456000ULL) == NNV_OK);
+    assert(grMock.regs[GA10B_BUS_BAR2_BLOCK] == (0xA0000000U | 0x00123456U));
     assert(ga.postAcrLtcAndFlushInit(grMmio, 0x12345000ULL) == NNV_OK);
     assert(grMock.regs.find(GA10B_LTC_TSTG_SET_MGMT_3) == grMock.regs.end());
     assert(grMock.regs.find(GA10B_FB_NISO_FLUSH_SYSMEM_ADDR) == grMock.regs.end());
@@ -648,7 +826,7 @@ static void testGr0GoldenCtxAndRouting() {
     assert(grMock.regs[GA10B_GR_RSTR2D_GPC_MAP(1U)] == 0x00000020U);
     assert(grMock.regs[GA10B_GR_RSTR2D_MAP_TABLE_CFG] == 0x0803U);
     assert(grMock.regs[GA10B_GR_GPCS_TPCS_TPCCS_TPC_EXCEPTION_EN] == 0x16U);
-    assert(grMock.regs[GA10B_GR_GPCS_GPCCS_GPC_EXCEPTION_EN] == 0xFC0F6004U);
+    assert(grMock.regs[GA10B_GR_GPCS_GPCCS_GPC_EXCEPTION_EN] == 0xFC0F603FU);
     assert(grMock.regs[GA10B_GR_GPCS_ROPS_ZROP_HWW_ESR] == 0xC0000000U);
     assert(grMock.regs[GA10B_GR_GPCS_ROPS_CROP_HWW_ESR] == 0xC0000000U);
     assert(grMock.regs[0x00409134U] == 0x00000140U && grMock.regs[0x0041bc98U] == 0x0000c242U);
@@ -686,10 +864,21 @@ static void testGr0GoldenCtxAndRouting() {
     gctx.goldenGrCtxBytes = 0x20000U;
     assert(ga.buildAndSaveGoldenGrCtx(grMmio, net, gctx, nullptr) == NNV_OK);
     assert(grMock.regs[GA10B_GR_GPCCS_CTXSW_RESET_CTL] == 0x00000A20U);
+    assert(grMock.regs[GA10B_GR_RSTR2D_MAP_TABLE_CFG] == 0x0803U);
+    assert(grMock.regs[GA10B_GR_RSTR2D_GPC_MAP(0U)] == 0x02008020U);
+    assert(grMock.regs[GA10B_GR_RSTR2D_GPC_MAP(1U)] == 0x00000020U);
+    assert(grMock.regs[GA10B_GR_CRSTR_MAP_TABLE_CFG] == 0x0803U);
+    assert(grMock.regs[GA10B_GR_PPCS_WWDX_MAP_TABLE_CFG] == 0x0803U);
+    assert(grMock.regs[GA10B_GR_PD_NUM_TPC_PER_GPC(0U)] == 0x44U);
+    assert(grMock.regs[GA10B_GR_DS_NUM_TPC_PER_GPC(0U)] == 0x44U);
+    assert(grMock.regs[GA10B_GR_CWD_FS] == 0x0802U);
+    assert(grMock.regs[GA10B_GR_GPCS_MMU_NUM_ACTIVE_LTCS] == 2U);
     assert(grMock.regs[0x00401000U] == 0xBBBB0001U);
     assert(grMock.regs[GA10B_GR_PIPE_BUNDLE_CONFIG] == 0U);
     assert(grMock.regs[GA10B_GR_MME_SHADOW_RAM_INDEX] == (0x80000000U | 0x0200U));
     assert(grMock.regs[GA10B_GR_FECS_CURRENT_CTX] == 0U);
+    assert(grMock.regs[GA10B_GR_GPCS_TPCS_TEX_RM_CB_0] == static_cast<uint32_t>(gctx.attribVa >> 12U));
+    assert(grMock.regs[GA10B_GR_GPCS_TPCS_TEX_RM_CB_1] == (((gctx.attribSize / 128U) & 0x1FFFFFU) | 0x80000000U));
 
     // 5. Dynamic runlist target routing: 0xC797/0xC7C0 -> rlId=0 (with GR ctx), 0xC7B5 -> rlId=1.
     MockMem mctx;
@@ -699,22 +888,45 @@ static void testGr0GoldenCtxAndRouting() {
     MockMmio rm;
     NvidiaMmioOps rMmio{&rm, MockMmio::rd, MockMmio::wr, MockMmio::delay};
     assert(core.attach(&ga, rMmio, ptAlloc, boOps));
-    // Verify coherent mapBo sets GMMU_PTE_VOL_TRUE (bit 3 = 0x8U) on the leaf 4 KiB PTE.
-    uint32_t volBo = 0U;
-    uint64_t volVa = 0ULL;
-    assert(core.memory().allocBo(4096U, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &volBo, nullptr, nullptr) == NNV_OK);
-    assert(core.memory().mapBo(volBo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, NNV_MEM_FLAG_COHERENT, &volVa, nullptr) == NNV_OK);
+    // Verify non-volatile coherent mapBo leaves GMMU_PTE_VOL_TRUE == 0 (L2 cached),
+    // while explicit NNV_MEM_FLAG_VOLATILE sets GMMU_PTE_VOL_TRUE == 1 (L2 bypass).
+    uint32_t cohBo = 0U, volBo = 0U;
+    uint64_t cohVa = 0ULL, volVa = 0ULL;
+    assert(core.memory().allocBo(4096U, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &cohBo, nullptr, nullptr) == NNV_OK);
+    assert(core.memory().mapBo(cohBo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, NNV_MEM_FLAG_COHERENT, &cohVa, nullptr) == NNV_OK);
+    assert(core.memory().allocBo(4096U, NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_VOLATILE, NNV_PAGE_SIZE_4K, &volBo, nullptr, nullptr) == NNV_OK);
+    assert(core.memory().mapBo(volBo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 0ULL, NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_VOLATILE, &volVa, nullptr) == NNV_OK);
     auto readPdePa = [&](uint64_t tblPa, uint32_t idx) -> uint64_t {
         auto *w = static_cast<const uint32_t *>(mctx.pages.at(tblPa).ptr) + idx * 2U;
         return ((static_cast<uint64_t>(w[1]) << 24U) | ((w[0] >> 8U) & 0x00FFFFFFU)) << 12U;
     };
-    uint64_t pde2Pa = readPdePa(core.gmmu().rootPdbPhys(), static_cast<uint32_t>((volVa >> 47U) & 0x3ULL));
-    uint64_t pde1Pa = readPdePa(pde2Pa, static_cast<uint32_t>((volVa >> 38U) & 0x1FFULL));
-    uint64_t pde0Pa = readPdePa(pde1Pa, static_cast<uint32_t>((volVa >> 29U) & 0x1FFULL));
-    auto *pde0W = static_cast<const uint32_t *>(mctx.pages.at(pde0Pa).ptr) + static_cast<uint32_t>((volVa >> 21U) & 0xFFULL) * 4U;
-    uint64_t ptPa = ((static_cast<uint64_t>(pde0W[3]) << 24U) | ((pde0W[2] >> 8U) & 0x00FFFFFFU)) << 12U;
-    auto *pteW = static_cast<const uint32_t *>(mctx.pages.at(ptPa).ptr) + static_cast<uint32_t>((volVa >> 12U) & 0x1FFULL) * 2U;
-    assert((pteW[0] & GMMU_PTE_VALID_TRUE) != 0U && (pteW[0] & GMMU_PTE_VOL_TRUE) != 0U);
+    auto readPteW0 = [&](uint64_t va) -> uint32_t {
+        uint64_t pde2Pa = readPdePa(core.gmmu().rootPdbPhys(), static_cast<uint32_t>((va >> 47U) & 0x3ULL));
+        uint64_t pde1Pa = readPdePa(pde2Pa, static_cast<uint32_t>((va >> 38U) & 0x1FFULL));
+        uint64_t pde0Pa = readPdePa(pde1Pa, static_cast<uint32_t>((va >> 29U) & 0x1FFULL));
+        auto *pde0W = static_cast<const uint32_t *>(mctx.pages.at(pde0Pa).ptr) + static_cast<uint32_t>((va >> 21U) & 0xFFULL) * 4U;
+        uint64_t ptPa = ((static_cast<uint64_t>(pde0W[3]) << 24U) | ((pde0W[2] >> 8U) & 0x00FFFFFFU)) << 12U;
+        auto *pteW = static_cast<const uint32_t *>(mctx.pages.at(ptPa).ptr) + static_cast<uint32_t>((va >> 12U) & 0x1FFULL) * 2U;
+        return pteW[0];
+    };
+    uint32_t cohPte0 = readPteW0(cohVa);
+    uint32_t volPte0 = readPteW0(volVa);
+    assert((cohPte0 & GMMU_PTE_VALID_TRUE) != 0U && (cohPte0 & GMMU_PTE_APERTURE_SYSMEM_COH) == GMMU_PTE_APERTURE_SYSMEM_COH && (cohPte0 & GMMU_PTE_VOL_TRUE) == 0U);
+    assert((volPte0 & GMMU_PTE_VALID_TRUE) != 0U && (volPte0 & GMMU_PTE_APERTURE_SYSMEM_COH) == GMMU_PTE_APERTURE_SYSMEM_COH && (volPte0 & GMMU_PTE_VOL_TRUE) != 0U);
+    for (uint64_t goff = 0ULL; goff < NNV_AUTO_VA_GUARD_BYTES; goff += NNV_PAGE_SIZE_4K) {
+        uint64_t gpa = 0ULL;
+        assert(core.gmmu().translate(cohVa + 4096ULL + goff, &gpa));
+        assert((readPteW0(cohVa + 4096ULL + goff) & GMMU_PTE_READ_ONLY_TRUE) != 0U);
+        assert(core.gmmu().translate(volVa + 4096ULL + goff, &gpa));
+        assert((readPteW0(volVa + 4096ULL + goff) & GMMU_PTE_READ_ONLY_TRUE) != 0U);
+    }
+    assert(!core.gmmu().translate(volVa + 4096ULL + NNV_AUTO_VA_GUARD_BYTES, nullptr));
+    assert(core.memory().unmapBo(cohVa, 4096ULL) == NNV_OK);
+    assert(!core.gmmu().translate(cohVa, nullptr) && !core.gmmu().translate(cohVa + 4096ULL, nullptr));
+    assert(core.memory().freeBo(cohBo) == NNV_OK);
+    assert(core.memory().unmapBo(volVa, 4096ULL) == NNV_OK);
+    assert(!core.gmmu().translate(volVa, nullptr) && !core.gmmu().translate(volVa + 4096ULL, nullptr));
+    assert(core.memory().freeBo(volBo) == NNV_OK);
     assert(ga.initFbHw(rMmio, 0x12AD57000ULL, 0x10AE79000ULL, 0x10A731000ULL) == NNV_OK);
     assert(rm.regs[GA10B_FB_NISO_FLUSH_SYSMEM_ADDR] == 0x012AD570U);
     assert(rm.regs[GA10B_FB_MMU_DEBUG_WR] == (0x2U | (0x0010AE79U << 4U)));
@@ -724,10 +936,36 @@ static void testGr0GoldenCtxAndRouting() {
     NvidiaRunlistTarget ceT{true, 1U, 0U, 0x00C00400U, 0x00C22000U, 31U};
     core.channels().configureRunlistTargets(grT, ceT);
     std::vector<uint8_t> golden(4096U, 0x5AU);
+    auto *goldenW = reinterpret_cast<uint32_t *>(golden.data());
+    goldenW[0x08U / 4U] = 2U;
+    goldenW[0xe4U / 4U] = 2U;
+    goldenW[0xfcU / 4U] = 0x600dc0deU;
+    goldenW[0x1fcU / 4U] = 0xfaceb00cU;
     core.channels().setGrGoldenContext(golden.data(), static_cast<uint32_t>(golden.size()), 0x1001C0000ULL);
+    core.channels().setBar2EngMethodBufferPool(GA10B_BAR2_ENG_METHOD_VA_BASE, GA10B_ENG_METHOD_BUF_BYTES);
 
     uint32_t hCe = 0U, idCe = 0U, hGr = 0U, idGr = 0U, hComp = 0U, idComp = 0U;
     assert(core.channels().createChannel(0xC7B5U, 64U, 0U, &hCe, &idCe, nullptr, nullptr) == NNV_OK);
+    // Verify BAR2 VM maps all 64 eng_method_buffer slots and GA10B_BAR2_FAULT_BUF_VA without overlap.
+    {
+        MockMem bar2Pool;
+        GmmuPageAllocator bar2Alloc{&bar2Pool, MockMem::allocPage, MockMem::freePage};
+        NvidiaGmmu bar2Gmmu;
+        assert(bar2Gmmu.init(bar2Alloc, true, GA10B_BAR2_VA_START, GA10B_BAR2_VA_END));
+        GmmuMapAttrs bar2Attrs{};
+        bar2Attrs.coherent = true;
+        bar2Attrs.vol = true;
+        for (uint32_t ci = 0U; ci < NNV_MAX_CHANNELS; ++ci) {
+            uint64_t va = GA10B_BAR2_ENG_METHOD_VA_BASE + static_cast<uint64_t>(ci) * GA10B_ENG_METHOD_BUF_BYTES;
+            assert(va + GA10B_ENG_METHOD_BUF_BYTES <= GA10B_BAR2_FAULT_BUF_VA);
+            assert(bar2Gmmu.mapRange(va, 0x20000000ULL + static_cast<uint64_t>(ci) * GA10B_ENG_METHOD_BUF_BYTES,
+                                     GA10B_ENG_METHOD_BUF_BYTES, NNV_PAGE_SIZE_4K, bar2Attrs) == NNV_OK);
+        }
+        assert(bar2Gmmu.mapRange(GA10B_BAR2_FAULT_BUF_VA, 0x20400000ULL,
+                                 GA10B_FAULT_BUF_BYTES, NNV_PAGE_SIZE_4K, bar2Attrs) == NNV_OK);
+        uint64_t fbPa = 0ULL;
+        assert(bar2Gmmu.translate(GA10B_BAR2_FAULT_BUF_VA, &fbPa) && fbPa == 0x20400000ULL);
+    }
     assert(core.channels().createChannel(0xC797U, 64U, 0U, &hGr, &idGr, nullptr, nullptr) == NNV_OK);
     assert(core.channels().createChannel(0xC7C0U, 64U, 0U, &hComp, &idComp, nullptr, nullptr) == NNV_OK);
     const NvidiaChannelSlot *sCe = core.channels().findChannel(hCe);
@@ -741,10 +979,26 @@ static void testGr0GoldenCtxAndRouting() {
     assert(rm.regs[0x00C00400U + GA10B_RUNLIST_SUBMIT] == 2U);
     assert(rm.regs[0x00C00000U + GA10B_RUNLIST_SUBMIT] == 4U);
     auto *grCtxCopy = static_cast<uint8_t *>(core.memory().findBo(sGr->grCtxBo)->cpuVirt);
+    auto *grCtxW = reinterpret_cast<uint32_t *>(grCtxCopy);
     assert(grCtxCopy[0] == 0x5AU && grCtxCopy[4095] == 0x5AU);
+    assert(grCtxW[0x08U / 4U] == 2U && grCtxW[0xe4U / 4U] == 2U);
+    assert(grCtxW[0xfcU / 4U] == 0x600dc0deU && grCtxW[0x1fcU / 4U] == 0xfaceb00cU);
+    assert(grCtxW[0x1cU / 4U] == 1U && grCtxW[0xa0U / 4U] == 2U && grCtxW[0x84U / 4U] == 1U);
+    assert(grCtxW[0xa4U / 4U] == 0x001C0000U && grCtxW[0xa8U / 4U] == 1U);
+    assert(grCtxW[0x14U / 4U] == static_cast<uint32_t>(sGr->patchCtxGpuVa));
+    auto *grRaminW = static_cast<uint32_t *>(core.memory().findBo(sGr->raminBo)->cpuVirt);
+    uint64_t expectMb = GA10B_BAR2_ENG_METHOD_VA_BASE + static_cast<uint64_t>(sGr->hwChannelId) * GA10B_ENG_METHOD_BUF_BYTES;
+    assert(grRaminW[136U] == static_cast<uint32_t>(expectMb) && grRaminW[137U] == static_cast<uint32_t>(expectMb >> 32U));
+    // Simulate active channel on PBDMA+engine (0xC6) before teardown -> must TSG-preempt, clear CHRAM, and avoid reusing hwChid.
+    rm.regs[0x00C20000U + GA10B_CHRAM_CHANNEL(idGr)] = 0x000000C6U;
     assert(core.channels().destroyChannel(hGr) == NNV_OK);
-    assert(rm.regs[0x00C20000U + GA10B_CHRAM_CHANNEL(idGr)] == GA10B_CHRAM_UPDATE_DISABLE);
+    assert(rm.regs[0x00C00000U + GA10B_RUNLIST_PREEMPT] == (GA10B_RUNLIST_PREEMPT_TYPE_TSG | idGr));
+    assert(rm.regs[0x00C20000U + GA10B_CHRAM_CHANNEL(idGr)] == 0U);
     assert(rm.regs[0x00C00000U + GA10B_RUNLIST_SUBMIT] == 2U);
+    uint32_t hGr2 = 0U, idGr2 = 0U;
+    assert(core.channels().createChannel(0xC797U, 64U, 0U, &hGr2, &idGr2, nullptr, nullptr) == NNV_OK);
+    assert(idGr2 != idGr);
+    assert(core.channels().destroyChannel(hGr2) == NNV_OK);
     assert(core.channels().destroyChannel(hComp) == NNV_OK);
     assert(rm.regs[0x00C00000U + GA10B_RUNLIST_SUBMIT] == 0U);
     assert(core.channels().destroyChannel(hCe) == NNV_OK);
@@ -979,6 +1233,25 @@ static void testPhaseDImportSyncCleanupAndScale() {
     assert(core->gmmu().translate(impVa + 0U, &pa, nullptr, &coh) && pa == sgPages[0] && coh);
     assert(core->gmmu().translate(impVa + 4096ULL, &pa, nullptr, &coh) && pa == sgPages[1] && coh);
     assert(core->gmmu().translate(impVa + 8192ULL, &pa, nullptr, &coh) && pa == sgPages[2] && coh);
+    auto readPteW0ForGmmu = [&](uint64_t va) -> uint32_t {
+        auto readPde = [&](uint64_t tblPa, uint32_t idx) -> uint64_t {
+            auto *w = static_cast<const uint32_t *>(mctx.pages.at(tblPa).ptr) + idx * 2U;
+            return ((static_cast<uint64_t>(w[1]) << 24U) | ((w[0] >> 8U) & 0x00FFFFFFU)) << 12U;
+        };
+        uint64_t pde2Pa = readPde(core->gmmu().rootPdbPhys(), static_cast<uint32_t>((va >> 47U) & 0x3ULL));
+        uint64_t pde1Pa = readPde(pde2Pa, static_cast<uint32_t>((va >> 38U) & 0x1FFULL));
+        uint64_t pde0Pa = readPde(pde1Pa, static_cast<uint32_t>((va >> 29U) & 0x1FFULL));
+        auto *pde0W = static_cast<const uint32_t *>(mctx.pages.at(pde0Pa).ptr) + static_cast<uint32_t>((va >> 21U) & 0xFFULL) * 4U;
+        uint64_t ptPa = ((static_cast<uint64_t>(pde0W[3]) << 24U) | ((pde0W[2] >> 8U) & 0x00FFFFFFU)) << 12U;
+        auto *pteW = static_cast<const uint32_t *>(mctx.pages.at(ptPa).ptr) + static_cast<uint32_t>((va >> 12U) & 0x1FFULL) * 2U;
+        return pteW[0];
+    };
+    for (uint64_t goff = 0ULL; goff < NNV_AUTO_VA_GUARD_BYTES; goff += NNV_PAGE_SIZE_4K) {
+        assert(core->gmmu().translate(impVa + impLen + goff, &pa, nullptr, &coh) && coh);
+        uint32_t gpte0 = readPteW0ForGmmu(impVa + impLen + goff);
+        assert((gpte0 & GMMU_PTE_VALID_TRUE) != 0U && (gpte0 & GMMU_PTE_READ_ONLY_TRUE) != 0U);
+    }
+    assert(!core->gmmu().translate(impVa + impLen + NNV_AUTO_VA_GUARD_BYTES, &pa));
 
     // 2. Ownership enforcement + NNV_SEL_SYNC_BO + NNV_SEL_IMPORT_USER_RANGE host stub.
     NativeNvidiaSyncBoReq sreq{};
@@ -1011,6 +1284,7 @@ static void testPhaseDImportSyncCleanupAndScale() {
     assert(core->memory().freeBo(impBo, 1U, true) == NNV_OK);
     assert(releaseCalls == 1U);
     assert(!core->gmmu().translate(impVa, &pa));
+    assert(!core->gmmu().translate(impVa + impLen, &pa));
 
     // 3. Per-client channel + BO + imported BO cleanup leaves other client intact.
     uint32_t c1Bo = 0U, c2Bo = 0U, c1Imp = 0U, c1Ch = 0U, c2Ch = 0U;
@@ -1031,10 +1305,94 @@ static void testPhaseDImportSyncCleanupAndScale() {
     assert(!core->memory().findBo(c1Bo) && !core->memory().findBo(c1Imp) && core->memory().findBo(c2Bo));
     assert(!core->gmmu().translate(c1Va, &pa) && core->gmmu().translate(c2Va, &pa));
 
-    // 4. Verify 2048-BO capacity (allocate up to table full and free cleanly).
+    // Verify PTE_VOL == 0 for non-volatile coherent BOs and PTE_VOL == 1 for explicit volatile BOs.
+    {
+        uint32_t cBo = 0U, vBo = 0U;
+        uint64_t cVa = 0ULL, vVa = 0ULL;
+        const uint64_t testPa[1] = {0x0000000200100000ULL};
+        assert(core->memory().importExternalPages(testPa, 1U, userBacking.data(), NNV_MEM_FLAG_COHERENT,
+                                                  1U, nullptr, nullptr, &cBo, &cVa, nullptr) == NNV_OK);
+        assert(core->memory().importExternalPages(testPa, 1U, userBacking.data(), NNV_MEM_FLAG_COHERENT | NNV_MEM_FLAG_VOLATILE,
+                                                  1U, nullptr, nullptr, &vBo, &vVa, nullptr) == NNV_OK);
+        assert((core->memory().findBo(cBo)->memFlags & NNV_MEM_FLAG_VOLATILE) == 0U);
+        assert((core->memory().findBo(vBo)->memFlags & NNV_MEM_FLAG_VOLATILE) != 0U);
+        assert(core->memory().freeBo(cBo, 1U, true) == NNV_OK);
+        assert(core->memory().freeBo(vBo, 1U, true) == NNV_OK);
+    }
+
+    // Verify configureCbc, flushL2, LTC L2 bypass clear, TEX_RM_CB_0/1, and build3dClearAndSem64Pushbuf.
+    {
+        rm.regs[GA10B_LTC_TSTG_SET_MGMT_2] = GA10B_LTC_TSTG_SET_MGMT_2_L2_BYPASS | 0x42U;
+        assert(ga.configureFbAtomicMode(rMmio) == NNV_OK);
+        assert((rm.regs[GA10B_LTC_TSTG_SET_MGMT_2] & GA10B_LTC_TSTG_SET_MGMT_2_L2_BYPASS) == 0U);
+        assert((rm.regs[GA10B_LTC_TSTG_SET_MGMT_2] & 0x42U) == 0x42U);
+
+        uint32_t cbcMax = 0U;
+        assert(ga.configureCbc(rMmio, 0x0000000100100000ULL, 256U * 1024U, 512U, &cbcMax) == NNV_OK);
+        assert(rm.regs[GA10B_FB_MMU_CBC_TOP] == (256U * 1024U) / 4096U);
+        assert(rm.regs[GA10B_FB_MMU_CBC_BASE] == 0x0000000100100000ULL / 4096U);
+        assert(cbcMax == (GA10B_FB_MMU_CBC_MAX_SAFE | 512U));
+        assert(rm.regs[GA10B_LTC_CBC_CTRL2] == 0U && rm.regs[GA10B_LTC_CBC_CTRL3] == 511U);
+        assert(ga.configureCbc(rMmio, 0x1001000ULL, 256U * 1024U, 512U) == NNV_ERR_INVALID_ARG);
+        assert(ga.flushL2(rMmio, true) == NNV_OK);
+        assert(rm.regs[GA10B_FLUSH_L2_FLUSH_DIRTY] == 1U);
+        assert(rm.regs[GA10B_FLUSH_L2_SYSTEM_INVALIDATE] == 1U);
+
+        const uint32_t clrBits[4] = {0x3e800000U, 0x3f000000U, 0x3f400000U, 0x3f800000U};
+        uint32_t pb[128]{};
+        uint32_t pbWords = 0U;
+        assert(HalGa10b::build3dClearAndSem64Pushbuf(
+                   pb, 128U, 0x102000000ULL, 256U, 64U, 64U, clrBits, 0x103000000ULL, 0x55ULL, &pbWords) == NNV_OK);
+        assert(pbWords > 40U && pbWords <= 104U);
+        assert(pb[0] == ((1U << 29U) | (1U << 16U) | (0U << 13U)) && pb[1] == 0xC797U);
+        // Walk every packet header and verify exact clc797.h method offsets (catching 0x0244/0x0ff0/0x036c typos).
+        auto isAllowedMthd = [](uint32_t m) -> bool {
+            if (m == 0x0244U || m == 0x0ff0U || m == 0x036cU) return false;
+            if (m >= 0x19e0U && m <= 0x19fcU) return true;
+            if (m >= 0x0850U && m <= 0x09d0U && ((m - 0x0810U) % 64U) == 0U) return true;
+            if (m >= 0x0800U && m <= 0x0820U) return true;
+            if (m >= 0x0e00U && m <= 0x0e08U) return true;
+            if (m >= 0x0d6cU && m <= 0x0d70U) return true;
+            if (m >= 0x0d80U && m <= 0x0d8cU) return true;
+            if (m >= 0x0158U && m <= 0x0168U) return true;
+            switch (m) {
+                case 0x0000U: case 0x0310U: case 0x19ccU: case 0x0218U: case 0x10fcU:
+                case 0x1290U: case 0x12d8U: case 0x12dcU: case 0x0facU: case 0x0f90U:
+                case 0x121cU: case 0x1a00U: case 0x1538U: case 0x0ff4U: case 0x0ff8U:
+                case 0x194cU: case 0x1944U: case 0x10f8U: case 0x19d0U:
+                    return true;
+                default:
+                    return false;
+            }
+        };
+        uint32_t cur = 0U;
+        bool sawSpa = false, sawCtSel = false, sawScissor = false, sawClearVal = false, sawClipH = false, sawClipV = false, sawZtSel = false;
+        while (cur < pbWords) {
+            uint32_t hdr = pb[cur++];
+            assert((hdr >> 29U) == 1U && ((hdr >> 13U) & 0x7U) == GA10B_SUBCH_3D);
+            uint32_t cnt = (hdr >> 16U) & 0x1FFFU;
+            uint32_t baseMthd = (hdr & 0xFFFU) << 2U;
+            assert(cnt > 0U && cur + cnt <= pbWords);
+            for (uint32_t k = 0U; k < cnt; ++k) {
+                uint32_t m = baseMthd + k * 4U;
+                assert(isAllowedMthd(m));
+                if (m == 0x0310U) sawSpa = true;
+                if (m == 0x121cU) sawCtSel = true;
+                if (m == 0x0e00U) sawScissor = true;
+                if (m == 0x0d80U) sawClearVal = true;
+                if (m == 0x0ff4U) sawClipH = true;
+                if (m == 0x0ff8U) sawClipV = true;
+                if (m == 0x1538U) sawZtSel = true;
+            }
+            cur += cnt;
+        }
+        assert(cur == pbWords && sawSpa && sawCtSel && sawScissor && sawClearVal && sawClipH && sawClipV && sawZtSel);
+    }
+
+    // 4. Verify 4096-BO capacity (allocate up to table full and free cleanly).
     std::vector<uint32_t> bulkBos;
     uint32_t liveBefore = core->memory().liveBoCount();
-    assert(NNV_MAX_BOS == 2048U && NNV_MAX_MAPPINGS == 2048U && NNV_MAX_CHANNELS == 64U);
+    assert(NNV_MAX_BOS == 4096U && NNV_MAX_MAPPINGS == 4096U && NNV_MAX_CHANNELS == 64U);
     for (uint32_t i = liveBefore; i < NNV_MAX_BOS; ++i) {
         uint32_t h = 0U;
         assert(core->memory().allocBo(4096U, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &h, nullptr, nullptr, 30U) == NNV_OK);
