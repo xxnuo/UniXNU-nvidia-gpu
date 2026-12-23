@@ -152,6 +152,7 @@ static bool nvacc_kprintf_enabled(void) {
 struct UserImportCtx {
 	IOMemoryDescriptor *desc;
 	IOMemoryMap *kmap;
+	bool needsComplete;
 };
 
 static void releaseUserImport(void *ctx, void *, uint64_t) {
@@ -163,7 +164,9 @@ static void releaseUserImport(void *ctx, void *, uint64_t) {
 		ic->kmap->release();
 	}
 	if (ic->desc) {
-		ic->desc->complete(kIODirectionInOut);
+		if (ic->needsComplete) {
+			ic->desc->complete(kIODirectionInOut);
+		}
 		ic->desc->release();
 	}
 	IOFree(ic, sizeof(UserImportCtx));
@@ -502,10 +505,12 @@ IOReturn AGXDeviceUserClient::externalMethod(
 		NativeNvidiaImportUserRangeReq req{};
 		NativeNvidiaImportUserRangeResp resp{};
 		memcpy(&req, args->structureInput, sizeof(req));
+		const bool isGopScanout = ((req.memFlags & NNV_MEM_FLAG_GOP_SCANOUT) != 0U) &&
+		                          (req.userAddr == 0ULL);
 		if (req.hdr.abiVersion != NATIVE_NV_ABI_VERSION) {
 			resp.status = NNV_ERR_VERSION_MISMATCH;
 		} else if (req.hdr.selector != selector || req.hdr.structSize != sizeof(req) ||
-		           !owningTask_ || req.userAddr == 0ULL || req.sizeBytes == 0ULL ||
+		           !owningTask_ || (!isGopScanout && req.userAddr == 0ULL) || req.sizeBytes == 0ULL ||
 		           (req.userAddr & 0xFFFULL) != 0ULL || (req.sizeBytes & 0xFFFULL) != 0ULL ||
 		           req.sizeBytes > (256ULL << 20U)) {
 			resp.status = NNV_ERR_INVALID_ARG;
@@ -518,30 +523,54 @@ IOReturn AGXDeviceUserClient::externalMethod(
 				if (ic) IOFree(ic, sizeof(UserImportCtx));
 				resp.status = NNV_ERR_NO_MEMORY;
 			} else {
-				ic->desc = IOMemoryDescriptor::withAddressRange(
-					static_cast<mach_vm_address_t>(req.userAddr),
-					static_cast<mach_vm_size_t>(req.sizeBytes),
-					kIODirectionInOut,
-					owningTask_);
+				ic->desc = nullptr;
 				ic->kmap = nullptr;
+				ic->needsComplete = false;
 				bool ok = false;
-				if (ic->desc && ic->desc->prepare(kIODirectionInOut) == kIOReturnSuccess) {
-					ic->kmap = ic->desc->map(kIOMapDefaultCache);
-					ok = true;
-					for (size_t i = 0U; i < pageCount; ++i) {
-						IOByteCount segLen = 0U;
-						uint64_t pa = static_cast<uint64_t>(
-							ic->desc->getPhysicalSegment(static_cast<IOByteCount>(i * NNV_PAGE_SIZE_4K),
-							                             &segLen, kIOMemoryMapperNone));
-						if (pa == 0ULL || (pa & 0xFFFULL) != 0ULL || segLen < NNV_PAGE_SIZE_4K) {
-							ok = false;
-							break;
+				if (isGopScanout) {
+					// Direct kernel import of the GOP scanout IODeviceMemory without
+					// bouncing through a userspace VM range or cacheable kIOMapDefaultCache alias.
+					ic->desc = native_gop_handoff_memory();
+					if (ic->desc && ic->desc->getLength() >= req.sizeBytes) {
+						ok = true;
+						for (size_t i = 0U; i < pageCount; ++i) {
+							IOByteCount segLen = 0U;
+							uint64_t pa = static_cast<uint64_t>(
+								ic->desc->getPhysicalSegment(static_cast<IOByteCount>(i * NNV_PAGE_SIZE_4K),
+								                             &segLen, kIOMemoryMapperNone));
+							if (pa == 0ULL || (pa & 0xFFFULL) != 0ULL || segLen < NNV_PAGE_SIZE_4K) {
+								ok = false;
+								break;
+							}
+							pages[i] = pa;
 						}
-						pages[i] = pa;
 					}
-					if (!ok) {
-						if (ic->kmap) { ic->kmap->release(); ic->kmap = nullptr; }
-						ic->desc->complete(kIODirectionInOut);
+				} else {
+					ic->desc = IOMemoryDescriptor::withAddressRange(
+						static_cast<mach_vm_address_t>(req.userAddr),
+						static_cast<mach_vm_size_t>(req.sizeBytes),
+						kIODirectionInOut,
+						owningTask_);
+					if (ic->desc && ic->desc->prepare(kIODirectionInOut) == kIOReturnSuccess) {
+						ic->needsComplete = true;
+						ic->kmap = ic->desc->map(kIOMapDefaultCache);
+						ok = true;
+						for (size_t i = 0U; i < pageCount; ++i) {
+							IOByteCount segLen = 0U;
+							uint64_t pa = static_cast<uint64_t>(
+								ic->desc->getPhysicalSegment(static_cast<IOByteCount>(i * NNV_PAGE_SIZE_4K),
+								                             &segLen, kIOMemoryMapperNone));
+							if (pa == 0ULL || (pa & 0xFFFULL) != 0ULL || segLen < NNV_PAGE_SIZE_4K) {
+								ok = false;
+								break;
+							}
+							pages[i] = pa;
+						}
+						if (!ok) {
+							if (ic->kmap) { ic->kmap->release(); ic->kmap = nullptr; }
+							ic->desc->complete(kIODirectionInOut);
+							ic->needsComplete = false;
+						}
 					}
 				}
 				if (!ok) {
@@ -551,18 +580,28 @@ IOReturn AGXDeviceUserClient::externalMethod(
 					resp.status = NNV_ERR_NO_MEMORY;
 				} else {
 					void *cpuVirt = ic->kmap ? reinterpret_cast<void *>(ic->kmap->getVirtualAddress()) : nullptr;
+					const uint32_t importFlags = isGopScanout
+						? (req.memFlags | NNV_MEM_FLAG_VOLATILE)
+						: req.memFlags;
+					const uint64_t pa0 = pages[0];
 					owner_->lock();
 					unixnu::nv::NvidiaAcceleratorCore *core = owner_->activeCore();
 					if (!core || !core->isAttached()) {
 						resp.status = NNV_ERR_UNSUPPORTED;
 					} else {
 						resp.status = core->memory().importExternalPages(
-							pages, pageCount, cpuVirt, req.memFlags, clientId_,
+							pages, pageCount, cpuVirt, importFlags, clientId_,
 							ic, releaseUserImport,
 							&resp.boHandle, &resp.gpuVa, &resp.mappedBytes);
 						if (resp.status == NNV_OK) {
 							core->invalidateTlbIfDirty();
-							if (!firstImportLogged_) {
+							if (isGopScanout) {
+								NVACC_INFO("NvidiaGpu: GOP scanout imported cid=%u bo=%u bytes=%llu va=0x%llx pa0=0x%llx\n",
+								           clientId_, resp.boHandle,
+								           static_cast<unsigned long long>(resp.mappedBytes),
+								           static_cast<unsigned long long>(resp.gpuVa),
+								           static_cast<unsigned long long>(pa0));
+							} else if (!firstImportLogged_) {
 								firstImportLogged_ = true;
 								NVACC_LOG("NvidiaGpu: first import cid=%u bo=%u bytes=%llu va=0x%llx\n",
 								          clientId_, resp.boHandle,
@@ -591,12 +630,14 @@ IOReturn AGXDeviceUserClient::externalMethod(
 		return kIOReturnNotReady;
 	}
 	uint32_t syncFlags = 0U;
+	bool syncCpuOnly = false;
 	if (selector == NNV_SEL_SYNC_BO && args->structureInput &&
 	    args->structureInputSize == sizeof(NativeNvidiaSyncBoReq)) {
 		NativeNvidiaSyncBoReq sreq{};
 		memcpy(&sreq, args->structureInput, sizeof(sreq));
 		syncFlags = sreq.syncFlags;
-		if ((syncFlags & NNV_SYNC_FLAG_FOR_CPU) != 0U) {
+		syncCpuOnly = (syncFlags & NNV_SYNC_FLAG_CPU_ONLY) != 0U;
+		if (!syncCpuOnly && (syncFlags & NNV_SYNC_FLAG_FOR_CPU) != 0U) {
 			core->flushGpuL2(false);
 		}
 	}
@@ -608,7 +649,7 @@ IOReturn AGXDeviceUserClient::externalMethod(
 		args->structureInputSize,
 		args->structureOutput,
 		&outLen);
-	if (selector == NNV_SEL_SYNC_BO && rc == NNV_OK && (syncFlags & NNV_SYNC_FLAG_FOR_GPU) != 0U) {
+	if (selector == NNV_SEL_SYNC_BO && rc == NNV_OK && !syncCpuOnly && (syncFlags & NNV_SYNC_FLAG_FOR_GPU) != 0U) {
 		core->flushGpuL2(true);
 	}
 	if (selector == NNV_SEL_MAP_BO || selector == NNV_SEL_UNMAP_BO) {

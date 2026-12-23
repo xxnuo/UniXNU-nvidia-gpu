@@ -1216,13 +1216,14 @@ static void onUserSubmitTimeout(void *ctx, uint32_t clientId) {
 	if (!st || !st->bar0) {
 		return;
 	}
-	NVINFO("NvidiaGpu: usr_to[cid=%u] gr_st=0x%08x intr=0x%08x last_intr=0x%08x exc=0x%08x last_exc=0x%08x trap=(0x%08x:0x%08x) last_trap=(0x%08x:0x%08x)\n",
+	NVINFO("NvidiaGpu: usr_to[cid=%u] gr_st=0x%08x intr=0x%08x last_intr=0x%08x exc=0x%08x last_exc=0x%08x cls_err=0x%08x trap=(0x%08x:0x%08x) last_trap=(0x%08x:0x%08x)\n",
 	      clientId,
 	      mmioRead32(st, 0U, 0x00400700U),
 	      mmioRead32(st, 0U, GA10B_GR_INTR),
 	      st->lastGrErrIntr,
 	      mmioRead32(st, 0U, 0x00400108U),
 	      st->lastGrExc,
+	      mmioRead32(st, 0U, 0x00400110U),
 	      mmioRead32(st, 0U, 0x00400704U),
 	      mmioRead32(st, 0U, 0x00400708U),
 	      st->lastGrTrapAddr,
@@ -1261,6 +1262,14 @@ static void onUserSubmitTimeout(void *ctx, uint32_t clientId) {
 		for (uint32_t tpc = 0U; tpc < 4U; ++tpc) {
 			uint32_t tpcOff = tpc * 0x800U;
 			uint32_t tpcAct = mmioRead32(st, 0U, 0x00504500U + gpcOff + tpcOff);
+			uint32_t tpcExc = mmioRead32(st, 0U, 0x00504508U + gpcOff + tpcOff);
+			uint32_t peEsr  = mmioRead32(st, 0U, 0x00504084U + gpcOff + tpcOff);
+			uint32_t mpcEsr = mmioRead32(st, 0U, 0x00504430U + gpcOff + tpcOff);
+			uint32_t mpcInf = mmioRead32(st, 0U, 0x00504434U + gpcOff + tpcOff);
+			if ((gpc == 0U && tpc == 0U) || tpcExc != 0U || peEsr != 0U || mpcEsr != 0U) {
+				NVINFO("NvidiaGpu: usr_to tpc[%u,%u] exc=0x%08x pe_esr=0x%08x mpc_esr=0x%08x mpc_inf=0x%08x act=0x%08x\n",
+				      gpc, tpc, tpcExc, peEsr, mpcEsr, mpcInf, tpcAct);
+			}
 			for (uint32_t sm = 0U; sm < 2U; ++sm) {
 				uint32_t smOff = sm * 0x80U;
 				uint32_t warpEsr = mmioRead32(st, 0U, 0x00504730U + gpcOff + tpcOff + smOff);

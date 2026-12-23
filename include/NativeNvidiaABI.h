@@ -24,6 +24,7 @@ extern "C" {
 #define NATIVE_NV_BO_MEM_TYPE_FLAG      0x80000000U
 #define NNV_SYNC_FLAG_FOR_GPU           (1U << 0)
 #define NNV_SYNC_FLAG_FOR_CPU           (1U << 1)
+#define NNV_SYNC_FLAG_CPU_ONLY          (1U << 2)
 
 // Hardware chip IDs matching NativeMetal `air_to_nir_cabi.h` and `pushbuf-nvidia`.
 #define NATIVE_NV_CHIP_GA10B            0x0000017bU
@@ -67,6 +68,7 @@ enum NativeNvidiaStatus {
 #define NNV_MEM_FLAG_VOLATILE     (1U << 3)
 #define NNV_MEM_FLAG_PRIVILEGED   (1U << 4)
 #define NNV_MEM_FLAG_USER_VISIBLE (1U << 5)
+#define NNV_MEM_FLAG_GOP_SCANOUT  (1U << 6)
 #define NNV_MEM_FLAG_PTE_KIND_SHIFT 8U
 #define NNV_MEM_FLAG_PTE_KIND_MASK  0xFFU
 #define NNV_MEM_FLAG_PTE_KIND(k)    (((uint32_t)(k) & NNV_MEM_FLAG_PTE_KIND_MASK) << NNV_MEM_FLAG_PTE_KIND_SHIFT)
