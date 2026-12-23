@@ -563,7 +563,9 @@ int HalGa10b::flushFb(const NvidiaMmioOps &mmio) const {
 		if ((mmio.read32(mmio.ctx, 0U, GA10B_FLUSH_FB_FLUSH) & 0x3U) == 0U) {
 			return NNV_OK;
 		}
-		if (mmio.delayUs) mmio.delayUs(mmio.ctx, 5U);
+		if (i >= 128U && mmio.delayUs) {
+			mmio.delayUs(mmio.ctx, (i < 256U) ? 1U : 5U);
+		}
 	}
 	return NNV_ERR_TIMEOUT;
 }
@@ -572,10 +574,8 @@ int HalGa10b::flushL2(const NvidiaMmioOps &mmio, bool invalidate) const {
 	if (!mmio.read32 || !mmio.write32) {
 		return NNV_ERR_INVALID_ARG;
 	}
-	int rc = flushFb(mmio);
-	if (rc != NNV_OK) {
-		return rc;
-	}
+	// Match Linux nvgpu `gk20a_mm_l2_flush`: flush dirty L2 lines, optionally invalidate
+	// clean sysmem lines, and spin briefly before sleeping so ~2-5us HW flushes pay 0 IODelay.
 	mmio.write32(mmio.ctx, 0U, GA10B_FLUSH_L2_FLUSH_DIRTY, 1U);
 	bool cleanDone = false;
 	for (uint32_t i = 0U; i < 4000U; ++i) {
@@ -583,7 +583,9 @@ int HalGa10b::flushL2(const NvidiaMmioOps &mmio, bool invalidate) const {
 			cleanDone = true;
 			break;
 		}
-		if (mmio.delayUs) mmio.delayUs(mmio.ctx, 5U);
+		if (i >= 128U && mmio.delayUs) {
+			mmio.delayUs(mmio.ctx, (i < 256U) ? 1U : 5U);
+		}
 	}
 	if (!cleanDone) {
 		return NNV_ERR_TIMEOUT;
@@ -596,7 +598,9 @@ int HalGa10b::flushL2(const NvidiaMmioOps &mmio, bool invalidate) const {
 				invDone = true;
 				break;
 			}
-			if (mmio.delayUs) mmio.delayUs(mmio.ctx, 5U);
+			if (i >= 128U && mmio.delayUs) {
+				mmio.delayUs(mmio.ctx, (i < 256U) ? 1U : 5U);
+			}
 		}
 		if (!invDone) {
 			return NNV_ERR_TIMEOUT;
