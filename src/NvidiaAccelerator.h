@@ -80,7 +80,17 @@ public:
 	using TimeoutDiagHookFn = void (*)(void *ctx, uint32_t clientId);
 	void setTimeoutDiagHook(TimeoutDiagHookFn fn, void *ctx);
 	void maybeRunTimeoutDiag(uint32_t clientId, const char *msg);
+	// GA10B L2 flush/invalidate serialized on its own lock (never under ioLock_) and coalesced:
+	// a request is satisfied by any flush of the same strength that started after it arrived.
+	void flushL2Coalesced(unixnu::nv::NvidiaAcceleratorCore *core, bool invalidate);
 private:
+	IOLock *l2Lock_ = nullptr;
+	uint64_t l2AnyStartSeq_ = 0ULL;
+	uint64_t l2AnyDoneSeq_ = 0ULL;
+	uint64_t l2InvStartSeq_ = 0ULL;
+	uint64_t l2InvDoneSeq_ = 0ULL;
+	uint64_t l2Flushes_ = 0ULL;
+	uint64_t l2Coalesced_ = 0ULL;
 	unixnu::nv::NvidiaAcceleratorCore *externalCore_ = nullptr;
 	IOLock *ioLock_ = nullptr;
 	TimeoutDiagHookFn timeoutDiagFn_ = nullptr;

@@ -1180,7 +1180,7 @@ static void testPhaseDImportSyncCleanupAndScale() {
     assert(core->attach(&ga, rMmio, ptAlloc, boOps));
     assert(NATIVE_NV_OPEN_TYPE_METAL == 0x4E56U);
     assert(NATIVE_NV_BO_MEM_TYPE_FLAG == 0x80000000U);
-    assert(NNV_SEL_MAX == 12);
+    assert(NNV_SEL_MAX == 13);
 
     // 0. Verify allocBoEx backingObj passthrough on both fence page and owned BO.
     static uint32_t dummyFenceBacking = 0xF00DU;
@@ -1412,6 +1412,102 @@ static void testPhaseDImportSyncCleanupAndScale() {
     std::printf("[PASS] test_phase_d_import_sync_cleanup_and_scale\n");
 }
 
+static void testNonStallInterruptTreeAndWaitSemAbi() {
+    MockMem mctx;
+    GmmuPageAllocator ptAlloc{&mctx, MockMem::allocPage, MockMem::freePage};
+    NvidiaBoBackingOps boOps{&mctx, MockMem::allocBo, MockMem::freeBo};
+    MockMmio mm;
+    NvidiaMmioOps mmio{&mm, MockMmio::rd, MockMmio::wr, MockMmio::delay};
+    HalGa10b ga;
+
+    // Seed GA10B POR non-stall notify vectors:
+    // base=0, GR0 POR vector=16 (intrId=16), LCE0 (GRCE) POR vector=16, LCE2 POR vector=35 (leaf1 bit 3).
+    mm.regs[GA10B_CTRL_LEGACY_ENGINE_NONSTALL_INTR_BASE_VECTORID] = 0U;
+    mm.regs[GA10B_GR_INTR_NOTIFY_CTRL] = 16U | (1U << 30U); // GSP initially set, must be cleared
+    mm.regs[GA10B_CE_LCE_INTR_NOTIFY_CTRL(0U)] = 16U;
+    mm.regs[GA10B_CE_LCE_INTR_NOTIFY_CTRL(2U)] = 35U | (1U << 30U);
+    mm.regs[GA10B_CE_LCE_INTR_EN(0U)] = 0x4U; // launcherr only -> bit 1 must be enabled
+    mm.regs[GA10B_CE_LCE_INTR_EN(2U)] = 0x6U;
+
+    Ga10bTopDevice devs[3]{};
+    devs[0].typeEnum = GA10B_DEVTYPE_GRAPHICS;
+    devs[0].instId = 0U;
+    devs[0].intrId = 16U;
+    devs[0].isEngine = true;
+    devs[1].typeEnum = GA10B_DEVTYPE_LCE;
+    devs[1].instId = 0U;
+    devs[1].intrId = 20U; // intentionally mismatched (GRCE shares GR0 vector 16)
+    devs[1].isEngine = true;
+    devs[2].typeEnum = GA10B_DEVTYPE_LCE;
+    devs[2].instId = 2U;
+    devs[2].intrId = 3U;
+    devs[2].isEngine = true;
+
+    uint64_t subtreeMask = 0ULL;
+    uint32_t baseVec = 99U, grVec = 99U;
+    uint64_t ceMask = 0ULL;
+    assert(ga.enableNonStallInterrupts(mmio, devs, 3U, &subtreeMask, &baseVec, &grVec, &ceMask) == NNV_OK);
+    const uint64_t expectedMask = (1ULL << 16U) | (1ULL << 35U);
+    assert(subtreeMask == expectedMask);
+    assert(baseVec == 0U);
+    assert(grVec == 16U);
+    assert(ceMask == expectedMask);
+    assert((mm.regs[GA10B_GR_INTR_NOTIFY_CTRL] & (1U << 31U)) != 0U);
+    assert((mm.regs[GA10B_GR_INTR_NOTIFY_CTRL] & (1U << 30U)) == 0U);
+    assert((mm.regs[GA10B_GR_INTR_NOTIFY_CTRL] & 0xFFFU) == 16U);
+    assert((mm.regs[GA10B_CE_LCE_INTR_NOTIFY_CTRL(2U)] & (1U << 31U)) != 0U);
+    assert((mm.regs[GA10B_CE_LCE_INTR_NOTIFY_CTRL(2U)] & (1U << 30U)) == 0U);
+    assert((mm.regs[GA10B_CE_LCE_INTR_EN(0U)] & 0x2U) != 0U);
+    assert(mm.regs[GA10B_FUNC_PRIV_INTR_LEAF_EN_SET(0U)] == (1U << 16U));
+    assert(mm.regs[GA10B_FUNC_PRIV_INTR_LEAF_EN_SET(1U)] == (1U << 3U));
+    assert(mm.regs[GA10B_FUNC_PRIV_INTR_TOP_EN_SET(0U)] == 1U);
+
+    // Ack when TOP[0] bit 0 is clear -> returns false, acked=0.
+    mm.regs[GA10B_FUNC_PRIV_INTR_TOP(0U)] = 0U;
+    uint64_t acked = 0xDEADBEEFULL;
+    assert(!HalGa10b::ackNonStallInterrupts(mmio, true, &acked));
+    assert(acked == 0ULL);
+
+    // Ack when TOP[0] bit 0 is set and leaf0+leaf1 have pending bits.
+    mm.regs[GA10B_FUNC_PRIV_INTR_TOP(0U)] = 1U;
+    mm.regs[GA10B_FUNC_PRIV_INTR_LEAF(0U)] = (1U << 16U);
+    mm.regs[GA10B_FUNC_PRIV_INTR_LEAF(1U)] = (1U << 3U);
+    mm.regs[GA10B_FUNC_PRIV_INTR_TOP_EN_CLEAR(0U)] = 0U;
+    mm.regs[GA10B_FUNC_PRIV_INTR_TOP_EN_SET(0U)] = 0U;
+    assert(HalGa10b::ackNonStallInterrupts(mmio, true, &acked));
+    assert(acked == expectedMask);
+    assert(mm.regs[GA10B_FUNC_PRIV_INTR_TOP_EN_CLEAR(0U)] == 1U);
+    assert(mm.regs[GA10B_FUNC_PRIV_INTR_TOP_EN_SET(0U)] == 1U);
+
+    // Disable masks top + leaves.
+    ga.disableNonStallInterrupts(mmio, subtreeMask);
+    assert(mm.regs[GA10B_FUNC_PRIV_INTR_TOP_EN_CLEAR(0U)] == 1U);
+    assert(mm.regs[GA10B_FUNC_PRIV_INTR_LEAF_EN_CLEAR(0U)] == (1U << 16U));
+    assert(mm.regs[GA10B_FUNC_PRIV_INTR_LEAF_EN_CLEAR(1U)] == (1U << 3U));
+
+    // Verify NNV_SEL_WAIT_SEM ABI validation & host unsupported fallback.
+    auto *core = new NvidiaAcceleratorCore();
+    assert(core->attach(&ga, mmio, ptAlloc, boOps));
+    NativeNvidiaWaitSemReq wreq{};
+    wreq.hdr = {NATIVE_NV_ABI_VERSION, NNV_SEL_WAIT_SEM, sizeof(wreq), 0U};
+    wreq.boHandle = 1U;
+    wreq.offsetBytes = 0ULL;
+    wreq.targetValue = 7ULL;
+    wreq.timeoutNs = 1000000ULL;
+    NativeNvidiaWaitSemResp wresp{};
+    size_t wOut = sizeof(wresp);
+    assert(core->client().dispatchForClient(5U, NNV_SEL_WAIT_SEM, &wreq, sizeof(wreq), &wresp, &wOut) == NNV_ERR_UNSUPPORTED);
+    assert(wOut == sizeof(wresp));
+    assert(wresp.status == NNV_ERR_UNSUPPORTED);
+    wreq.hdr.abiVersion = 99U;
+    wOut = sizeof(wresp);
+    assert(core->client().dispatchForClient(5U, NNV_SEL_WAIT_SEM, &wreq, sizeof(wreq), &wresp, &wOut) == NNV_ERR_VERSION_MISMATCH);
+    core->detach();
+    delete core;
+    assert(mctx.pages.empty());
+    std::printf("[PASS] test_nonstall_interrupt_tree_and_wait_sem_abi\n");
+}
+
 int main() {
     testGmmu5Level();
     testHalGa10bAndGspRm();
@@ -1420,6 +1516,7 @@ int main() {
     testGr0GoldenCtxAndRouting();
     testLsPmuNextCoreAndPtcb();
     testPhaseDImportSyncCleanupAndScale();
+    testNonStallInterruptTreeAndWaitSemAbi();
     std::printf("ALL UNIXNU-NVIDIA-GPU HOST TESTS PASSED\n");
     return 0;
 }

@@ -743,6 +743,138 @@ int HalGa10b::initCeAndRunlistHw(
 	return NNV_OK;
 }
 
+int HalGa10b::enableNonStallInterrupts(
+	const NvidiaMmioOps &mmio,
+	const Ga10bTopDevice *devs,
+	size_t devCount,
+	uint64_t *subtreeMaskOut,
+	uint32_t *baseVectorOut,
+	uint32_t *grVectorOut,
+	uint64_t *ceMaskOut) const {
+	if (!mmio.read32 || !mmio.write32 || !devs || !subtreeMaskOut) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	// Exact GA10B nonstall routing (`mc_intr_ga10b_fusa.c:364-395`, `gr_intr_ga10b_fusa.c:1431-1454`,
+	// `ce_ga10b_fusa.c:130-156`): HOST2SOC_0_SUBTREE (TOP[0] bit 0, LEAF[0..1] = vectors 0..63).
+	const uint32_t baseVec =
+		mmio.read32(mmio.ctx, 0U, GA10B_CTRL_LEGACY_ENGINE_NONSTALL_INTR_BASE_VECTORID) & 0xFFFU;
+	const uint32_t baseLeafShift = ((baseVec / 32U) % 2U) * 32U;
+	uint64_t subtreeMask = 0ULL;
+	uint64_t ceMask = 0ULL;
+	uint32_t grVec = 0xFFFFFFFFU;
+
+	for (size_t i = 0U; i < devCount; ++i) {
+		const Ga10bTopDevice &d = devs[i];
+		if (d.typeEnum == GA10B_DEVTYPE_GRAPHICS) {
+			// Retain POR notify vector in bits [11:0]; enable CPU reporting (bit 31), disable GSP (bit 30).
+			uint32_t grNotify = mmio.read32(mmio.ctx, 0U, GA10B_GR_INTR_NOTIFY_CTRL);
+			uint32_t porVec = grNotify & 0xFFFU;
+			grNotify = (grNotify | (1U << 31U)) & ~(1U << 30U);
+			mmio.write32(mmio.ctx, 0U, GA10B_GR_INTR_NOTIFY_CTRL, grNotify);
+			if (porVec < 64U) {
+				subtreeMask |= (1ULL << porVec);
+				grVec = porVec;
+			}
+			// Also include legacy base + intrId mask (`mc_intr_ga10b_fusa.c:372-380`).
+			if (baseVec < 64U && d.intrId < 32U) {
+				uint64_t legBit = (1ULL << d.intrId) << baseLeafShift;
+				subtreeMask |= legBit;
+				if (grVec == 0xFFFFFFFFU) {
+					grVec = baseLeafShift + d.intrId;
+				}
+			}
+		} else if (d.typeEnum == GA10B_DEVTYPE_LCE) {
+			// `ce_ga10b_fusa.c:137-146`: dev->intrId is broken for GRCE0/1 nonstall; read POR vector
+			// directly from CE_LCE_INTR_NOTIFY_CTRL(instId)[11:0].
+			uint32_t ceNotify = mmio.read32(mmio.ctx, 0U, GA10B_CE_LCE_INTR_NOTIFY_CTRL(d.instId));
+			uint32_t ceVec = ceNotify & 0xFFFU;
+			ceNotify = (ceNotify & ~(0x3U << 30U)) | (1U << 31U);
+			mmio.write32(mmio.ctx, 0U, GA10B_CE_LCE_INTR_NOTIFY_CTRL(d.instId), ceNotify);
+			// Ensure nonblockpipe (bit 1) stays enabled alongside launcherr (bit 2).
+			uint32_t ceEn = mmio.read32(mmio.ctx, 0U, GA10B_CE_LCE_INTR_EN(d.instId));
+			if ((ceEn & 0x2U) == 0U) {
+				mmio.write32(mmio.ctx, 0U, GA10B_CE_LCE_INTR_EN(d.instId), ceEn | 0x2U);
+			}
+			if (ceVec < 64U) {
+				subtreeMask |= (1ULL << ceVec);
+				ceMask |= (1ULL << ceVec);
+			}
+		}
+	}
+
+	const uint32_t leaf0 = static_cast<uint32_t>(subtreeMask & 0xFFFFFFFFULL);
+	const uint32_t leaf1 = static_cast<uint32_t>(subtreeMask >> 32U);
+	// Clear any stale latched pending bits before unmasking HOST2SOC_0.
+	if (leaf0 != 0U) {
+		mmio.write32(mmio.ctx, 0U, GA10B_FUNC_PRIV_INTR_LEAF(0U), leaf0);
+		mmio.write32(mmio.ctx, 0U, GA10B_FUNC_PRIV_INTR_LEAF_EN_SET(0U), leaf0);
+	}
+	if (leaf1 != 0U) {
+		mmio.write32(mmio.ctx, 0U, GA10B_FUNC_PRIV_INTR_LEAF(1U), leaf1);
+		mmio.write32(mmio.ctx, 0U, GA10B_FUNC_PRIV_INTR_LEAF_EN_SET(1U), leaf1);
+	}
+	if (subtreeMask != 0ULL) {
+		mmio.write32(mmio.ctx, 0U, GA10B_FUNC_PRIV_INTR_TOP_EN_SET(0U), 1U);
+	}
+
+	*subtreeMaskOut = subtreeMask;
+	if (baseVectorOut) *baseVectorOut = baseVec;
+	if (grVectorOut) *grVectorOut = grVec;
+	if (ceMaskOut) *ceMaskOut = ceMask;
+	return (subtreeMask != 0ULL) ? NNV_OK : NNV_ERR_NOT_FOUND;
+}
+
+void HalGa10b::disableNonStallInterrupts(
+	const NvidiaMmioOps &mmio,
+	uint64_t subtreeMask) const {
+	if (!mmio.write32) {
+		return;
+	}
+	mmio.write32(mmio.ctx, 0U, GA10B_FUNC_PRIV_INTR_TOP_EN_CLEAR(0U), 1U);
+	const uint32_t leaf0 = (subtreeMask != 0ULL) ? static_cast<uint32_t>(subtreeMask & 0xFFFFFFFFULL) : 0xFFFFFFFFU;
+	const uint32_t leaf1 = (subtreeMask != 0ULL) ? static_cast<uint32_t>(subtreeMask >> 32U) : 0xFFFFFFFFU;
+	if (leaf0 != 0U) {
+		mmio.write32(mmio.ctx, 0U, GA10B_FUNC_PRIV_INTR_LEAF_EN_CLEAR(0U), leaf0);
+	}
+	if (leaf1 != 0U) {
+		mmio.write32(mmio.ctx, 0U, GA10B_FUNC_PRIV_INTR_LEAF_EN_CLEAR(1U), leaf1);
+	}
+}
+
+bool HalGa10b::ackNonStallInterrupts(
+	const NvidiaMmioOps &mmio,
+	bool rearmTop,
+	uint64_t *ackedLeafMaskOut) {
+	if (ackedLeafMaskOut) {
+		*ackedLeafMaskOut = 0ULL;
+	}
+	if (!mmio.read32 || !mmio.write32) {
+		return false;
+	}
+	const uint32_t top = mmio.read32(mmio.ctx, 0U, GA10B_FUNC_PRIV_INTR_TOP(0U));
+	if ((top & 1U) == 0U) {
+		return false;
+	}
+	// Pause HOST2SOC_0 at top, W1C clear all pending leaf0/leaf1 bits (including any
+	// unhandled bits so level-triggered SPI 67 / INTID 99 cannot wedge), then re-arm.
+	mmio.write32(mmio.ctx, 0U, GA10B_FUNC_PRIV_INTR_TOP_EN_CLEAR(0U), 1U);
+	const uint32_t leaf0 = mmio.read32(mmio.ctx, 0U, GA10B_FUNC_PRIV_INTR_LEAF(0U));
+	const uint32_t leaf1 = mmio.read32(mmio.ctx, 0U, GA10B_FUNC_PRIV_INTR_LEAF(1U));
+	if (leaf0 != 0U) {
+		mmio.write32(mmio.ctx, 0U, GA10B_FUNC_PRIV_INTR_LEAF(0U), leaf0);
+	}
+	if (leaf1 != 0U) {
+		mmio.write32(mmio.ctx, 0U, GA10B_FUNC_PRIV_INTR_LEAF(1U), leaf1);
+	}
+	if (rearmTop) {
+		mmio.write32(mmio.ctx, 0U, GA10B_FUNC_PRIV_INTR_TOP_EN_SET(0U), 1U);
+	}
+	if (ackedLeafMaskOut) {
+		*ackedLeafMaskOut = static_cast<uint64_t>(leaf0) | (static_cast<uint64_t>(leaf1) << 32U);
+	}
+	return true;
+}
+
 int HalGa10b::enableChannel(
 	const NvidiaMmioOps &mmio,
 	uint32_t chramBar0Offset,

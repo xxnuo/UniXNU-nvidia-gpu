@@ -158,7 +158,13 @@ int NvidiaMemoryManager::allocBo(
 		return NNV_ERR_NO_MEMORY;
 	}
 	memset(cpu, 0, static_cast<size_t>(allocSize));
-	nvCleanInvalidateRange(cpu, static_cast<size_t>(allocSize));
+	if (cpuCmoElided_) {
+#if defined(__aarch64__) || defined(__arm64__)
+		__asm__ volatile("dsb ish" ::: "memory");
+#endif
+	} else {
+		nvCleanInvalidateRange(cpu, static_cast<size_t>(allocSize));
+	}
 
 	slot->inUse         = true;
 	slot->imported      = false;
@@ -237,7 +243,7 @@ int NvidiaMemoryManager::importExternalPages(
 			return rc;
 		}
 	}
-	if (cpuVirt) {
+	if (cpuVirt && !cpuCmoElided_) {
 		nvCleanInvalidateRange(cpuVirt, static_cast<size_t>(len));
 	}
 
@@ -481,7 +487,7 @@ int NvidiaMemoryManager::syncBo(
 	if (len > bo->sizeBytes - offsetBytes) {
 		return NNV_ERR_INVALID_ARG;
 	}
-	if (bo->cpuVirt) {
+	if (bo->cpuVirt && !cpuCmoElided_) {
 		nvCleanInvalidateRange(static_cast<const uint8_t *>(bo->cpuVirt) + offsetBytes, static_cast<size_t>(len));
 	}
 	return NNV_OK;

@@ -99,6 +99,7 @@ extern "C" IOReturn native_gop_handoff_call(uint32_t op, task_t task,
                                             const void *in, size_t inSize,
                                             void *out, size_t outSize);
 extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
+extern "C" int nvgpu_wait_sem_kernel(const void *cpuVirtU64, uint64_t target, uint64_t timeoutNs);
 
 namespace {
 constexpr UInt32 kNvFenceMemType      = 0x4E46564EU; // 'NVFN'
@@ -193,6 +194,47 @@ OSDefineMetaClassAndStructors(AGXAccelerator, IOAccelerator)
 
 void AGXAccelerator::attachExternalCore(unixnu::nv::NvidiaAcceleratorCore *core) {
 	externalCore_ = core;
+	if (core && core->isAttached()) {
+		// Tegra234 DT marks gpu@17000000 `dma-coherent` and nvgpu sets NVGPU_USE_COHERENT_SYSMEM:
+		// GPU SYS_MEM_COHERENT reads snoop CPU caches via SCF, so CPU dc civac is redundant.
+		// `nvidia-gpu-cmo=1` restores legacy per-sync CPU cache maintenance.
+		unsigned cmo = 0U;
+		const bool forceCmo = PE_parse_boot_argn("nvidia-gpu-cmo", &cmo, sizeof(cmo)) && cmo == 1U;
+		const bool elide = core->gmmu().isIoCoherent() && !forceCmo;
+		lock();
+		core->memory().setCpuCmoElided(elide);
+		unlock();
+		NVACC_INFO("NvidiaGpu: io-coherent=%d cpu-cmo=%s\n",
+		           core->gmmu().isIoCoherent() ? 1 : 0, elide ? "elided" : "on");
+	}
+}
+
+void AGXAccelerator::flushL2Coalesced(unixnu::nv::NvidiaAcceleratorCore *core, bool invalidate) {
+	if (!core || !l2Lock_) {
+		return;
+	}
+	const uint64_t entryAny = __atomic_load_n(&l2AnyStartSeq_, __ATOMIC_ACQUIRE);
+	const uint64_t entryInv = __atomic_load_n(&l2InvStartSeq_, __ATOMIC_ACQUIRE);
+	IOLockLock(l2Lock_);
+	const bool covered = invalidate ? (l2InvDoneSeq_ > entryInv) : (l2AnyDoneSeq_ > entryAny);
+	if (covered) {
+		++l2Coalesced_;
+	} else {
+		const uint64_t anySeq = __atomic_add_fetch(&l2AnyStartSeq_, 1ULL, __ATOMIC_ACQ_REL);
+		const uint64_t invSeq = invalidate ? __atomic_add_fetch(&l2InvStartSeq_, 1ULL, __ATOMIC_ACQ_REL) : 0ULL;
+		core->flushGpuL2(invalidate);
+		l2AnyDoneSeq_ = anySeq;
+		if (invalidate) {
+			l2InvDoneSeq_ = invSeq;
+		}
+		++l2Flushes_;
+		if ((l2Flushes_ & 0xFFFFULL) == 0ULL) {
+			NVACC_LOG("NvidiaGpu: L2 flushes=%llu coalesced=%llu\n",
+			          static_cast<unsigned long long>(l2Flushes_),
+			          static_cast<unsigned long long>(l2Coalesced_));
+		}
+	}
+	IOLockUnlock(l2Lock_);
 }
 
 unixnu::nv::NvidiaAcceleratorCore *AGXAccelerator::activeCore() {
@@ -251,7 +293,8 @@ bool AGXAccelerator::start(IOService *provider) {
 		return false;
 	}
 	ioLock_ = IOLockAlloc();
-	if (!ioLock_) {
+	l2Lock_ = IOLockAlloc();
+	if (!ioLock_ || !l2Lock_) {
 		return false;
 	}
 	setProperty("IOGLBundleName", "NativeNvidiaMetal");
@@ -280,6 +323,10 @@ void AGXAccelerator::stop(IOService *provider) {
 	if (ioLock_) {
 		IOLockFree(ioLock_);
 		ioLock_ = nullptr;
+	}
+	if (l2Lock_) {
+		IOLockFree(l2Lock_);
+		l2Lock_ = nullptr;
 	}
 	IOService::stop(provider);
 }
@@ -470,6 +517,51 @@ IOReturn AGXDeviceUserClient::externalMethod(
 		return kIOReturnUnsupported;
 	}
 
+	if (selector == NNV_SEL_WAIT_SEM) {
+		if (!args->structureInput || args->structureInputSize != sizeof(NativeNvidiaWaitSemReq) ||
+		    !args->structureOutput || args->structureOutputSize < sizeof(NativeNvidiaWaitSemResp)) {
+			return kIOReturnBadArgument;
+		}
+		NativeNvidiaWaitSemReq req{};
+		NativeNvidiaWaitSemResp resp{};
+		memcpy(&req, args->structureInput, sizeof(req));
+		if (req.hdr.abiVersion != NATIVE_NV_ABI_VERSION) {
+			resp.status = NNV_ERR_VERSION_MISMATCH;
+		} else if (req.hdr.selector != selector || req.hdr.structSize != sizeof(req) ||
+		           req.boHandle == 0U || (req.offsetBytes & 7ULL) != 0ULL) {
+			resp.status = NNV_ERR_INVALID_ARG;
+		} else {
+			const uint8_t *semCpu = nullptr;
+			IOMemoryDescriptor *desc = nullptr;
+			owner_->lock();
+			unixnu::nv::NvidiaAcceleratorCore *core = owner_->activeCore();
+			if (!core || !core->isAttached()) {
+				resp.status = NNV_ERR_UNSUPPORTED;
+			} else {
+				const unixnu::nv::NvidiaBoRecord *bo = core->memory().findBo(req.boHandle);
+				if (!bo || bo->ownerClientId != clientId_ || bo->imported || !bo->cpuVirt || !bo->backingObj) {
+					resp.status = NNV_ERR_NOT_FOUND;
+				} else if (req.offsetBytes > bo->sizeBytes || (bo->sizeBytes - req.offsetBytes) < sizeof(uint64_t)) {
+					resp.status = NNV_ERR_INVALID_ARG;
+				} else {
+					semCpu = static_cast<const uint8_t *>(bo->cpuVirt) + req.offsetBytes;
+					desc = static_cast<IOMemoryDescriptor *>(bo->backingObj);
+					desc->retain();
+				}
+			}
+			owner_->unlock();
+			if (semCpu && desc) {
+				resp.status = nvgpu_wait_sem_kernel(semCpu, req.targetValue, req.timeoutNs);
+				resp.completedValue = __atomic_load_n(
+					reinterpret_cast<const volatile uint64_t *>(semCpu), __ATOMIC_ACQUIRE);
+				desc->release();
+			}
+		}
+		memcpy(args->structureOutput, &resp, sizeof(resp));
+		args->structureOutputSize = sizeof(resp);
+		return kIOReturnSuccess;
+	}
+
 	if (selector == NNV_SEL_DEBUG_LOG) {
 		if (!args->structureInput || args->structureInputSize != sizeof(NativeNvidiaDebugLogReq)) {
 			return kIOReturnBadArgument;
@@ -631,13 +723,14 @@ IOReturn AGXDeviceUserClient::externalMethod(
 	}
 	uint32_t syncFlags = 0U;
 	bool syncCpuOnly = false;
+	const bool cmoElided = core->memory().cpuCmoElided();
 	if (selector == NNV_SEL_SYNC_BO && args->structureInput &&
 	    args->structureInputSize == sizeof(NativeNvidiaSyncBoReq)) {
 		NativeNvidiaSyncBoReq sreq{};
 		memcpy(&sreq, args->structureInput, sizeof(sreq));
 		syncFlags = sreq.syncFlags;
 		syncCpuOnly = (syncFlags & NNV_SYNC_FLAG_CPU_ONLY) != 0U;
-		if (!syncCpuOnly && (syncFlags & NNV_SYNC_FLAG_FOR_CPU) != 0U) {
+		if (!cmoElided && !syncCpuOnly && (syncFlags & NNV_SYNC_FLAG_FOR_CPU) != 0U) {
 			core->flushGpuL2(false);
 		}
 	}
@@ -649,8 +742,19 @@ IOReturn AGXDeviceUserClient::externalMethod(
 		args->structureInputSize,
 		args->structureOutput,
 		&outLen);
-	if (selector == NNV_SEL_SYNC_BO && rc == NNV_OK && !syncCpuOnly && (syncFlags & NNV_SYNC_FLAG_FOR_GPU) != 0U) {
+	if (!cmoElided && selector == NNV_SEL_SYNC_BO && rc == NNV_OK && !syncCpuOnly &&
+	    (syncFlags & NNV_SYNC_FLAG_FOR_GPU) != 0U) {
 		core->flushGpuL2(true);
+	}
+	if (selector == NNV_SEL_QUERY_CAPS && rc == NNV_OK && args->structureOutput &&
+	    outLen >= sizeof(NativeNvidiaCaps)) {
+		auto *caps = static_cast<NativeNvidiaCaps *>(args->structureOutput);
+		if (caps->ioCoherent != 0U) {
+			caps->ioCoherent |= NNV_CAPS_IOCOH_COHERENT;
+			if (cmoElided) {
+				caps->ioCoherent |= NNV_CAPS_IOCOH_NO_CPU_CMO;
+			}
+		}
 	}
 	if (selector == NNV_SEL_MAP_BO || selector == NNV_SEL_UNMAP_BO) {
 		core->invalidateTlbIfDirty();
@@ -660,6 +764,13 @@ IOReturn AGXDeviceUserClient::externalMethod(
 	if (logCh) firstChannelLogged_ = true;
 	if (logSub) firstSubmitLogged_ = true;
 	owner_->unlock();
+
+	// CMO-elided mode: the BO lookup/validation above was cheap (no dc civac); do the GA10B
+	// L2 flush outside the global ioLock_ so it never serializes behind alloc/map/submit.
+	if (cmoElided && selector == NNV_SEL_SYNC_BO && rc == NNV_OK && !syncCpuOnly &&
+	    (syncFlags & (NNV_SYNC_FLAG_FOR_GPU | NNV_SYNC_FLAG_FOR_CPU)) != 0U) {
+		owner_->flushL2Coalesced(core, (syncFlags & NNV_SYNC_FLAG_FOR_GPU) != 0U);
+	}
 
 	if (logCh) {
 		NVACC_LOG("NvidiaGpu: first channel create cid=%u\n", clientId_);

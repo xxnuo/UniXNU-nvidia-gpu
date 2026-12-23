@@ -25,6 +25,13 @@ extern "C" {
 #define NNV_SYNC_FLAG_FOR_GPU           (1U << 0)
 #define NNV_SYNC_FLAG_FOR_CPU           (1U << 1)
 #define NNV_SYNC_FLAG_CPU_ONLY          (1U << 2)
+// Bit flags reported in NativeNvidiaCaps.ioCoherent.
+// COHERENT: GMMU maps sysmem with the SYS_MEM_COHERENT aperture (Tegra234 dma-coherent GA10B).
+// NO_CPU_CMO: kernel elides CPU dc civac in SYNC_BO (GPU snoops CPU caches via SCF and coherent
+// GPU writes invalidate CPU lines), so userspace may skip NNV_SYNC_FLAG_CPU_ONLY syncs entirely.
+// GPU L2 flush/invalidate (non CPU_ONLY syncs) is still required.
+#define NNV_CAPS_IOCOH_COHERENT         (1U << 0)
+#define NNV_CAPS_IOCOH_NO_CPU_CMO       (1U << 1)
 
 // Hardware chip IDs matching NativeMetal `air_to_nir_cabi.h` and `pushbuf-nvidia`.
 #define NATIVE_NV_CHIP_GA10B            0x0000017bU
@@ -45,6 +52,7 @@ enum NativeNvidiaSelector {
 	NNV_SEL_IMPORT_USER_RANGE = 9,
 	NNV_SEL_SYNC_BO           = 10,
 	NNV_SEL_DEBUG_LOG         = 11,
+	NNV_SEL_WAIT_SEM          = 12,
 	NNV_SEL_MAX
 };
 
@@ -251,6 +259,22 @@ typedef struct NativeNvidiaDebugLogReq {
 	char message[240];
 } NativeNvidiaDebugLogReq;
 
+// Kernel non-stall-IRQ semaphore wait request / response (NNV_SEL_WAIT_SEM = 12).
+typedef struct NativeNvidiaWaitSemReq {
+	NativeNvidiaHeader hdr;
+	uint32_t boHandle;
+	uint32_t reserved;
+	uint64_t offsetBytes;
+	uint64_t targetValue;
+	uint64_t timeoutNs;
+} NativeNvidiaWaitSemReq;
+
+typedef struct NativeNvidiaWaitSemResp {
+	int32_t  status;
+	uint32_t reserved;
+	uint64_t completedValue;
+} NativeNvidiaWaitSemResp;
+
 // Read-only shared fence page mapped into userspace clients (exact 4096 bytes).
 typedef struct NativeNvidiaFencePage {
 	volatile uint32_t magic;        // 'NVFN' = 0x4E46564E
@@ -279,6 +303,10 @@ static_assert(sizeof(NativeNvidiaImportUserRangeResp) <= NATIVE_NV_MIG_MAX_BYTES
 static_assert(sizeof(NativeNvidiaSyncBoReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
 static_assert(sizeof(NativeNvidiaSyncBoResp) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
 static_assert(sizeof(NativeNvidiaDebugLogReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
+static_assert(sizeof(NativeNvidiaWaitSemReq) == 48, "wait sem req size");
+static_assert(sizeof(NativeNvidiaWaitSemReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
+static_assert(sizeof(NativeNvidiaWaitSemResp) == 16, "wait sem resp size");
+static_assert(sizeof(NativeNvidiaWaitSemResp) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
 static_assert(sizeof(NativeNvidiaFencePage) == 4096, "fence page must be 4 KiB");
 }
 #endif

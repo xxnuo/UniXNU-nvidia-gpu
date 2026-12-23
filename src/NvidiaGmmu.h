@@ -13,7 +13,7 @@
 
 namespace unixnu::nv {
 
-static inline void nvCleanInvalidateRange(const void *ptr, size_t bytes) {
+static inline void nvCleanInvalidateRangeNoBarrier(const void *ptr, size_t bytes) {
 #if defined(__APPLE__) && defined(KERNEL) && (defined(__aarch64__) || defined(__arm64__))
 	if (!ptr || bytes == 0U) {
 		return;
@@ -23,11 +23,21 @@ static inline void nvCleanInvalidateRange(const void *ptr, size_t bytes) {
 	for (uintptr_t addr = start; addr < end; addr += 64U) {
 		__asm__ volatile("dc civac, %0" :: "r"(addr) : "memory");
 	}
-	__asm__ volatile("dsb sy" ::: "memory");
 #else
 	(void)ptr;
 	(void)bytes;
 #endif
+}
+
+static inline void nvCacheBarrier() {
+#if defined(__APPLE__) && defined(KERNEL) && (defined(__aarch64__) || defined(__arm64__))
+	__asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
+
+static inline void nvCleanInvalidateRange(const void *ptr, size_t bytes) {
+	nvCleanInvalidateRangeNoBarrier(ptr, bytes);
+	nvCacheBarrier();
 }
 
 // Exact `hw_gmmu_ga10b.h` encoding constants.
@@ -130,7 +140,7 @@ private:
 	void freeNode(TableNode *node);
 	TableNode *ensureNextDir(TableNode *parent, uint32_t idx, uint32_t childCount);
 	TableNode *ensurePteTable(TableNode *pde0Node, uint32_t pde0Idx, bool big64k);
-	int mapSingleLeaf(uint64_t gpuVa, uint64_t physAddr, bool big64k, const GmmuMapAttrs &attrs);
+	int mapSingleLeaf(uint64_t gpuVa, uint64_t physAddr, bool big64k, const GmmuMapAttrs &attrs, bool barrier = true);
 
 	GmmuPageAllocator alloc_{};
 	bool initialized_ = false;

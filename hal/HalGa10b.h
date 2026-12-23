@@ -284,13 +284,21 @@ constexpr uint32_t GA10B_FB_MMU_WPR1_ADDR_HI        = 0x001fa820U;
 constexpr uint32_t GA10B_FB_MMU_WPR2_ADDR_LO        = 0x001fa824U;
 constexpr uint32_t GA10B_FB_MMU_WPR2_ADDR_HI        = 0x001fa828U;
 constexpr uint32_t GA10B_CTRL_DOORBELL(uint32_t i)  { return 0x00b64000U + i * 8U; }
+constexpr uint32_t GA10B_CTRL_LEGACY_ENGINE_STALL_INTR_BASE_VECTORID    = 0x00b66880U;
+constexpr uint32_t GA10B_CTRL_LEGACY_ENGINE_NONSTALL_INTR_BASE_VECTORID = 0x00b66884U;
 // Actual GA10B usermode doorbell (`hal_ga10b.c:1359` -> `tu104_usermode_ring_doorbell`):
 // `BAR0 + func_full_phys_offset_v(0x00b80000) + func_doorbell_r(0x00030090)` (`hw_func_ga10b.h:44-48`).
 constexpr uint32_t GA10B_FUNC_DOORBELL_BAR0         = 0x00bb0090U;
-constexpr uint32_t GA10B_FUNC_PRIV_INTR_LEAF(uint32_t i)        { return 0x00b81000U + i * 4U; }
-constexpr uint32_t GA10B_FUNC_PRIV_INTR_LEAF_EN_SET(uint32_t i) { return 0x00b81200U + i * 4U; }
-constexpr uint32_t GA10B_FUNC_PRIV_INTR_TOP(uint32_t i)         { return 0x00b81600U + i * 4U; }
-constexpr uint32_t GA10B_FUNC_PRIV_INTR_TOP_EN_SET(uint32_t i)  { return 0x00b81608U + i * 4U; }
+constexpr uint32_t GA10B_FUNC_PRIV_INTR_LEAF(uint32_t i)          { return 0x00b81000U + i * 4U; }
+constexpr uint32_t GA10B_FUNC_PRIV_INTR_LEAF_EN_SET(uint32_t i)   { return 0x00b81200U + i * 4U; }
+constexpr uint32_t GA10B_FUNC_PRIV_INTR_LEAF_EN_CLEAR(uint32_t i) { return 0x00b81400U + i * 4U; }
+constexpr uint32_t GA10B_FUNC_PRIV_INTR_TOP(uint32_t i)           { return 0x00b81600U + i * 4U; }
+constexpr uint32_t GA10B_FUNC_PRIV_INTR_TOP_EN_SET(uint32_t i)    { return 0x00b81608U + i * 4U; }
+constexpr uint32_t GA10B_FUNC_PRIV_INTR_TOP_EN_CLEAR(uint32_t i)  { return 0x00b81610U + i * 4U; }
+// GPFIFO host methods (`clc56f.h`).
+constexpr uint32_t GA10B_HOST_NON_STALL_INTERRUPT   = 0x00000020U;
+constexpr uint32_t GA10B_HOST_WFI                   = 0x00000078U;
+constexpr uint32_t GA10B_HOST_WFI_SCOPE_ALL         = 0x00000001U;
 
 // Falcon offsets relative to falcon base (`hw_falcon_ga10b.h`).
 constexpr uint32_t GA10B_FALCON_IRQSTAT             = 0x00000008U;
@@ -1030,6 +1038,29 @@ public:
 		const NvidiaMmioOps &mmio,
 		const Ga10bTopDevice *devs,
 		size_t devCount) const;
+
+	// Enable GR0 + LCE non-stall interrupts through HOST2SOC_0 subtree (TOP[0] bit 0, LEAF[0..1]).
+	// Must be called AFTER ACR / GR0 golden context init (do not write GR_INTR_NOTIFY_CTRL pre-ACR).
+	int enableNonStallInterrupts(
+		const NvidiaMmioOps &mmio,
+		const Ga10bTopDevice *devs,
+		size_t devCount,
+		uint64_t *subtreeMaskOut,
+		uint32_t *baseVectorOut = nullptr,
+		uint32_t *grVectorOut = nullptr,
+		uint64_t *ceMaskOut = nullptr) const;
+
+	// Mask HOST2SOC_0 non-stall subtree at top & leaf enable registers.
+	void disableNonStallInterrupts(
+		const NvidiaMmioOps &mmio,
+		uint64_t subtreeMask) const;
+
+	// Ack pending HOST2SOC_0 non-stall leaf bits; optionally re-arms TOP_EN_SET(0) bit 0.
+	// Returns true if TOP[0] bit 0 was pending; *ackedLeafMaskOut receives cleared leaf0|leaf1 bits.
+	static bool ackNonStallInterrupts(
+		const NvidiaMmioOps &mmio,
+		bool rearmTop,
+		uint64_t *ackedLeafMaskOut);
 
 	// Enable/disable/clear a channel slot via CHRAM BAR0 offset (`channel_ga10b_fusa.c:43-59`).
 	int enableChannel(

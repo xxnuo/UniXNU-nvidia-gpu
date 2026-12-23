@@ -9,6 +9,9 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOService.h>
+#include <kern/clock.h>
+#include <kern/sched_prim.h>
+#include <kern/thread.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
@@ -32,6 +35,7 @@ extern "C" IOReturn armcpu_spi_attach(
 	uint32_t *readback,
 	uint64_t *router);
 extern "C" int IODTGetLoaderInfo(const char *key, void **infoAddr, int *infoSize);
+extern "C" int nvgpu_wait_sem_kernel(const void *cpuVirtU64, uint64_t target, uint64_t timeoutNs);
 
 namespace {
 
@@ -55,6 +59,19 @@ static bool nvprobe_debug_enabled(void) {
 	if (cached < 0) {
 		unsigned v = 0;
 		cached = (PE_parse_boot_argn("nvidia-gpu-debug", &v, sizeof(v)) && v == 1u) ? 1 : 0;
+	}
+	return cached == 1;
+}
+
+static bool nvprobe_irqwait_enabled(void) {
+	static int cached = -1;
+	if (cached < 0) {
+		unsigned v = 1u;
+		if (PE_parse_boot_argn("nvidia-gpu-irqwait", &v, sizeof(v))) {
+			cached = (v != 0u) ? 1 : 0;
+		} else {
+			cached = 1; // default enabled
+		}
 	}
 	return cached == 1;
 }
@@ -145,9 +162,20 @@ struct Ga10bXnuState {
 	XnuAllocRec allocs[kMaxAllocRecs]{};
 
 	volatile bool enginesEnabled = false;
+	volatile bool nonStallEnabled = false;
+	volatile bool nonStallStormMasked = false;
+	volatile bool nonStallStormLogPending = false;
+	uint64_t nonStallSubtreeMask = 0ULL;
 	volatile uint32_t grIntrClearedIsr = 0U;
 	volatile uint32_t stallIrqCount = 0U;
 	volatile uint32_t nonStallIrqCount = 0U;
+	volatile uint32_t nonStallAckCount = 0U;
+	volatile uint32_t nonStallGen = 0U;
+	uint32_t nonStallEvent = 0U;
+	uint64_t nonStallStormWindowAbs = 0ULL;
+	uint64_t nonStallStorm1MsAbs = 0ULL;
+	uint32_t nonStallStormNoProg = 0U;
+	uint32_t nonStallStormInMs = 0U;
 	volatile uint32_t lastGrErrIntr = 0U;
 	volatile uint32_t lastGrExc = 0U;
 	volatile uint32_t lastGrTrapAddr = 0U;
@@ -317,6 +345,56 @@ static void ga10bStallIsr(void *ctx) {
 static void ga10bNonStallIsr(void *ctx) {
 	auto *st = static_cast<Ga10bXnuState *>(ctx);
 	__atomic_fetch_add(&st->nonStallIrqCount, 1U, __ATOMIC_RELAXED);
+	if (!st->bar0) {
+		return;
+	}
+	if (!__atomic_load_n(&st->nonStallEnabled, __ATOMIC_ACQUIRE)) {
+		// Defensive mask if hardware asserted SPI while disabled or storm-masked.
+		mmioWrite32(st, 0U, GA10B_FUNC_PRIV_INTR_TOP_EN_CLEAR(0U), 1U);
+		return;
+	}
+
+	NvidiaMmioOps mmio{st, mmioRead32, mmioWrite32, nullptr};
+	uint64_t ackedMask = 0ULL;
+	const bool hadTop = HalGa10b::ackNonStallInterrupts(mmio, false, &ackedMask);
+
+	// IRQ storm guard: mask HOST2SOC_0 and wake sleepers (forcing poll fallback) if
+	// >= 64 no-progress IRQs or >= 2000 total IRQs occur within a 1 ms window.
+	constexpr uint32_t kStormMaxNoProg = 64U;
+	constexpr uint32_t kStormMaxPerMs  = 2000U;
+	const uint64_t nowAbs = mach_absolute_time();
+	const uint64_t win1Ms = st->nonStallStorm1MsAbs;
+	if (win1Ms == 0ULL || (nowAbs - st->nonStallStormWindowAbs) >= win1Ms) {
+		st->nonStallStormWindowAbs = nowAbs;
+		st->nonStallStormInMs = 0U;
+		st->nonStallStormNoProg = 0U;
+	}
+	st->nonStallStormInMs++;
+	if (ackedMask == 0ULL) {
+		st->nonStallStormNoProg++;
+	} else {
+		st->nonStallStormNoProg = 0U;
+	}
+	if (st->nonStallStormNoProg >= kStormMaxNoProg || st->nonStallStormInMs >= kStormMaxPerMs) {
+		mmioWrite32(st, 0U, GA10B_FUNC_PRIV_INTR_TOP_EN_CLEAR(0U), 1U);
+		mmioWrite32(st, 0U, GA10B_FUNC_PRIV_INTR_LEAF_EN_CLEAR(0U), 0xFFFFFFFFU);
+		mmioWrite32(st, 0U, GA10B_FUNC_PRIV_INTR_LEAF_EN_CLEAR(1U), 0xFFFFFFFFU);
+		__atomic_store_n(&st->nonStallStormMasked, true, __ATOMIC_RELEASE);
+		__atomic_store_n(&st->nonStallEnabled, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&st->nonStallStormLogPending, true, __ATOMIC_RELEASE);
+		__atomic_fetch_add(&st->nonStallGen, 1U, __ATOMIC_RELEASE);
+		thread_wakeup(reinterpret_cast<event_t>(&st->nonStallEvent));
+		return;
+	}
+
+	if (hadTop) {
+		mmioWrite32(st, 0U, GA10B_FUNC_PRIV_INTR_TOP_EN_SET(0U), 1U);
+	}
+	if (ackedMask != 0ULL) {
+		__atomic_fetch_add(&st->nonStallAckCount, 1U, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&st->nonStallGen, 1U, __ATOMIC_RELEASE);
+		thread_wakeup(reinterpret_cast<event_t>(&st->nonStallEvent));
+	}
 }
 
 static inline void cleanInvCacheRange(const void *ptr, size_t bytes) {
@@ -958,6 +1036,11 @@ static void runSelfTest(
 				if (HalGa10b::buildCeCopyAndSem64Pushbuf(
 					    static_cast<uint32_t *>(mem.findBo(pbBo)->cpuVirt), 1024U,
 					    srcVa, dstVa, kSelfTestLenBytes, semVa, kSelfTestSemValue, &pbWords) == NNV_OK) {
+					auto *pbW = static_cast<uint32_t *>(mem.findBo(pbBo)->cpuVirt);
+					pbW[pbWords++] = (2U << 28U) | (1U << 16U) | (GA10B_SUBCH_COPY << 13U) | (GA10B_HOST_WFI >> 2U);
+					pbW[pbWords++] = GA10B_HOST_WFI_SCOPE_ALL;
+					pbW[pbWords++] = (2U << 28U) | (1U << 16U) | (GA10B_SUBCH_COPY << 13U) | (GA10B_HOST_NON_STALL_INTERRUPT >> 2U);
+					pbW[pbWords++] = 0U;
 					cleanInvCacheRange(mem.findBo(pbBo)->cpuVirt, pbWords * 4U);
 					__asm__ volatile("dsb sy" ::: "memory");
 					NativeNvidiaGpfifoEntry gpe{};
@@ -967,12 +1050,25 @@ static void runSelfTest(
 					uint32_t gpPut = 0U;
 					int src = chm.submitGpfifo(chHandle, &gpe, 1U, kSelfTestSemValue, &gpPut);
 					uint64_t gotSem = 0ULL;
+					int irqWaitRc = NNV_ERR_UNSUPPORTED;
 					if (src == NNV_OK) {
-						for (uint32_t ms = 0U; ms < 2000U; ++ms) {
+						irqWaitRc = nvgpu_wait_sem_kernel(
+							const_cast<const uint64_t *>(sem64),
+							kSelfTestSemValue,
+							2000ULL * 1000000ULL);
+						if (irqWaitRc == NNV_OK) {
 							cleanInvCacheRange(const_cast<const uint64_t *>(sem64), sizeof(uint64_t));
 							gotSem = *sem64;
-							if (gotSem == kSelfTestSemValue) break;
-							IOSleep(1);
+						} else if (irqWaitRc == NNV_ERR_UNSUPPORTED) {
+							for (uint32_t ms = 0U; ms < 2000U; ++ms) {
+								cleanInvCacheRange(const_cast<const uint64_t *>(sem64), sizeof(uint64_t));
+								gotSem = *sem64;
+								if (gotSem == kSelfTestSemValue) break;
+								IOSleep(1);
+							}
+						} else {
+							cleanInvCacheRange(const_cast<const uint64_t *>(sem64), sizeof(uint64_t));
+							gotSem = *sem64;
 						}
 					}
 					uint32_t irqAfter = __atomic_load_n(&gState.nonStallIrqCount, __ATOMIC_RELAXED);
@@ -988,8 +1084,9 @@ static void runSelfTest(
 						}
 					}
 					if (src == NNV_OK && gotSem == kSelfTestSemValue && payloadOk) {
-						NVLOG("NvidiaGpu: GA10B bare-metal self-test stage1 PASS (copy=%uB sem64=0x%016llx nonstall_irq=%u)\n",
-						      kSelfTestLenBytes, static_cast<unsigned long long>(gotSem), irqAfter - irqBefore);
+						NVINFO("NvidiaGpu: GA10B bare-metal self-test stage1 PASS (copy=%uB sem64=0x%016llx nonstall_irq=%u irqwait=%d)\n",
+						       kSelfTestLenBytes, static_cast<unsigned long long>(gotSem),
+						       irqAfter - irqBefore, irqWaitRc);
 					} else {
 						NVINFO("NvidiaGpu: GA10B bare-metal self-test stage1 FAIL (src=%d sem64=0x%016llx payload=%d rl=0x%08x bad_tsg=0x%x bus=0x%08x)\n",
 						      src, static_cast<unsigned long long>(gotSem), payloadOk ? 1 : 0,
@@ -1062,35 +1159,57 @@ static void runSelfTest(
 		(void)mem.freeBo(sem2Bo);
 		return;
 	}
+	auto *pb2W = static_cast<uint32_t *>(mem.findBo(pb2Bo)->cpuVirt);
+	pb2W[pb2Words++] = (2U << 28U) | (1U << 16U) | (GA10B_HOST_WFI >> 2U);
+	pb2W[pb2Words++] = GA10B_HOST_WFI_SCOPE_ALL;
+	pb2W[pb2Words++] = (2U << 28U) | (1U << 16U) | (GA10B_HOST_NON_STALL_INTERRUPT >> 2U);
+	pb2W[pb2Words++] = 0U;
 	cleanInvCacheRange(mem.findBo(pb2Bo)->cpuVirt, pb2Words * 4U);
 	__asm__ volatile("dsb sy" ::: "memory");
 	NativeNvidiaGpfifoEntry gpe2{};
 	gpe2.entry0 = static_cast<uint32_t>(pb2Va & 0xFFFFFFFCULL);
 	gpe2.entry1 = (static_cast<uint32_t>(pb2Va >> 32U) & 0xFFU) | ((pb2Words & 0x1FFFFFU) << 10U);
 	uint32_t grIsrBefore = __atomic_load_n(&gState.grIntrClearedIsr, __ATOMIC_RELAXED);
+	uint32_t grNonStallBefore = __atomic_load_n(&gState.nonStallIrqCount, __ATOMIC_RELAXED);
 	uint32_t grIntrClearedPoll = 0U;
 	uint32_t gpPut2 = 0U;
 	int s2rc = chm.submitGpfifo(ch2Handle, &gpe2, 1U, kSelfTest3dSemValue, &gpPut2);
 	uint64_t gotSem2 = 0ULL;
+	int irqWait2Rc = NNV_ERR_UNSUPPORTED;
 	if (s2rc == NNV_OK) {
-		for (uint32_t ms = 0U; ms < 2000U; ++ms) {
-			uint32_t grIntr = mmioRead32(&gState, 0U, GA10B_GR_INTR) & 0x00010003U;
-			if (grIntr != 0U) {
-				mmioWrite32(&gState, 0U, GA10B_GR_INTR, grIntr);
-				mmioWrite32(&gState, 0U, GA10B_GR_INTR_RETRIGGER, 1U);
-				++grIntrClearedPoll;
-			}
+		irqWait2Rc = nvgpu_wait_sem_kernel(
+			const_cast<const uint64_t *>(sem2),
+			kSelfTest3dSemValue,
+			2000ULL * 1000000ULL);
+		if (irqWait2Rc == NNV_OK) {
 			cleanInvCacheRange(const_cast<const uint64_t *>(sem2), sizeof(uint64_t));
 			gotSem2 = *sem2;
-			if (gotSem2 == kSelfTest3dSemValue) break;
-			IOSleep(1);
+		} else if (irqWait2Rc == NNV_ERR_UNSUPPORTED) {
+			for (uint32_t ms = 0U; ms < 2000U; ++ms) {
+				uint32_t grIntr = mmioRead32(&gState, 0U, GA10B_GR_INTR) & 0x00010003U;
+				if (grIntr != 0U) {
+					mmioWrite32(&gState, 0U, GA10B_GR_INTR, grIntr);
+					mmioWrite32(&gState, 0U, GA10B_GR_INTR_RETRIGGER, 1U);
+					++grIntrClearedPoll;
+				}
+				cleanInvCacheRange(const_cast<const uint64_t *>(sem2), sizeof(uint64_t));
+				gotSem2 = *sem2;
+				if (gotSem2 == kSelfTest3dSemValue) break;
+				IOSleep(1);
+			}
+		} else {
+			cleanInvCacheRange(const_cast<const uint64_t *>(sem2), sizeof(uint64_t));
+			gotSem2 = *sem2;
 		}
 	}
 	uint32_t grIsrAfter = __atomic_load_n(&gState.grIntrClearedIsr, __ATOMIC_RELAXED);
+	uint32_t grNonStallAfter = __atomic_load_n(&gState.nonStallIrqCount, __ATOMIC_RELAXED);
 	bool stage2Ok = (s2rc == NNV_OK && gotSem2 == kSelfTest3dSemValue);
 	if (stage2Ok) {
-		NVLOG("NvidiaGpu: GA10B bare-metal self-test stage2 GR0 PASS (class=0xc797 sem64=0x%016llx gr_intr_isr=%u gr_intr_poll=%u)\n",
-		      static_cast<unsigned long long>(gotSem2), grIsrAfter - grIsrBefore, grIntrClearedPoll);
+		NVINFO("NvidiaGpu: GA10B bare-metal self-test stage2 GR0 PASS (class=0xc797 sem64=0x%016llx nonstall_irq=%u irqwait=%d gr_intr_isr=%u gr_intr_poll=%u)\n",
+		       static_cast<unsigned long long>(gotSem2),
+		       grNonStallAfter - grNonStallBefore, irqWait2Rc,
+		       grIsrAfter - grIsrBefore, grIntrClearedPoll);
 
 		// Stage 2B: GR0 3D CROP pixel-write check on pitch-linear 64x64 BGRA8 BO (PTE_VOL=0).
 		uint32_t rt2bBo = 0U, pb2bBo = 0U;
@@ -1338,6 +1457,93 @@ static void onUserSubmitTimeout(void *ctx, uint32_t clientId) {
 
 } // namespace
 
+extern "C" int nvgpu_wait_sem_kernel(const void *cpuVirtU64, uint64_t target, uint64_t timeoutNs) {
+	if (!cpuVirtU64 || (reinterpret_cast<uintptr_t>(cpuVirtU64) & 7U) != 0U) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	if (__atomic_exchange_n(&gState.nonStallStormLogPending, false, __ATOMIC_ACQ_REL)) {
+		NVINFO("NvidiaGpu: nonstall IRQ storm detected (irqs=%u acks=%u), masked and falling back to poll\n",
+		       __atomic_load_n(&gState.nonStallIrqCount, __ATOMIC_RELAXED),
+		       __atomic_load_n(&gState.nonStallAckCount, __ATOMIC_RELAXED));
+	}
+	if (!nvprobe_irqwait_enabled() ||
+	    !__atomic_load_n(&gState.nonStallEnabled, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&gState.nonStallStormMasked, __ATOMIC_ACQUIRE)) {
+		return NNV_ERR_UNSUPPORTED;
+	}
+
+	const bool needCmo = !gState.core.memory().cpuCmoElided();
+	auto readSem = [cpuVirtU64, needCmo]() -> uint64_t {
+		if (needCmo) {
+			cleanInvCacheRange(cpuVirtU64, sizeof(uint64_t));
+		}
+		return __atomic_load_n(static_cast<const volatile uint64_t *>(cpuVirtU64), __ATOMIC_ACQUIRE);
+	};
+
+	if (readSem() >= target) {
+		return NNV_OK;
+	}
+	if (timeoutNs == 0ULL) {
+		return NNV_ERR_TIMEOUT;
+	}
+
+	constexpr uint64_t kMaxTimeoutNs = 60ULL * 1000ULL * 1000ULL * 1000ULL;
+	const uint64_t clampedNs = (timeoutNs > kMaxTimeoutNs) ? kMaxTimeoutNs : timeoutNs;
+	uint64_t deltaAbs = 0ULL;
+	nanoseconds_to_absolutetime(clampedNs, &deltaAbs);
+	const uint64_t deadlineAbs = mach_absolute_time() + deltaAbs;
+
+	for (;;) {
+		const uint32_t genBefore = __atomic_load_n(&gState.nonStallGen, __ATOMIC_ACQUIRE);
+		if (readSem() >= target) {
+			return NNV_OK;
+		}
+		if (!__atomic_load_n(&gState.nonStallEnabled, __ATOMIC_ACQUIRE) ||
+		    __atomic_load_n(&gState.nonStallStormMasked, __ATOMIC_ACQUIRE)) {
+			return NNV_ERR_UNSUPPORTED;
+		}
+		if (mach_absolute_time() >= deadlineAbs) {
+			return NNV_ERR_TIMEOUT;
+		}
+
+		wait_result_t wr = assert_wait_deadline(
+			reinterpret_cast<event_t>(&gState.nonStallEvent),
+			THREAD_ABORTSAFE,
+			deadlineAbs);
+		if (wr != THREAD_WAITING) {
+			if (readSem() >= target) {
+				return NNV_OK;
+			}
+			if (wr == THREAD_TIMED_OUT) {
+				return NNV_ERR_TIMEOUT;
+			}
+			return NNV_ERR_BUSY;
+		}
+
+		// Recheck after assert_wait_deadline to close the lost-wakeup race window.
+		if (readSem() >= target) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+			return NNV_OK;
+		}
+		if (__atomic_load_n(&gState.nonStallGen, __ATOMIC_ACQUIRE) != genBefore ||
+		    !__atomic_load_n(&gState.nonStallEnabled, __ATOMIC_ACQUIRE)) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+			continue;
+		}
+
+		wr = thread_block(THREAD_CONTINUE_NULL);
+		if (readSem() >= target) {
+			return NNV_OK;
+		}
+		if (wr == THREAD_INTERRUPTED) {
+			return NNV_ERR_BUSY;
+		}
+		if (wr == THREAD_TIMED_OUT || mach_absolute_time() >= deadlineAbs) {
+			return NNV_ERR_TIMEOUT;
+		}
+	}
+}
+
 extern "C" void nvidia_gpu_probe(void) {
 	if (gState.probed) {
 		return;
@@ -1377,6 +1583,7 @@ extern "C" void nvidia_gpu_probe(void) {
 	gState.ctrl = reinterpret_cast<volatile uint8_t *>(gState.ctrlMap->getVirtualAddress());
 
 	// 3. Attach GICv3 level SPIs (INTID 100, 102, 103, 99).
+	nanoseconds_to_absolutetime(1000000ULL, &gState.nonStallStorm1MsAbs);
 	uint32_t rb = 0U;
 	uint64_t rt = 0ULL;
 	IOReturn ir = armcpu_spi_attach(kGa10bIntidStall0, false, ga10bStallIsr, &gState, &rb, &rt);
@@ -1421,7 +1628,7 @@ extern "C" void nvidia_gpu_probe(void) {
 	(void)bpmpClkGetRateCb(&gState, GA10B_BPMP_CLK_GPU_SYS, &sysHz);
 	(void)bpmpClkGetRateCb(&gState, GA10B_BPMP_CLK_GPU_GPC0, &gpc0Hz);
 	(void)bpmpClkGetRateCb(&gState, GA10B_BPMP_CLK_GPU_GPC1, &gpc1Hz);
-	NVLOG("NvidiaGpu: BPMP clk rates sys=%lld gpc0=%lld gpc1=%lld Hz\n",
+	NVINFO("NvidiaGpu: BPMP clk rates sys=%lld gpc0=%lld gpc1=%lld Hz\n",
 	      static_cast<long long>(sysHz), static_cast<long long>(gpc0Hz), static_cast<long long>(gpc1Hz));
 	NVLOG("NvidiaGpu: GA10B MC_BOOT_0=0x%08x chip=0x%x activeLtcs=%u pri_res=0x%08x pri_stat0=0x%08x\n",
 	        boot0, chipId, hal.activeLtcs(), hal.priStartResults(), hal.priIntrStatus0());
@@ -1858,6 +2065,28 @@ extern "C" void nvidia_gpu_probe(void) {
 		if (fw[i].data) {
 			IOFree(fw[i].data, fw[i].size);
 		}
+	}
+
+	// 7b. Enable GA10B HOST2SOC_0 non-stall interrupts (GR0 + LCE) after ACR/GR0 init.
+	if (nvprobe_irqwait_enabled() && devCount > 0U) {
+		uint64_t nsMask = 0ULL;
+		uint64_t ceMask = 0ULL;
+		uint32_t baseVec = 0U;
+		uint32_t grVec = 0xFFFFFFFFU;
+		int nsrc = hal.enableNonStallInterrupts(mmio, devs, devCount, &nsMask, &baseVec, &grVec, &ceMask);
+		if (nsrc == NNV_OK && nsMask != 0ULL) {
+			gState.nonStallSubtreeMask = nsMask;
+			__atomic_store_n(&gState.nonStallEnabled, true, __ATOMIC_RELEASE);
+			NVINFO("NvidiaGpu: nonstall IRQ enabled (mask=0x%016llx base=%u gr_vec=%u ce_mask=0x%016llx top=0x%08x)\n",
+			       static_cast<unsigned long long>(nsMask), baseVec, grVec,
+			       static_cast<unsigned long long>(ceMask),
+			       mmioRead32(&gState, 0U, GA10B_FUNC_PRIV_INTR_TOP(0U)));
+		} else {
+			NVINFO("NvidiaGpu: nonstall IRQ enable skipped (rc=%d mask=0x%016llx)\n",
+			       nsrc, static_cast<unsigned long long>(nsMask));
+		}
+	} else {
+		NVINFO("NvidiaGpu: nonstall IRQ wait disabled (nvidia-gpu-irqwait=0)\n");
 	}
 
 	// 8. Run bare-metal Stage 1 (LCE2), Stage 2 (GR0), and Stage 2B (GR0 CROP pixel-write) self-tests

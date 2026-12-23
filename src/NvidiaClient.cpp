@@ -188,6 +188,19 @@ int NvidiaClient::dispatchForClient(uint32_t clientId, uint32_t selector, const 
 		if (outSizeInOut) *outSizeInOut = 0U;
 		return NNV_OK;
 	}
+	case NNV_SEL_WAIT_SEM: {
+		int rc = validateHeader(inBuf, inSize, selector, sizeof(NativeNvidiaWaitSemReq));
+		if (rc != NNV_OK || !outBuf || outCap < sizeof(NativeNvidiaWaitSemResp)) {
+			return (rc != NNV_OK) ? rc : NNV_ERR_INVALID_ARG;
+		}
+		// Kernel IRQ wait is dispatched directly in AGXDeviceUserClient::externalMethod
+		// (outside owner_->lock via nvgpu_wait_sem_kernel). Host fallback returns UNSUPPORTED.
+		NativeNvidiaWaitSemResp resp{};
+		resp.status = NNV_ERR_UNSUPPORTED;
+		memcpy(outBuf, &resp, sizeof(resp));
+		*outSizeInOut = sizeof(resp);
+		return NNV_ERR_UNSUPPORTED;
+	}
 	default:
 		return NNV_ERR_UNSUPPORTED;
 	}
