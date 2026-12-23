@@ -95,8 +95,25 @@ void NvidiaAcceleratorCore::detach() {
 
 extern "C" void proc_selfname(char *buf, int size);
 
+extern "C" IOReturn native_gop_handoff_call(uint32_t op, task_t task,
+                                            const void *in, size_t inSize,
+                                            void *out, size_t outSize);
+extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
+
 namespace {
-constexpr UInt32 kNvFenceMemType = 0x4E46564EU; // 'NVFN'
+constexpr UInt32 kNvFenceMemType      = 0x4E46564EU; // 'NVFN'
+constexpr UInt32 kNvGopHandoffBase    = 0x7000U;
+constexpr UInt32 kNvGopHandoffLast    = 0x7003U;
+constexpr UInt32 kNvGopScanoutMemType = 0x5343U;     // 'SC' (matches NativeAdrenoScanoutType)
+
+static bool nvacc_gop_wc_enabled(void) {
+	static int cached = -1;
+	if (cached < 0) {
+		unsigned v = 0;
+		cached = (PE_parse_boot_argn("legacy-gop-wc", &v, sizeof(v)) && v == 1u) ? 1 : 0;
+	}
+	return cached == 1;
+}
 
 static bool nvacc_debug_enabled(void) {
 	static int cached = -1;
@@ -425,12 +442,29 @@ IOReturn AGXDeviceUserClient::externalMethod(
 	if (!owner_ || !args) {
 		return kIOReturnBadArgument;
 	}
-	if (selector >= NNV_SEL_MAX) {
-		return kIOReturnUnsupported;
-	}
 	if (args->structureInputSize > NATIVE_NV_MIG_MAX_BYTES ||
 	    args->structureOutputSize > NATIVE_NV_MIG_MAX_BYTES) {
 		return kIOReturnBadArgument;
+	}
+	// Forward GOP GPU hand-off (fb-gpu=1) without holding owner_->lock(), since
+	// NGP_METHOD_WAIT_SWAP (0x7002) sleeps for the next offered frame.
+	if (selector >= kNvGopHandoffBase && selector <= kNvGopHandoffLast) {
+		if (args->structureInputDescriptor || args->structureOutputDescriptor) {
+			return kIOReturnUnsupported;
+		}
+		if (!owningTask_) {
+			return kIOReturnNotReady;
+		}
+		return native_gop_handoff_call(
+			selector - kNvGopHandoffBase,
+			owningTask_,
+			args->structureInput,
+			args->structureInputSize,
+			args->structureOutput,
+			args->structureOutputSize);
+	}
+	if (selector >= NNV_SEL_MAX) {
+		return kIOReturnUnsupported;
 	}
 
 	if (selector == NNV_SEL_DEBUG_LOG) {
@@ -607,6 +641,15 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
 		return kIOReturnBadArgument;
 	}
 	*memory = nullptr;
+	if (type == kNvGopScanoutMemType) {
+		IOMemoryDescriptor *scanout = native_gop_handoff_memory();
+		if (!scanout) {
+			return kIOReturnNotReady;
+		}
+		*memory = scanout; // already retained by native_gop_handoff_memory()
+		*options = kIOMapAnywhere | (nvacc_gop_wc_enabled() ? kIOMapWriteCombineCache : kIOMapInhibitCache);
+		return kIOReturnSuccess;
+	}
 	owner_->lock();
 	unixnu::nv::NvidiaAcceleratorCore *core = owner_->activeCore();
 	if (!core || !core->isAttached()) {
