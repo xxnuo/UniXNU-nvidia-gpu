@@ -15,6 +15,8 @@ namespace unixnu::nv {
 
 class NvidiaAcceleratorCore {
 public:
+	~NvidiaAcceleratorCore();
+
 	bool attach(
 		NvidiaHal *hal,
 		const NvidiaMmioOps &mmio,
@@ -32,10 +34,41 @@ public:
 	bool isAttached() const { return attached_; }
 	const char *lastFailStep() const { return lastFailStep_; }
 	int lastFailRc() const { return lastFailRc_; }
+	size_t ptSlabCount() const { return ptSlabCount_; }
+	size_t ptFreePoolPages() const { return ptFreeCount_; }
 
 private:
+	static constexpr size_t kMaxPtSlabs = 256U;
+	static constexpr size_t kPtPagesPerSlab = 512U; // 2 MiB slab -> 512 x 4 KiB PT pages per 1 XnuAllocRec
+	static constexpr size_t kPtSlabBytes = kPtPagesPerSlab * NNV_PAGE_SIZE_4K;
+
+	struct PtSlabRec {
+		uint64_t phys0 = 0ULL;
+		void *cpu0 = nullptr;
+		size_t bytes = 0U;
+	};
+	struct PtFreeEntry {
+		uint64_t phys = 0ULL;
+		void *cpu = nullptr;
+	};
+
+	static bool slabAllocPtPage(void *ctx, uint64_t *physOut, void **cpuOut);
+	static void slabFreePtPage(void *ctx, uint64_t phys, void *cpu);
+	bool growPtSlabPool();
+	void destroyPtSlabPool();
+	bool isSlabCpuPtr(const void *cpu) const;
+
 	NvidiaHal *hal_ = nullptr;
 	NvidiaMmioOps mmio_{};
+	GmmuPageAllocator origPtAlloc_{};
+	NvidiaBoBackingOps boOps_{};
+	bool usePtSlabPool_ = false;
+	PtSlabRec ptSlabs_[kMaxPtSlabs]{};
+	size_t ptSlabCount_ = 0U;
+	PtFreeEntry *ptFree_ = nullptr;
+	size_t ptFreeCount_ = 0U;
+	size_t ptFreeCap_ = 0U;
+	uint64_t ptSlabPhysTmp_[kPtPagesPerSlab]{};
 	NvidiaGmmu gmmu_{};
 	NvidiaMemoryManager memory_{};
 	NvidiaChannelManager channels_{};

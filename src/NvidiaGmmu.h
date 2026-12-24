@@ -106,10 +106,16 @@ public:
 	int mapRange(uint64_t gpuVa, uint64_t physAddr, uint64_t lengthBytes, uint32_t pageSizeBytes, const GmmuMapAttrs &attrs);
 	// Map a scatter-gather list of 4 KiB physical pages starting at `gpuVa`.
 	int mapPages(uint64_t gpuVa, const uint64_t *physPages4K, size_t pageCount, const GmmuMapAttrs &attrs);
+	// Map a scatter-gather list of 64 KiB physical pages starting at 64 KiB-aligned `gpuVa`.
+	int mapPagesBig64K(uint64_t gpuVa, const uint64_t *physPages64K, size_t pageCount64K, const GmmuMapAttrs &attrs);
+	// Map 4 KiB physical pages, auto-promoting 2 MiB-aligned chunks whose 64 KiB sub-blocks are
+	// physically aligned and contiguous to GA10B 64 KiB big pages (16x fewer TLB misses).
+	int mapPagesAuto(uint64_t gpuVa, const uint64_t *physPages4K, size_t pageCount4K, const GmmuMapAttrs &attrs);
 	int unmapRange(uint64_t gpuVa, uint64_t lengthBytes);
 
-	// Simple monotonic/aligned VA bump allocator inside [vaStart, vaEnd).
+	// Coalescing free-list VA allocator inside [vaStart, vaEnd).
 	bool allocVa(uint64_t lengthBytes, uint64_t alignBytes, uint64_t *vaOut);
+	void freeVa(uint64_t gpuVa, uint64_t lengthBytes);
 
 	// Walk the 5-level page tables to resolve `gpuVa` -> `physOut` (for tests & diagnostics).
 	bool translate(uint64_t gpuVa, uint64_t *physOut, uint32_t *leafPageSizeOut = nullptr, bool *coherentOut = nullptr) const;
@@ -120,8 +126,13 @@ public:
 	static GmmuFaultInfo decodeFaultEntry(const uint32_t words[8]);
 
 	uint64_t rootPdbPhys() const { return rootPhys_; }
+	uint64_t vaStart() const { return vaStart_; }
+	uint64_t vaEnd() const { return vaEnd_; }
+	uint64_t vaSize() const { return (vaEnd_ > vaStart_) ? (vaEnd_ - vaStart_) : 0ULL; }
 	bool isIoCoherent() const { return ioCoherent_; }
 	size_t allocatedTablePages() const { return tableCount_; }
+	size_t freeVaRangeCount() const { return vaFreeCount_; }
+	uint64_t mappedBigPages64K() const { return mappedBigPages64K_; }
 	bool takeTlbDirty() {
 		bool d = tlbDirty_;
 		tlbDirty_ = false;
@@ -134,6 +145,12 @@ private:
 		void *cpu = nullptr;
 		TableNode **children = nullptr;
 		size_t childCount = 0U;
+		uint16_t livePtes = 0U;
+	};
+
+	struct VaRange {
+		uint64_t start = 0ULL;
+		uint64_t end = 0ULL;
 	};
 
 	TableNode *allocNode(size_t childCount);
@@ -141,16 +158,20 @@ private:
 	TableNode *ensureNextDir(TableNode *parent, uint32_t idx, uint32_t childCount);
 	TableNode *ensurePteTable(TableNode *pde0Node, uint32_t pde0Idx, bool big64k);
 	int mapSingleLeaf(uint64_t gpuVa, uint64_t physAddr, bool big64k, const GmmuMapAttrs &attrs, bool barrier = true);
+	bool ensureVaFreeCap(size_t need);
 
 	GmmuPageAllocator alloc_{};
 	bool initialized_ = false;
 	bool ioCoherent_ = false;
 	uint64_t vaStart_ = 0ULL;
 	uint64_t vaEnd_ = 0ULL;
-	uint64_t vaCursor_ = 0ULL;
+	VaRange *vaFree_ = nullptr;
+	size_t vaFreeCount_ = 0U;
+	size_t vaFreeCap_ = 0U;
 	TableNode *root_ = nullptr;
 	uint64_t rootPhys_ = 0ULL;
 	size_t tableCount_ = 0U;
+	uint64_t mappedBigPages64K_ = 0ULL;
 	bool tlbDirty_ = false;
 };
 

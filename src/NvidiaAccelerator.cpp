@@ -4,7 +4,140 @@
 #include "NvidiaAccelerator.h"
 #include "../hal/HalGa10b.h"
 
+#include <string.h>
+
+#if defined(__APPLE__) && defined(KERNEL)
+#include <IOKit/IOLib.h>
+static inline void *accZeroAlloc(size_t bytes) {
+	void *p = IOMalloc(static_cast<vm_size_t>(bytes));
+	if (p) memset(p, 0, bytes);
+	return p;
+}
+static inline void accFree(void *p, size_t bytes) {
+	if (p) IOFree(p, static_cast<vm_size_t>(bytes));
+}
+#else
+#include <stdlib.h>
+static inline void *accZeroAlloc(size_t bytes) {
+	return calloc(1U, bytes);
+}
+static inline void accFree(void *p, size_t) {
+	free(p);
+}
+#endif
+
 namespace unixnu::nv {
+
+NvidiaAcceleratorCore::~NvidiaAcceleratorCore() {
+	detach();
+}
+
+bool NvidiaAcceleratorCore::isSlabCpuPtr(const void *cpu) const {
+	if (!cpu) return false;
+	const uintptr_t p = reinterpret_cast<uintptr_t>(cpu);
+	for (size_t i = 0U; i < ptSlabCount_; ++i) {
+		const uintptr_t base = reinterpret_cast<uintptr_t>(ptSlabs_[i].cpu0);
+		if (p >= base && p < base + ptSlabs_[i].bytes) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool NvidiaAcceleratorCore::growPtSlabPool() {
+	if (!usePtSlabPool_ || ptSlabCount_ >= kMaxPtSlabs ||
+	    !boOps_.allocBoEx || !boOps_.getPhysPages4K || !boOps_.freeBo) {
+		return false;
+	}
+	const size_t needCap = (ptSlabCount_ + 1U) * kPtPagesPerSlab;
+	if (needCap > ptFreeCap_) {
+		size_t nextCap = (ptFreeCap_ == 0U) ? 1024U : ptFreeCap_;
+		while (nextCap < needCap) {
+			nextCap *= 2U;
+		}
+		auto *nextBuf = static_cast<PtFreeEntry *>(accZeroAlloc(nextCap * sizeof(PtFreeEntry)));
+		if (!nextBuf) {
+			return false;
+		}
+		if (ptFree_ && ptFreeCount_ > 0U) {
+			memcpy(nextBuf, ptFree_, ptFreeCount_ * sizeof(PtFreeEntry));
+		}
+		if (ptFree_) {
+			accFree(ptFree_, ptFreeCap_ * sizeof(PtFreeEntry));
+		}
+		ptFree_    = nextBuf;
+		ptFreeCap_ = nextCap;
+	}
+
+	uint64_t phys0 = 0ULL;
+	void *cpu0 = nullptr;
+	void *backingObj = nullptr;
+	if (!boOps_.allocBoEx(boOps_.ctx, kPtSlabBytes, NNV_PAGE_SIZE_4K, &phys0, &cpu0, &backingObj) ||
+	    !cpu0 || !backingObj) {
+		return false;
+	}
+	if (!boOps_.getPhysPages4K(boOps_.ctx, backingObj, 0ULL, kPtSlabBytes, ptSlabPhysTmp_, kPtPagesPerSlab)) {
+		boOps_.freeBo(boOps_.ctx, phys0, cpu0, kPtSlabBytes);
+		return false;
+	}
+	ptSlabs_[ptSlabCount_++] = {phys0, cpu0, kPtSlabBytes};
+	auto *baseCpu = static_cast<uint8_t *>(cpu0);
+	for (size_t i = 0U; i < kPtPagesPerSlab; ++i) {
+		ptFree_[ptFreeCount_++] = {ptSlabPhysTmp_[i], baseCpu + i * NNV_PAGE_SIZE_4K};
+	}
+	return true;
+}
+
+void NvidiaAcceleratorCore::destroyPtSlabPool() {
+	if (boOps_.freeBo) {
+		for (size_t i = 0U; i < ptSlabCount_; ++i) {
+			boOps_.freeBo(boOps_.ctx, ptSlabs_[i].phys0, ptSlabs_[i].cpu0, ptSlabs_[i].bytes);
+			ptSlabs_[i] = {};
+		}
+	}
+	ptSlabCount_ = 0U;
+	if (ptFree_) {
+		accFree(ptFree_, ptFreeCap_ * sizeof(PtFreeEntry));
+		ptFree_ = nullptr;
+	}
+	ptFreeCount_ = 0U;
+	ptFreeCap_   = 0U;
+	usePtSlabPool_ = false;
+}
+
+bool NvidiaAcceleratorCore::slabAllocPtPage(void *ctx, uint64_t *physOut, void **cpuOut) {
+	auto *self = static_cast<NvidiaAcceleratorCore *>(ctx);
+	if (!self || !physOut || !cpuOut) {
+		return false;
+	}
+	if (self->ptFreeCount_ == 0U) {
+		if (!self->growPtSlabPool()) {
+			return self->origPtAlloc_.allocPage4K
+				? self->origPtAlloc_.allocPage4K(self->origPtAlloc_.ctx, physOut, cpuOut)
+				: false;
+		}
+	}
+	const PtFreeEntry e = self->ptFree_[--self->ptFreeCount_];
+	*physOut = e.phys;
+	*cpuOut  = e.cpu;
+	return true;
+}
+
+void NvidiaAcceleratorCore::slabFreePtPage(void *ctx, uint64_t phys, void *cpu) {
+	auto *self = static_cast<NvidiaAcceleratorCore *>(ctx);
+	if (!self || !cpu) {
+		return;
+	}
+	if (self->isSlabCpuPtr(cpu)) {
+		if (self->ptFree_ && self->ptFreeCount_ < self->ptFreeCap_) {
+			self->ptFree_[self->ptFreeCount_++] = {phys, cpu};
+		}
+		return;
+	}
+	if (self->origPtAlloc_.freePage4K) {
+		self->origPtAlloc_.freePage4K(self->origPtAlloc_.ctx, phys, cpu);
+	}
+}
 
 bool NvidiaAcceleratorCore::attach(
 	NvidiaHal *hal,
@@ -16,30 +149,42 @@ bool NvidiaAcceleratorCore::attach(
 		lastFailRc_   = NNV_ERR_INVALID_ARG;
 		return false;
 	}
-	hal_  = hal;
-	mmio_ = mmio;
+	detach();
+	hal_         = hal;
+	mmio_        = mmio;
+	origPtAlloc_ = ptAlloc;
+	boOps_       = boOps;
+	usePtSlabPool_ = (boOps.allocBoEx != nullptr && boOps.getPhysPages4K != nullptr && boOps.freeBo != nullptr);
+
 	int rc = hal_->powerAndReset(mmio);
 	if (rc != NNV_OK) {
 		lastFailStep_ = "powerAndReset";
 		lastFailRc_   = rc;
+		destroyPtSlabPool();
 		return false;
 	}
 	rc = hal_->initMemoryAndRings(mmio);
 	if (rc != NNV_OK) {
 		lastFailStep_ = "initMemoryAndRings";
 		lastFailRc_   = rc;
+		destroyPtSlabPool();
 		return false;
 	}
 	const auto &c = hal_->caps();
-	if (!gmmu_.init(ptAlloc, hal_->isIoCoherent(), c.vaRangeStart, c.vaRangeEnd)) {
+	GmmuPageAllocator effPtAlloc = usePtSlabPool_
+		? GmmuPageAllocator{this, slabAllocPtPage, slabFreePtPage}
+		: ptAlloc;
+	if (!gmmu_.init(effPtAlloc, hal_->isIoCoherent(), c.vaRangeStart, c.vaRangeEnd)) {
 		lastFailStep_ = "gmmu.init";
 		lastFailRc_   = NNV_ERR_NO_MEMORY;
+		destroyPtSlabPool();
 		return false;
 	}
 	if (!memory_.init(boOps, &gmmu_)) {
 		lastFailStep_ = "memory.init";
 		lastFailRc_   = NNV_ERR_NO_MEMORY;
 		gmmu_.destroy();
+		destroyPtSlabPool();
 		return false;
 	}
 	if (!channels_.init(hal_, &gmmu_, &memory_, mmio)) {
@@ -47,6 +192,7 @@ bool NvidiaAcceleratorCore::attach(
 		lastFailRc_   = NNV_ERR_NO_MEMORY;
 		memory_.shutdown();
 		gmmu_.destroy();
+		destroyPtSlabPool();
 		return false;
 	}
 	if (!client_.init(hal_, &memory_, &channels_)) {
@@ -54,6 +200,7 @@ bool NvidiaAcceleratorCore::attach(
 		lastFailRc_   = NNV_ERR_INVALID_ARG;
 		memory_.shutdown();
 		gmmu_.destroy();
+		destroyPtSlabPool();
 		return false;
 	}
 	lastFailStep_ = "ok";
@@ -76,10 +223,12 @@ void NvidiaAcceleratorCore::flushGpuL2(bool invalidate) {
 
 void NvidiaAcceleratorCore::detach() {
 	if (!attached_) {
+		destroyPtSlabPool();
 		return;
 	}
 	memory_.shutdown();
 	gmmu_.destroy();
+	destroyPtSlabPool();
 	hal_      = nullptr;
 	mmio_     = {};
 	attached_ = false;
@@ -153,8 +302,46 @@ static bool nvacc_kprintf_enabled(void) {
 struct UserImportCtx {
 	IOMemoryDescriptor *desc;
 	IOMemoryMap *kmap;
+	IODirection prepareDir;
 	bool needsComplete;
 };
+
+static bool fetchIoMemDescPages4K(
+	void *fetchCtx,
+	uint64_t offsetBytes,
+	uint64_t lengthBytes,
+	uint64_t *outPages4K,
+	size_t maxPages) {
+	auto *desc = static_cast<IOMemoryDescriptor *>(fetchCtx);
+	if (!desc || !outPages4K || (offsetBytes & 0xFFFULL) != 0ULL || (lengthBytes & 0xFFFULL) != 0ULL) {
+		return false;
+	}
+	const size_t needPages = static_cast<size_t>(lengthBytes / NNV_PAGE_SIZE_4K);
+	if (needPages == 0U || needPages > maxPages) {
+		return false;
+	}
+	size_t written = 0U;
+	IOByteCount pos = static_cast<IOByteCount>(offsetBytes);
+	IOByteCount end = static_cast<IOByteCount>(offsetBytes + lengthBytes);
+	while (pos < end) {
+		IOByteCount segLen = 0U;
+		uint64_t segPhys = static_cast<uint64_t>(
+			desc->getPhysicalSegment(pos, &segLen, kIOMemoryMapperNone));
+		if (segPhys == 0ULL || (segPhys & 0xFFFULL) != 0ULL || segLen < NNV_PAGE_SIZE_4K ||
+		    segPhys >= (1ULL << 40U) || segLen > (1ULL << 40U) - segPhys) {
+			return false;
+		}
+		IOByteCount rem = end - pos;
+		if (segLen > rem) {
+			segLen = rem;
+		}
+		for (IOByteCount s = 0U; s + NNV_PAGE_SIZE_4K <= segLen && written < needPages; s += NNV_PAGE_SIZE_4K) {
+			outPages4K[written++] = segPhys + static_cast<uint64_t>(s);
+		}
+		pos += segLen;
+	}
+	return written == needPages;
+}
 
 static void releaseUserImport(void *ctx, void *, uint64_t) {
 	auto *ic = static_cast<UserImportCtx *>(ctx);
@@ -166,7 +353,7 @@ static void releaseUserImport(void *ctx, void *, uint64_t) {
 	}
 	if (ic->desc) {
 		if (ic->needsComplete) {
-			ic->desc->complete(kIODirectionInOut);
+			ic->desc->complete(ic->prepareDir);
 		}
 		ic->desc->release();
 	}
@@ -604,106 +791,113 @@ IOReturn AGXDeviceUserClient::externalMethod(
 		} else if (req.hdr.selector != selector || req.hdr.structSize != sizeof(req) ||
 		           !owningTask_ || (!isGopScanout && req.userAddr == 0ULL) || req.sizeBytes == 0ULL ||
 		           (req.userAddr & 0xFFFULL) != 0ULL || (req.sizeBytes & 0xFFFULL) != 0ULL ||
-		           req.sizeBytes > (256ULL << 20U)) {
+		           req.sizeBytes > NATIVE_NV_MAX_BO_BYTES) {
 			resp.status = NNV_ERR_INVALID_ARG;
 		} else {
-			size_t pageCount = static_cast<size_t>(req.sizeBytes / NNV_PAGE_SIZE_4K);
-			auto *pages = static_cast<uint64_t *>(IOMalloc(pageCount * sizeof(uint64_t)));
 			auto *ic = static_cast<UserImportCtx *>(IOMalloc(sizeof(UserImportCtx)));
-			if (!pages || !ic) {
-				if (pages) IOFree(pages, pageCount * sizeof(uint64_t));
-				if (ic) IOFree(ic, sizeof(UserImportCtx));
+			if (!ic) {
 				resp.status = NNV_ERR_NO_MEMORY;
 			} else {
 				ic->desc = nullptr;
 				ic->kmap = nullptr;
+				ic->prepareDir = kIODirectionInOut;
 				ic->needsComplete = false;
 				bool ok = false;
+				bool readOnlyFallback = false;
+				bool cmoElided = false;
+				owner_->lock();
+				if (unixnu::nv::NvidiaAcceleratorCore *c0 = owner_->activeCore(); c0 && c0->isAttached()) {
+					cmoElided = c0->memory().cpuCmoElided();
+				}
+				owner_->unlock();
 				if (isGopScanout) {
 					// Direct kernel import of the GOP scanout IODeviceMemory without
 					// bouncing through a userspace VM range or cacheable kIOMapDefaultCache alias.
 					ic->desc = native_gop_handoff_memory();
 					if (ic->desc && ic->desc->getLength() >= req.sizeBytes) {
 						ok = true;
-						for (size_t i = 0U; i < pageCount; ++i) {
-							IOByteCount segLen = 0U;
-							uint64_t pa = static_cast<uint64_t>(
-								ic->desc->getPhysicalSegment(static_cast<IOByteCount>(i * NNV_PAGE_SIZE_4K),
-								                             &segLen, kIOMemoryMapperNone));
-							if (pa == 0ULL || (pa & 0xFFFULL) != 0ULL || segLen < NNV_PAGE_SIZE_4K) {
-								ok = false;
-								break;
-							}
-							pages[i] = pa;
-						}
 					}
 				} else {
+					const bool wantReadOnly = (req.memFlags & NNV_MEM_FLAG_READ_ONLY) != 0U;
+					const IODirection primaryDir = wantReadOnly ? kIODirectionOut : kIODirectionInOut;
 					ic->desc = IOMemoryDescriptor::withAddressRange(
 						static_cast<mach_vm_address_t>(req.userAddr),
 						static_cast<mach_vm_size_t>(req.sizeBytes),
-						kIODirectionInOut,
+						primaryDir,
 						owningTask_);
-					if (ic->desc && ic->desc->prepare(kIODirectionInOut) == kIOReturnSuccess) {
+					if (ic->desc && ic->desc->prepare(primaryDir) == kIOReturnSuccess) {
+						ic->prepareDir = primaryDir;
 						ic->needsComplete = true;
-						ic->kmap = ic->desc->map(kIOMapDefaultCache);
 						ok = true;
-						for (size_t i = 0U; i < pageCount; ++i) {
-							IOByteCount segLen = 0U;
-							uint64_t pa = static_cast<uint64_t>(
-								ic->desc->getPhysicalSegment(static_cast<IOByteCount>(i * NNV_PAGE_SIZE_4K),
-								                             &segLen, kIOMemoryMapperNone));
-							if (pa == 0ULL || (pa & 0xFFFULL) != 0ULL || segLen < NNV_PAGE_SIZE_4K) {
-								ok = false;
-								break;
-							}
-							pages[i] = pa;
+					} else if (!wantReadOnly) {
+						// Support PROT_READ-only mmap'd multi-GB model files (e.g. GGUF/safetensors)
+						// zero-copy by retrying with host-to-device (read-only) wiring.
+						if (ic->desc) {
+							ic->desc->release();
+							ic->desc = nullptr;
 						}
-						if (!ok) {
-							if (ic->kmap) { ic->kmap->release(); ic->kmap = nullptr; }
-							ic->desc->complete(kIODirectionInOut);
-							ic->needsComplete = false;
+						ic->desc = IOMemoryDescriptor::withAddressRange(
+							static_cast<mach_vm_address_t>(req.userAddr),
+							static_cast<mach_vm_size_t>(req.sizeBytes),
+							kIODirectionOut,
+							owningTask_);
+						if (ic->desc && ic->desc->prepare(kIODirectionOut) == kIOReturnSuccess) {
+							ic->prepareDir = kIODirectionOut;
+							ic->needsComplete = true;
+							readOnlyFallback = true;
+							ok = true;
 						}
+					}
+					// Skip kernel KVA mapping when GA10B dma-coherency elides CPU CMO (or >64 MiB),
+					// preventing kernel_map exhaustion on 4-48 GiB zero-copy imports.
+					if (ok && !cmoElided && req.sizeBytes <= (64ULL << 20U)) {
+						ic->kmap = ic->desc->map(kIOMapDefaultCache);
 					}
 				}
 				if (!ok) {
 					if (ic->desc) ic->desc->release();
 					IOFree(ic, sizeof(UserImportCtx));
-					IOFree(pages, pageCount * sizeof(uint64_t));
 					resp.status = NNV_ERR_NO_MEMORY;
 				} else {
 					void *cpuVirt = ic->kmap ? reinterpret_cast<void *>(ic->kmap->getVirtualAddress()) : nullptr;
-					const uint32_t importFlags = isGopScanout
+					uint32_t importFlags = isGopScanout
 						? (req.memFlags | NNV_MEM_FLAG_VOLATILE)
 						: req.memFlags;
-					const uint64_t pa0 = pages[0];
+					if (readOnlyFallback) {
+						importFlags |= NNV_MEM_FLAG_READ_ONLY;
+					}
 					owner_->lock();
 					unixnu::nv::NvidiaAcceleratorCore *core = owner_->activeCore();
 					if (!core || !core->isAttached()) {
 						resp.status = NNV_ERR_UNSUPPORTED;
 					} else {
-						resp.status = core->memory().importExternalPages(
-							pages, pageCount, cpuVirt, importFlags, clientId_,
+						resp.status = core->memory().importExternalPagesStream(
+							req.sizeBytes, fetchIoMemDescPages4K, ic->desc,
+							cpuVirt, importFlags, req.pageSizeBytes, clientId_,
 							ic, releaseUserImport,
 							&resp.boHandle, &resp.gpuVa, &resp.mappedBytes);
 						if (resp.status == NNV_OK) {
 							core->invalidateTlbIfDirty();
+							const unixnu::nv::NvidiaBoRecord *impBo = core->memory().findBo(resp.boHandle);
+							const uint64_t pa0 = impBo ? impBo->physAddr : 0ULL;
 							if (isGopScanout) {
 								NVACC_INFO("NvidiaGpu: GOP scanout imported cid=%u bo=%u bytes=%llu va=0x%llx pa0=0x%llx\n",
 								           clientId_, resp.boHandle,
 								           static_cast<unsigned long long>(resp.mappedBytes),
 								           static_cast<unsigned long long>(resp.gpuVa),
 								           static_cast<unsigned long long>(pa0));
-							} else if (!firstImportLogged_) {
+							} else if (!firstImportLogged_ || req.sizeBytes >= (256ULL << 20U)) {
 								firstImportLogged_ = true;
-								NVACC_LOG("NvidiaGpu: first import cid=%u bo=%u bytes=%llu va=0x%llx\n",
-								          clientId_, resp.boHandle,
-								          static_cast<unsigned long long>(resp.mappedBytes),
-								          static_cast<unsigned long long>(resp.gpuVa));
+								NVACC_INFO("NvidiaGpu: import cid=%u bo=%u bytes=%llu va=0x%llx ro=%d big64k=%llu\n",
+								           clientId_, resp.boHandle,
+								           static_cast<unsigned long long>(resp.mappedBytes),
+								           static_cast<unsigned long long>(resp.gpuVa),
+								           readOnlyFallback ? 1 : 0,
+								           static_cast<unsigned long long>(core->gmmu().mappedBigPages64K()));
 							}
 						}
 					}
 					owner_->unlock();
-					IOFree(pages, pageCount * sizeof(uint64_t));
 					if (resp.status != NNV_OK) {
 						releaseUserImport(ic, cpuVirt, req.sizeBytes);
 					}

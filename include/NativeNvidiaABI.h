@@ -19,6 +19,7 @@ extern "C" {
 #define NATIVE_NV_MIG_MAX_BYTES         4080U
 #define NATIVE_NV_MAX_GPFIFO_BATCH      128U
 #define NATIVE_NV_MAX_MAP_PAGES         256U
+#define NATIVE_NV_MAX_BO_BYTES          (48ULL << 30U)
 #define NATIVE_NV_FENCE_SLOTS           64U
 #define NATIVE_NV_OPEN_TYPE_METAL       0x4E56U
 #define NATIVE_NV_BO_MEM_TYPE_FLAG      0x80000000U

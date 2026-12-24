@@ -103,6 +103,32 @@ void NvidiaGmmu::freeNode(TableNode *node) {
 	}
 }
 
+bool NvidiaGmmu::ensureVaFreeCap(size_t need) {
+	if (need <= vaFreeCap_) {
+		return true;
+	}
+	size_t nextCap = (vaFreeCap_ == 0U) ? 64U : vaFreeCap_;
+	while (nextCap < need) {
+		if (nextCap > (SIZE_MAX / 2U / sizeof(VaRange))) {
+			return false;
+		}
+		nextCap *= 2U;
+	}
+	auto *nextBuf = static_cast<VaRange *>(gmmuZeroAlloc(nextCap * sizeof(VaRange)));
+	if (!nextBuf) {
+		return false;
+	}
+	if (vaFree_ && vaFreeCount_ > 0U) {
+		memcpy(nextBuf, vaFree_, vaFreeCount_ * sizeof(VaRange));
+	}
+	if (vaFree_) {
+		gmmuFree(vaFree_, vaFreeCap_ * sizeof(VaRange));
+	}
+	vaFree_    = nextBuf;
+	vaFreeCap_ = nextCap;
+	return true;
+}
+
 bool NvidiaGmmu::init(const GmmuPageAllocator &alloc, bool ioCoherent, uint64_t vaStart, uint64_t vaEnd) {
 	destroy();
 	if (!alloc.allocPage4K || vaEnd <= vaStart || (vaStart & 0xFFFULL) != 0ULL || (vaEnd & 0xFFFULL) != 0ULL) {
@@ -115,14 +141,24 @@ bool NvidiaGmmu::init(const GmmuPageAllocator &alloc, bool ioCoherent, uint64_t 
 	ioCoherent_ = ioCoherent;
 	vaStart_    = vaStart;
 	vaEnd_      = vaEnd;
-	vaCursor_   = vaStart;
+
+	if (!ensureVaFreeCap(64U)) {
+		return false;
+	}
+	vaFree_[0]   = {vaStart, vaEnd};
+	vaFreeCount_ = 1U;
 
 	root_ = allocNode(4U);
 	if (!root_) {
+		gmmuFree(vaFree_, vaFreeCap_ * sizeof(VaRange));
+		vaFree_      = nullptr;
+		vaFreeCount_ = 0U;
+		vaFreeCap_   = 0U;
 		return false;
 	}
-	rootPhys_    = root_->phys;
-	initialized_ = true;
+	rootPhys_          = root_->phys;
+	mappedBigPages64K_ = 0ULL;
+	initialized_       = true;
 	return true;
 }
 
@@ -131,9 +167,16 @@ void NvidiaGmmu::destroy() {
 		freeNode(root_);
 		root_ = nullptr;
 	}
-	rootPhys_    = 0ULL;
-	initialized_ = false;
-	tableCount_  = 0U;
+	if (vaFree_) {
+		gmmuFree(vaFree_, vaFreeCap_ * sizeof(VaRange));
+		vaFree_ = nullptr;
+	}
+	vaFreeCount_       = 0U;
+	vaFreeCap_         = 0U;
+	rootPhys_          = 0ULL;
+	initialized_       = false;
+	tableCount_        = 0U;
+	mappedBigPages64K_ = 0ULL;
 }
 
 NvidiaGmmu::TableNode *NvidiaGmmu::ensureNextDir(TableNode *parent, uint32_t idx, uint32_t childCount) {
@@ -221,8 +264,15 @@ int NvidiaGmmu::mapSingleLeaf(uint64_t gpuVa, uint64_t physAddr, bool big64k, co
 	uint32_t w1 = static_cast<uint32_t>(shifted >> 24U) | (static_cast<uint32_t>(attrs.kind) << 24U);
 
 	uint32_t *pte = static_cast<uint32_t *>(pteTbl->cpu) + (pteIdx * 2U);
+	const bool wasValid = (pte[0] & GMMU_PTE_VALID_TRUE) != 0U;
 	pte[0] = w0;
 	pte[1] = w1;
+	if (!wasValid) {
+		++pteTbl->livePtes;
+		if (big64k) {
+			++mappedBigPages64K_;
+		}
+	}
 	if (barrier) {
 		nvCleanInvalidateRange(pte, 8U);
 	} else if ((pteIdx & 7U) == 7U) {
@@ -329,6 +379,116 @@ int NvidiaGmmu::mapPages(
 	return NNV_OK;
 }
 
+int NvidiaGmmu::mapPagesBig64K(
+	uint64_t gpuVa,
+	const uint64_t *physPages64K,
+	size_t pageCount64K,
+	const GmmuMapAttrs &attrs) {
+	if (!initialized_ || !physPages64K || pageCount64K == 0U || (gpuVa & 0xFFFFULL) != 0ULL) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	if (pageCount64K > (UINT64_MAX / NNV_PAGE_SIZE_64K)) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	uint64_t lengthBytes = static_cast<uint64_t>(pageCount64K) * NNV_PAGE_SIZE_64K;
+	if (gpuVa < vaStart_ || gpuVa >= vaEnd_ || lengthBytes > (vaEnd_ - gpuVa)) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	for (size_t i = 0U; i < pageCount64K; ++i) {
+		uint64_t pa = physPages64K[i];
+		if (pa == 0ULL || (pa & 0xFFFFULL) != 0ULL) {
+			if (i > 0U) {
+				(void)unmapRange(gpuVa, static_cast<uint64_t>(i) * NNV_PAGE_SIZE_64K);
+			}
+			return NNV_ERR_INVALID_ARG;
+		}
+		const bool isLast = (i + 1U == pageCount64K);
+		int rc = mapSingleLeaf(gpuVa + static_cast<uint64_t>(i) * NNV_PAGE_SIZE_64K, pa, true, attrs, isLast);
+		if (rc != NNV_OK) {
+			nvCacheBarrier();
+			if (i > 0U) {
+				(void)unmapRange(gpuVa, static_cast<uint64_t>(i) * NNV_PAGE_SIZE_64K);
+			}
+			return rc;
+		}
+	}
+	return NNV_OK;
+}
+
+int NvidiaGmmu::mapPagesAuto(
+	uint64_t gpuVa,
+	const uint64_t *physPages4K,
+	size_t pageCount4K,
+	const GmmuMapAttrs &attrs) {
+	if (!initialized_ || !physPages4K || pageCount4K == 0U || (gpuVa & 0xFFFULL) != 0ULL) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	if (pageCount4K > (UINT64_MAX / NNV_PAGE_SIZE_4K)) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	uint64_t lengthBytes = static_cast<uint64_t>(pageCount4K) * NNV_PAGE_SIZE_4K;
+	if (gpuVa < vaStart_ || gpuVa >= vaEnd_ || lengthBytes > (vaEnd_ - gpuVa)) {
+		return NNV_ERR_INVALID_ARG;
+	}
+
+	constexpr size_t kPagesPer2M  = NNV_PAGE_SIZE_2M / NNV_PAGE_SIZE_4K;  // 512
+	constexpr size_t kPagesPer64K = NNV_PAGE_SIZE_64K / NNV_PAGE_SIZE_4K; // 16
+	constexpr size_t kBigPer2M    = NNV_PAGE_SIZE_2M / NNV_PAGE_SIZE_64K; // 32
+
+	size_t mapped = 0U;
+	while (mapped < pageCount4K) {
+		uint64_t va = gpuVa + static_cast<uint64_t>(mapped) * NNV_PAGE_SIZE_4K;
+		size_t rem = pageCount4K - mapped;
+		if ((va & (NNV_PAGE_SIZE_2M - 1ULL)) == 0ULL && rem >= kPagesPer2M) {
+			uint64_t bigAddrs[kBigPer2M];
+			bool allBigContig = true;
+			for (size_t g = 0U; g < kBigPer2M && allBigContig; ++g) {
+				size_t base = mapped + g * kPagesPer64K;
+				uint64_t pa0 = physPages4K[base];
+				if (pa0 == 0ULL || (pa0 & 0xFFFFULL) != 0ULL) {
+					allBigContig = false;
+					break;
+				}
+				for (size_t k = 1U; k < kPagesPer64K; ++k) {
+					if (physPages4K[base + k] != pa0 + static_cast<uint64_t>(k) * NNV_PAGE_SIZE_4K) {
+						allBigContig = false;
+						break;
+					}
+				}
+				bigAddrs[g] = pa0;
+			}
+			int rc = NNV_ERR_BUSY;
+			if (allBigContig) {
+				rc = mapPagesBig64K(va, bigAddrs, kBigPer2M, attrs);
+			}
+			if (rc == NNV_ERR_BUSY) {
+				rc = mapPages(va, physPages4K + mapped, kPagesPer2M, attrs);
+			}
+			if (rc != NNV_OK) {
+				if (mapped > 0U) {
+					(void)unmapRange(gpuVa, static_cast<uint64_t>(mapped) * NNV_PAGE_SIZE_4K);
+				}
+				return rc;
+			}
+			mapped += kPagesPer2M;
+			continue;
+		}
+		// Map up to the next 2 MiB boundary (or the remaining tail) with 4 KiB pages.
+		uint64_t next2M = alignUp(va + NNV_PAGE_SIZE_4K, NNV_PAGE_SIZE_2M);
+		size_t toBoundary = static_cast<size_t>((next2M - va) / NNV_PAGE_SIZE_4K);
+		size_t batch = (rem < toBoundary) ? rem : toBoundary;
+		int rc = mapPages(va, physPages4K + mapped, batch, attrs);
+		if (rc != NNV_OK) {
+			if (mapped > 0U) {
+				(void)unmapRange(gpuVa, static_cast<uint64_t>(mapped) * NNV_PAGE_SIZE_4K);
+			}
+			return rc;
+		}
+		mapped += batch;
+	}
+	return NNV_OK;
+}
+
 int NvidiaGmmu::unmapRange(uint64_t gpuVa, uint64_t lengthBytes) {
 	if (!initialized_ || lengthBytes == 0ULL || (gpuVa & 0xFFFULL) != 0ULL || (lengthBytes & 0xFFFULL) != 0ULL) {
 		return NNV_ERR_INVALID_ARG;
@@ -341,25 +501,42 @@ int NvidiaGmmu::unmapRange(uint64_t gpuVa, uint64_t lengthBytes) {
 	while (off < lengthBytes) {
 		uint64_t va = gpuVa + off;
 		TableNode *pde2 = root_->children[idxPde3(va)];
-		TableNode *pde1 = pde2 ? pde2->children[idxPde2(va)] : nullptr;
-		TableNode *pde0 = pde1 ? pde1->children[idxPde1(va)] : nullptr;
+		if (!pde2) {
+			uint64_t next = ((va >> 47U) + 1ULL) << 47U;
+			off = (next > gpuVa && (next - gpuVa) < lengthBytes) ? (next - gpuVa) : lengthBytes;
+			continue;
+		}
+		TableNode *pde1 = pde2->children[idxPde2(va)];
+		if (!pde1) {
+			uint64_t next = ((va >> 38U) + 1ULL) << 38U;
+			off = (next > gpuVa && (next - gpuVa) < lengthBytes) ? (next - gpuVa) : lengthBytes;
+			continue;
+		}
+		TableNode *pde0 = pde1->children[idxPde1(va)];
 		if (!pde0) {
-			off += NNV_PAGE_SIZE_4K;
+			uint64_t next = ((va >> 29U) + 1ULL) << 29U;
+			off = (next > gpuVa && (next - gpuVa) < lengthBytes) ? (next - gpuVa) : lengthBytes;
 			continue;
 		}
 		uint32_t i0 = idxPde0(va);
 		TableNode *pteTbl = pde0->children[i0];
 		if (!pteTbl) {
-			off += NNV_PAGE_SIZE_4K;
+			uint64_t next = ((va >> 21U) + 1ULL) << 21U;
+			off = (next > gpuVa && (next - gpuVa) < lengthBytes) ? (next - gpuVa) : lengthBytes;
 			continue;
 		}
 		uint32_t *dw = static_cast<uint32_t *>(pde0->cpu) + (i0 * 4U);
 		bool isBig = (dw[0] & (GMMU_PDE_APERTURE_VIDMEM | GMMU_PDE_APERTURE_SYSMEM_COH | GMMU_PDE_APERTURE_SYSMEM_NCOH)) != 0U;
 		if (isBig) {
 			if ((va & 0xFFFFULL) != 0ULL || (lengthBytes - off) < NNV_PAGE_SIZE_64K) {
+				nvCacheBarrier();
 				return NNV_ERR_INVALID_ARG;
 			}
 			uint32_t *pte = static_cast<uint32_t *>(pteTbl->cpu) + (idxPteBig(va) * 2U);
+			if ((pte[0] & GMMU_PTE_VALID_TRUE) != 0U) {
+				if (pteTbl->livePtes > 0U) --pteTbl->livePtes;
+				if (mappedBigPages64K_ > 0ULL) --mappedBigPages64K_;
+			}
 			pte[0] = 0U;
 			pte[1] = 0U;
 			nvCleanInvalidateRangeNoBarrier(pte, 8U);
@@ -368,13 +545,26 @@ int NvidiaGmmu::unmapRange(uint64_t gpuVa, uint64_t lengthBytes) {
 		} else {
 			const uint32_t sidx = idxPteSmall(va);
 			uint32_t *pte = static_cast<uint32_t *>(pteTbl->cpu) + (sidx * 2U);
+			if ((pte[0] & GMMU_PTE_VALID_TRUE) != 0U && pteTbl->livePtes > 0U) {
+				--pteTbl->livePtes;
+			}
 			pte[0] = 0U;
 			pte[1] = 0U;
-			if ((sidx & 7U) == 7U || (off + NNV_PAGE_SIZE_4K) >= lengthBytes) {
+			if ((sidx & 7U) == 7U || (off + NNV_PAGE_SIZE_4K) >= lengthBytes || pteTbl->livePtes == 0U) {
 				nvCleanInvalidateRangeNoBarrier(pte, 8U);
 			}
 			tlbDirty_ = true;
 			off += NNV_PAGE_SIZE_4K;
+		}
+		// Reclaim empty leaf PTE table and clear PDE0 slot so VA ranges can switch 4K <-> 64K cleanly.
+		if (pteTbl->livePtes == 0U) {
+			dw[0] = 0U;
+			dw[1] = 0U;
+			dw[2] = 0U;
+			dw[3] = 0U;
+			nvCleanInvalidateRangeNoBarrier(dw, 16U);
+			pde0->children[i0] = nullptr;
+			freeNode(pteTbl);
 		}
 	}
 	nvCacheBarrier();
@@ -389,14 +579,85 @@ bool NvidiaGmmu::allocVa(uint64_t lengthBytes, uint64_t alignBytes, uint64_t *va
 	if ((align & (align - 1ULL)) != 0ULL) {
 		return false;
 	}
-	uint64_t alignedLen = alignUp(lengthBytes, NNV_PAGE_SIZE_4K);
-	uint64_t cand = alignUp(vaCursor_, align);
-	if (cand < vaStart_ || cand >= vaEnd_ || alignedLen > (vaEnd_ - cand)) {
+	if (lengthBytes > (vaEnd_ - vaStart_)) {
 		return false;
 	}
-	vaCursor_ = cand + alignedLen;
-	*vaOut = cand;
-	return true;
+	uint64_t alignedLen = alignUp(lengthBytes, NNV_PAGE_SIZE_4K);
+	if (alignedLen < lengthBytes) {
+		return false;
+	}
+	for (size_t i = 0U; i < vaFreeCount_; ++i) {
+		const uint64_t rStart = vaFree_[i].start;
+		const uint64_t rEnd   = vaFree_[i].end;
+		const uint64_t cand   = alignUp(rStart, align);
+		if (cand < rStart || cand > rEnd || alignedLen > (rEnd - cand)) {
+			continue;
+		}
+		const uint64_t allocEnd = cand + alignedLen;
+		const bool hasLeft  = (cand > rStart);
+		const bool hasRight = (allocEnd < rEnd);
+		if (hasLeft && hasRight) {
+			if (!ensureVaFreeCap(vaFreeCount_ + 1U)) {
+				return false;
+			}
+			memmove(vaFree_ + i + 2U, vaFree_ + i + 1U, (vaFreeCount_ - i - 1U) * sizeof(VaRange));
+			vaFree_[i]      = {rStart, cand};
+			vaFree_[i + 1U] = {allocEnd, rEnd};
+			++vaFreeCount_;
+		} else if (hasLeft) {
+			vaFree_[i].end = cand;
+		} else if (hasRight) {
+			vaFree_[i].start = allocEnd;
+		} else {
+			memmove(vaFree_ + i, vaFree_ + i + 1U, (vaFreeCount_ - i - 1U) * sizeof(VaRange));
+			--vaFreeCount_;
+		}
+		*vaOut = cand;
+		return true;
+	}
+	return false;
+}
+
+void NvidiaGmmu::freeVa(uint64_t gpuVa, uint64_t lengthBytes) {
+	if (!initialized_ || lengthBytes == 0ULL || gpuVa < vaStart_ || gpuVa >= vaEnd_) {
+		return;
+	}
+	uint64_t alignedLen = alignUp(lengthBytes, NNV_PAGE_SIZE_4K);
+	if (alignedLen < lengthBytes) {
+		return;
+	}
+	uint64_t end = (alignedLen > (vaEnd_ - gpuVa)) ? vaEnd_ : (gpuVa + alignedLen);
+	uint64_t start = gpuVa & ~0xFFFULL;
+	if (start < vaStart_) start = vaStart_;
+	if (end <= start) return;
+
+	// Find sorted insertion index.
+	size_t pos = 0U;
+	while (pos < vaFreeCount_ && vaFree_[pos].start < start) {
+		++pos;
+	}
+	// Merge with predecessor if overlapping or adjacent.
+	if (pos > 0U && vaFree_[pos - 1U].end >= start) {
+		--pos;
+		if (end > vaFree_[pos].end) {
+			vaFree_[pos].end = end;
+		}
+	} else {
+		if (!ensureVaFreeCap(vaFreeCount_ + 1U)) {
+			return;
+		}
+		memmove(vaFree_ + pos + 1U, vaFree_ + pos, (vaFreeCount_ - pos) * sizeof(VaRange));
+		vaFree_[pos] = {start, end};
+		++vaFreeCount_;
+	}
+	// Coalesce any subsequent overlapping or adjacent ranges.
+	while (pos + 1U < vaFreeCount_ && vaFree_[pos].end >= vaFree_[pos + 1U].start) {
+		if (vaFree_[pos + 1U].end > vaFree_[pos].end) {
+			vaFree_[pos].end = vaFree_[pos + 1U].end;
+		}
+		memmove(vaFree_ + pos + 1U, vaFree_ + pos + 2U, (vaFreeCount_ - pos - 2U) * sizeof(VaRange));
+		--vaFreeCount_;
+	}
 }
 
 bool NvidiaGmmu::translate(

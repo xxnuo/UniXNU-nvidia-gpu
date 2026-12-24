@@ -42,6 +42,7 @@ struct NvidiaBoRecord {
 
 struct NvidiaMappingRecord {
 	bool inUse = false;
+	bool vaAutoAllocated = false;
 	uint32_t boHandle = 0U;
 	uint64_t gpuVa = 0ULL;
 	uint64_t lengthBytes = 0ULL;
@@ -50,6 +51,9 @@ struct NvidiaMappingRecord {
 
 class NvidiaMemoryManager {
 public:
+	using ExternalPageFetchFn = bool (*)(void *fetchCtx, uint64_t offsetBytes, uint64_t lengthBytes,
+	                                     uint64_t *outPages4K, size_t maxPages);
+
 	NvidiaMemoryManager() = default;
 	~NvidiaMemoryManager();
 
@@ -63,6 +67,11 @@ public:
 	                        uint32_t memFlags, uint32_t ownerClientId,
 	                        void *importCtx, void (*releaseCb)(void *importCtx, void *cpuVirt, uint64_t sizeBytes),
 	                        uint32_t *handleOut, uint64_t *gpuVaOut, uint64_t *mappedBytesOut);
+	int importExternalPagesStream(uint64_t sizeBytes, ExternalPageFetchFn fetchFn, void *fetchCtx,
+	                              void *cpuVirt, uint32_t memFlags, uint32_t pageSizeHint,
+	                              uint32_t ownerClientId,
+	                              void *importCtx, void (*releaseCb)(void *importCtx, void *cpuVirt, uint64_t sizeBytes),
+	                              uint32_t *handleOut, uint64_t *gpuVaOut, uint64_t *mappedBytesOut);
 	int freeBo(uint32_t boHandle, uint32_t ownerClientId = 0U, bool enforceOwner = false);
 	int mapBo(uint32_t boHandle, uint32_t pageSizeBytes, uint64_t requestedVa,
 	          uint64_t offsetBytes, uint64_t lengthBytes, uint32_t mapFlags,
@@ -87,6 +96,8 @@ public:
 	bool cpuCmoElided() const { return cpuCmoElided_; }
 
 private:
+	static constexpr size_t kMapChunkPages = 512U; // 2 MiB chunk (exact GA10B PDE0 slot)
+
 	int mapTrailingGuardPages(uint64_t endVa, uint64_t guardBytes);
 
 	NvidiaBoBackingOps ops_{};
@@ -94,6 +105,7 @@ private:
 	uint32_t nextHandle_ = 1U;
 	NvidiaBoRecord bos_[NNV_MAX_BOS]{};
 	NvidiaMappingRecord maps_[NNV_MAX_MAPPINGS]{};
+	uint64_t chunkPages_[kMapChunkPages]{};
 	NativeNvidiaFencePage *fencePage_ = nullptr;
 	uint64_t fencePagePhys_ = 0ULL;
 	void *fencePageBackingObj_ = nullptr;
