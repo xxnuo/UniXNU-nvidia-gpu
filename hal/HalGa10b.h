@@ -100,6 +100,17 @@ constexpr uint32_t GA10B_PPWR_PMU_QUEUE_TAIL(uint32_t i) { return 0x0010a820U + 
 constexpr uint32_t GA10B_PPWR_PMU_BAR0_FECS_ERROR   = 0x0010a988U;
 constexpr uint32_t GA10B_PPWR_PMU_BAR0_HOST_ERROR   = 0x0010a990U;
 constexpr uint32_t GA10B_PPWR_FALCON2_BASE          = 0x0010b000U;
+constexpr uint32_t GA10B_PPWR_PMU_IDLE_MASK(uint32_t i)  { return 0x0010be40U + i * 4U; }
+constexpr uint32_t GA10B_PPWR_PMU_IDLE_COUNT(uint32_t i) { return 0x0010bf80U + i * 4U; }
+constexpr uint32_t GA10B_PPWR_PMU_IDLE_CTRL(uint32_t i)  { return 0x0010bfc0U + i * 4U; }
+constexpr uint32_t GA10B_PPWR_PMU_IDLE_MASK_GR           = 0x00000001U;
+constexpr uint32_t GA10B_PPWR_PMU_IDLE_MASK_CE2          = 0x00200000U;
+constexpr uint32_t GA10B_PPWR_PMU_IDLE_COUNT_VALUE_MASK  = 0x7FFFFFFFU;
+constexpr uint32_t GA10B_PPWR_PMU_IDLE_COUNT_RESET       = (1U << 31U);
+constexpr uint32_t GA10B_PPWR_PMU_IDLE_CTRL_VALUE_MASK   = 0x00000003U;
+constexpr uint32_t GA10B_PPWR_PMU_IDLE_CTRL_VALUE_BUSY   = 0x00000002U;
+constexpr uint32_t GA10B_PPWR_PMU_IDLE_CTRL_VALUE_ALWAYS = 0x00000003U;
+constexpr uint32_t GA10B_PPWR_PMU_IDLE_CTRL_FILTER_MASK  = 0x00000004U;
 constexpr uint32_t GA10B_PGSP_FALCON_BASE           = 0x00110000U;
 constexpr uint32_t GA10B_PGSP_FALCON_ENGINE         = 0x001103c0U;
 constexpr uint32_t GA10B_PGSP_FBIF_TRANSCFG(uint32_t i) { return 0x00110600U + i * 4U; }
@@ -909,6 +920,15 @@ public:
 	// Program GA10B PMU/GR SLCG & BLCG `.prod` registers (`ga10b_gating_reglist.c`).
 	int loadPmuClockGatingProd(const NvidiaMmioOps &mmio) const;
 	int loadGrClockGatingProd(const NvidiaMmioOps &mmio) const;
+
+	// Program and sample GA10B PMU hardware busy/total cycle counters (counters 1/2/3,
+	// matching `pmu_ga10b.c:ga10b_pmu_init_perfmon_counter`).
+	void initIdleCounters(const NvidiaMmioOps &mmio) const;
+	bool sampleIdleCounters(
+		const NvidiaMmioOps &mmio,
+		uint32_t *devBusyOut,
+		uint32_t *grBusyOut,
+		uint32_t *totalOut) const;
 
 	// Populate NVRISCV LS-PMU boot parameters and super-surface header VA.
 	static void buildPmuBootParams(

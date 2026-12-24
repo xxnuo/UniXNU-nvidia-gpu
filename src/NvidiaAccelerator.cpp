@@ -232,6 +232,31 @@ bool NvidiaAcceleratorCore::isGrHwBusy() const {
 	return (st & 0x1U) != 0U;
 }
 
+void NvidiaAcceleratorCore::initHwIdleCounters() const {
+	if (attached_ && hal_ && hal_->caps().chipId == NATIVE_NV_CHIP_GA10B && mmio_.read32 && mmio_.write32) {
+		static_cast<HalGa10b *>(hal_)->initIdleCounters(mmio_);
+	}
+}
+
+bool NvidiaAcceleratorCore::sampleHwUtilization(uint32_t *devicePctOut, uint32_t *rendererPctOut) const {
+	if (!attached_ || !hal_ || hal_->caps().chipId != NATIVE_NV_CHIP_GA10B ||
+	    !devicePctOut || !rendererPctOut) {
+		return false;
+	}
+	uint32_t devBusy = 0U, grBusy = 0U, total = 0U;
+	if (!static_cast<HalGa10b *>(hal_)->sampleIdleCounters(mmio_, &devBusy, &grBusy, &total)) {
+		return false;
+	}
+	uint64_t devPct = (static_cast<uint64_t>(devBusy) * 100ULL + (total / 2U)) / total;
+	uint64_t grPct  = (static_cast<uint64_t>(grBusy) * 100ULL + (total / 2U)) / total;
+	if (devPct > 100ULL) devPct = 100ULL;
+	if (grPct > 100ULL)  grPct = 100ULL;
+	if (grPct > devPct)  devPct = grPct;
+	*devicePctOut   = static_cast<uint32_t>(devPct);
+	*rendererPctOut = static_cast<uint32_t>(grPct);
+	return true;
+}
+
 void NvidiaAcceleratorCore::detach() {
 	if (!attached_) {
 		destroyPtSlabPool();
@@ -417,6 +442,7 @@ void AGXAccelerator::attachExternalCore(unixnu::nv::NvidiaAcceleratorCore *core)
 		const bool elide = core->gmmu().isIoCoherent() && !forceCmo;
 		lock();
 		core->memory().setCpuCmoElided(elide);
+		core->initHwIdleCounters();
 		unlock();
 		NVACC_INFO("NvidiaGpu: io-coherent=%d cpu-cmo=%s\n",
 		           core->gmmu().isIoCoherent() ? 1 : 0, elide ? "elided" : "on");
@@ -536,8 +562,34 @@ bool AGXAccelerator::start(IOService *provider) {
 	return true;
 }
 
-void AGXAccelerator::recordGpuSubmitLocked(bool isGr) {
+void AGXAccelerator::recordGpuSubmitLocked(unixnu::nv::NvidiaAcceleratorCore *core, bool isGr) {
 	const uint64_t nowNs = nvaccMonotonicNs();
+	const bool grHwBusy = (core && core->isAttached() && core->isGrHwBusy());
+	constexpr uint64_t kUnwaitedTailCapNs = 300000ULL; // 300 us cap for userspace-polled submits
+
+	// Close any previous un-waited submit interval whose GPU work already finished
+	// in userspace without entering NNV_SEL_WAIT_SEM; otherwise periodic 60 Hz submits
+	// would keep perf*ActiveStartNs_ open across the entire idle gap and report ~99%.
+	if (perfWaiters_ == 0U && !grHwBusy) {
+		if (perfDeviceActiveStartNs_ != 0ULL && nowNs > perfLastSubmitNs_ &&
+		    (nowNs - perfLastSubmitNs_) > kUnwaitedTailCapNs) {
+			uint64_t endNs = perfLastSubmitNs_ + kUnwaitedTailCapNs;
+			if (endNs > nowNs) endNs = nowNs;
+			if (endNs > perfDeviceActiveStartNs_) {
+				perfDeviceBusyNs_ += (endNs - perfDeviceActiveStartNs_);
+			}
+			perfDeviceActiveStartNs_ = nowNs;
+		}
+		if (isGr && perfGrActiveStartNs_ != 0ULL && nowNs > perfLastGrSubmitNs_ &&
+		    (nowNs - perfLastGrSubmitNs_) > kUnwaitedTailCapNs) {
+			uint64_t endNs = perfLastGrSubmitNs_ + kUnwaitedTailCapNs;
+			if (endNs > nowNs) endNs = nowNs;
+			if (endNs > perfGrActiveStartNs_) {
+				perfGrBusyNs_ += (endNs - perfGrActiveStartNs_);
+			}
+			perfGrActiveStartNs_ = nowNs;
+		}
+	}
 	perfLastSubmitNs_ = nowNs;
 	if (perfDeviceActiveStartNs_ == 0ULL) {
 		perfDeviceActiveStartNs_ = nowNs;
@@ -611,7 +663,7 @@ void AGXAccelerator::updatePerformanceStatistics() const {
 	}
 	const uint64_t nowNs = nvaccMonotonicNs();
 	constexpr uint64_t kMinUpdateIntervalNs = 100000000ULL; // 100 ms throttle
-	constexpr uint64_t kUnwaitedTailCapNs   = 1000000ULL;   // 1 ms max tail for un-waited submits
+	constexpr uint64_t kUnwaitedTailCapNs   = 300000ULL;    // 300 us max tail for un-waited submits
 
 	lock();
 	if (perfLastUpdateNs_ != 0ULL && nowNs >= perfLastUpdateNs_ &&
@@ -623,6 +675,9 @@ void AGXAccelerator::updatePerformanceStatistics() const {
 	unixnu::nv::NvidiaAcceleratorCore *core = externalCore_;
 	const bool coreReady = (core && core->isAttached());
 	const bool grHwBusy = coreReady && core->isGrHwBusy();
+	uint32_t hwDeviceUtil = 0U;
+	uint32_t hwRendererUtil = 0U;
+	const bool haveHwUtil = coreReady && core->sampleHwUtilization(&hwDeviceUtil, &hwRendererUtil);
 
 	if (perfDeviceActiveStartNs_ != 0ULL && nowNs > perfDeviceActiveStartNs_) {
 		if (perfWaiters_ > 0U || grHwBusy) {
@@ -658,7 +713,10 @@ void AGXAccelerator::updatePerformanceStatistics() const {
 
 	uint32_t deviceUtil = 0U;
 	uint32_t rendererUtil = 0U;
-	if (perfPrevWindowNs_ != 0ULL && nowNs > perfPrevWindowNs_) {
+	if (haveHwUtil) {
+		deviceUtil   = hwDeviceUtil;
+		rendererUtil = hwRendererUtil;
+	} else if (perfPrevWindowNs_ != 0ULL && nowNs > perfPrevWindowNs_) {
 		const uint64_t dtNs = nowNs - perfPrevWindowNs_;
 		const uint64_t devDelta = (perfDeviceBusyNs_ >= perfPrevDeviceBusyNs_)
 			? (perfDeviceBusyNs_ - perfPrevDeviceBusyNs_) : 0ULL;
@@ -1197,7 +1255,7 @@ IOReturn AGXDeviceUserClient::externalMethod(
 		const unixnu::nv::NvidiaHal *hal = core->hal();
 		const bool isGr = (ch && hal) &&
 			(ch->engineClass == hal->caps().class3d || ch->engineClass == hal->caps().classCompute);
-		owner_->recordGpuSubmitLocked(isGr);
+		owner_->recordGpuSubmitLocked(core, isGr);
 	}
 	bool logCh = (selector == NNV_SEL_CREATE_CHANNEL && rc == NNV_OK && !firstChannelLogged_);
 	bool logSub = (selector == NNV_SEL_SUBMIT_GPFIFO && rc == NNV_OK && !firstSubmitLogged_);

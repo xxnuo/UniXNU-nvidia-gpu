@@ -2119,6 +2119,70 @@ int HalGa10b::loadPmuClockGatingProd(const NvidiaMmioOps &mmio) const {
 	return NNV_OK;
 }
 
+void HalGa10b::initIdleCounters(const NvidiaMmioOps &mmio) const {
+	if (!mmio.read32 || !mmio.write32) {
+		return;
+	}
+	const uint32_t clearMask = GA10B_PPWR_PMU_IDLE_CTRL_VALUE_MASK | GA10B_PPWR_PMU_IDLE_CTRL_FILTER_MASK;
+
+	// Counter 1: GR | CE2 busy cycles (Device Utilization %)
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_MASK(1U),
+	             GA10B_PPWR_PMU_IDLE_MASK_GR | GA10B_PPWR_PMU_IDLE_MASK_CE2);
+	uint32_t ctrl1 = mmio.read32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_CTRL(1U));
+	ctrl1 = (ctrl1 & ~clearMask) | GA10B_PPWR_PMU_IDLE_CTRL_VALUE_BUSY;
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_CTRL(1U), ctrl1);
+
+	// Counter 2: ALWAYS total cycles (denominator)
+	uint32_t ctrl2 = mmio.read32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_CTRL(2U));
+	ctrl2 = (ctrl2 & ~clearMask) | GA10B_PPWR_PMU_IDLE_CTRL_VALUE_ALWAYS;
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_CTRL(2U), ctrl2);
+
+	// Counter 3: GR-only busy cycles (Renderer / Tiler Utilization %)
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_MASK(3U), GA10B_PPWR_PMU_IDLE_MASK_GR);
+	uint32_t ctrl3 = mmio.read32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_CTRL(3U));
+	ctrl3 = (ctrl3 & ~clearMask) | GA10B_PPWR_PMU_IDLE_CTRL_VALUE_BUSY;
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_CTRL(3U), ctrl3);
+
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_COUNT(1U), GA10B_PPWR_PMU_IDLE_COUNT_RESET);
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_COUNT(2U), GA10B_PPWR_PMU_IDLE_COUNT_RESET);
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_COUNT(3U), GA10B_PPWR_PMU_IDLE_COUNT_RESET);
+}
+
+bool HalGa10b::sampleIdleCounters(
+	const NvidiaMmioOps &mmio,
+	uint32_t *devBusyOut,
+	uint32_t *grBusyOut,
+	uint32_t *totalOut) const {
+	if (!mmio.read32 || !mmio.write32 || !devBusyOut || !grBusyOut || !totalOut) {
+		return false;
+	}
+	const uint32_t rawDev   = mmio.read32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_COUNT(1U));
+	const uint32_t rawGr    = mmio.read32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_COUNT(3U));
+	const uint32_t rawTotal = mmio.read32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_COUNT(2U));
+
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_COUNT(1U), GA10B_PPWR_PMU_IDLE_COUNT_RESET);
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_COUNT(2U), GA10B_PPWR_PMU_IDLE_COUNT_RESET);
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_COUNT(3U), GA10B_PPWR_PMU_IDLE_COUNT_RESET);
+
+	auto isBad = [](uint32_t v) -> bool {
+		return v == 0xFFFFFFFFU || (v & 0xFFFF0000U) == 0xBADF0000U;
+	};
+	if (isBad(rawDev) || isBad(rawGr) || isBad(rawTotal)) {
+		return false;
+	}
+	const uint32_t dev   = rawDev & GA10B_PPWR_PMU_IDLE_COUNT_VALUE_MASK;
+	const uint32_t gr    = rawGr & GA10B_PPWR_PMU_IDLE_COUNT_VALUE_MASK;
+	const uint32_t total = rawTotal & GA10B_PPWR_PMU_IDLE_COUNT_VALUE_MASK;
+	// Reject 0 (clocked off / uninitialized) or saturated 31-bit windows (>~1.6-10 s without polling).
+	if (total == 0U || total >= 0x7F000000U) {
+		return false;
+	}
+	*devBusyOut = dev;
+	*grBusyOut  = gr;
+	*totalOut   = total;
+	return true;
+}
+
 int HalGa10b::loadGrClockGatingProd(const NvidiaMmioOps &mmio) const {
 	if (!mmio.write32) {
 		return NNV_ERR_INVALID_ARG;

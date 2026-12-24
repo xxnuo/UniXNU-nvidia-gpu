@@ -1586,6 +1586,40 @@ static void testGopScanoutNcohAndBoAccountingAndGrBusy() {
     mm.regs[GA10B_GR_STATUS] = 0xFFFFFFFFU;
     assert(!core->isGrHwBusy());
 
+    // 6. Verify GA10B hardware PMU idle counters init + sampling + saturation/error rejection.
+    core->initHwIdleCounters();
+    assert(mm.regs[GA10B_PPWR_PMU_IDLE_MASK(1U)] ==
+           (GA10B_PPWR_PMU_IDLE_MASK_GR | GA10B_PPWR_PMU_IDLE_MASK_CE2));
+    assert(mm.regs[GA10B_PPWR_PMU_IDLE_MASK(3U)] == GA10B_PPWR_PMU_IDLE_MASK_GR);
+    assert((mm.regs[GA10B_PPWR_PMU_IDLE_CTRL(1U)] & 0x7U) == GA10B_PPWR_PMU_IDLE_CTRL_VALUE_BUSY);
+    assert((mm.regs[GA10B_PPWR_PMU_IDLE_CTRL(2U)] & 0x7U) == GA10B_PPWR_PMU_IDLE_CTRL_VALUE_ALWAYS);
+    assert((mm.regs[GA10B_PPWR_PMU_IDLE_CTRL(3U)] & 0x7U) == GA10B_PPWR_PMU_IDLE_CTRL_VALUE_BUSY);
+
+    uint32_t devPct = 99U, grPct = 99U;
+    // 0 total cycles -> rejected (returns false)
+    mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(1U)] = 0U;
+    mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(2U)] = 0U;
+    mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(3U)] = 0U;
+    assert(!core->sampleHwUtilization(&devPct, &grPct));
+
+    // Normal sample: dev=12%, gr=7%
+    mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(1U)] = 120000U;
+    mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(2U)] = 1000000U;
+    mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(3U)] = 70000U;
+    assert(core->sampleHwUtilization(&devPct, &grPct));
+    assert(devPct == 12U && grPct == 7U);
+    assert(mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(1U)] == GA10B_PPWR_PMU_IDLE_COUNT_RESET);
+    assert(mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(2U)] == GA10B_PPWR_PMU_IDLE_COUNT_RESET);
+    assert(mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(3U)] == GA10B_PPWR_PMU_IDLE_COUNT_RESET);
+
+    // Saturated total window (>= 0x7F000000) or 0xBADF -> rejected
+    mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(1U)] = 1000U;
+    mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(2U)] = 0x7FFFFFFFU;
+    mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(3U)] = 1000U;
+    assert(!core->sampleHwUtilization(&devPct, &grPct));
+    mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(2U)] = 0xBADF0001U;
+    assert(!core->sampleHwUtilization(&devPct, &grPct));
+
     core->detach();
     delete core;
     assert(mctx.pages.empty());

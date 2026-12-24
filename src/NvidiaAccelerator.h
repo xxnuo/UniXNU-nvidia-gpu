@@ -32,6 +32,8 @@ public:
 	void invalidateTlbIfDirty();
 	void flushGpuL2(bool invalidate);
 	bool isGrHwBusy() const;
+	void initHwIdleCounters() const;
+	bool sampleHwUtilization(uint32_t *devicePctOut, uint32_t *rendererPctOut) const;
 	bool isAttached() const { return attached_; }
 	const char *lastFailStep() const { return lastFailStep_; }
 	int lastFailRc() const { return lastFailRc_; }
@@ -120,7 +122,7 @@ public:
 	void flushL2Coalesced(unixnu::nv::NvidiaAcceleratorCore *core, bool invalidate);
 	// PerformanceStatistics telemetry (Stats.app / Activity Monitor):
 	// record*Locked helpers require ioLock_ held; updatePerformanceStatistics must be called unlocked.
-	void recordGpuSubmitLocked(bool isGr);
+	void recordGpuSubmitLocked(unixnu::nv::NvidiaAcceleratorCore *core, bool isGr);
 	void recordWaitSemBeginLocked(unixnu::nv::NvidiaAcceleratorCore *core);
 	void recordWaitSemEndLocked(unixnu::nv::NvidiaAcceleratorCore *core, bool waitOk);
 	void updatePerformanceStatistics() const;
