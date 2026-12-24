@@ -1508,6 +1508,90 @@ static void testNonStallInterruptTreeAndWaitSemAbi() {
     std::printf("[PASS] test_nonstall_interrupt_tree_and_wait_sem_abi\n");
 }
 
+static void testGopScanoutNcohAndBoAccountingAndGrBusy() {
+    MockMem mctx;
+    MockMmio mm;
+    HalGa10b ga;
+    NvidiaMmioOps mmio{&mm, MockMmio::rd, MockMmio::wr, nullptr};
+    GmmuPageAllocator ptAlloc{&mctx, MockMem::allocPage, MockMem::freePage};
+    NvidiaBoBackingOps boOps{&mctx, MockMem::allocBo, MockMem::freeBo};
+
+    auto *core = new NvidiaAcceleratorCore();
+    assert(core->attach(&ga, mmio, ptAlloc, boOps));
+    auto &mem = core->memory();
+
+    assert(mem.allocatedBoBytes() == 0ULL);
+    assert(mem.inUseBoBytes() == 0ULL);
+
+    // 1. Allocate owned BOs for two clients.
+    uint32_t bo1 = 0U, bo2 = 0U;
+    uint64_t bytes1 = 0ULL, bytes2 = 0ULL;
+    assert(mem.allocBo(16384ULL, NNV_MEM_FLAG_COHERENT, 4096U, &bo1, &bytes1, nullptr, 10U) == NNV_OK);
+    assert(mem.allocBo(32768ULL, NNV_MEM_FLAG_COHERENT, 4096U, &bo2, &bytes2, nullptr, 20U) == NNV_OK);
+    assert(mem.allocatedBoBytes() == bytes1 + bytes2);
+    assert(mem.inUseBoBytes() == bytes1 + bytes2);
+
+    // 2. Import regular external pages -> COH PTE + COHERENT flag, counted in inUseBoBytes only.
+    uint64_t regPages[4] = {0x200000000ULL, 0x200001000ULL, 0x200002000ULL, 0x200003000ULL};
+    uint32_t regBo = 0U;
+    uint64_t regVa = 0ULL, regMapped = 0ULL;
+    assert(mem.importExternalPages(regPages, 4U, nullptr, NNV_MEM_FLAG_VOLATILE, 10U,
+                                   nullptr, nullptr, &regBo, &regVa, &regMapped) == NNV_OK);
+    const NvidiaBoRecord *regRec = mem.findBo(regBo);
+    assert(regRec && regRec->imported);
+    assert((regRec->memFlags & NNV_MEM_FLAG_COHERENT) != 0U);
+    uint64_t regPhys = 0ULL;
+    uint32_t regLeafSz = 0U;
+    bool regCoh = false;
+    assert(core->gmmu().translate(regVa, &regPhys, &regLeafSz, &regCoh));
+    assert(regPhys == regPages[0] && regCoh);
+    assert(mem.allocatedBoBytes() == bytes1 + bytes2);
+    assert(mem.inUseBoBytes() == bytes1 + bytes2 + regMapped);
+
+    // 3. Import GOP scanout pages -> NCOH PTE + COHERENT cleared on BO record.
+    uint64_t gopPages[16]{};
+    for (size_t i = 0; i < 16U; ++i) gopPages[i] = 0x1035e00000ULL + i * 4096ULL;
+    uint32_t gopBo = 0U;
+    uint64_t gopVa = 0ULL, gopMapped = 0ULL;
+    const uint32_t gopFlags = (NNV_MEM_FLAG_GOP_SCANOUT | NNV_MEM_FLAG_VOLATILE);
+    assert(mem.importExternalPages(gopPages, 16U, nullptr, gopFlags, 10U,
+                                   nullptr, nullptr, &gopBo, &gopVa, &gopMapped) == NNV_OK);
+    const NvidiaBoRecord *gopRec = mem.findBo(gopBo);
+    assert(gopRec && gopRec->imported);
+    assert((gopRec->memFlags & NNV_MEM_FLAG_COHERENT) == 0U);
+    assert((gopRec->memFlags & NNV_MEM_FLAG_GOP_SCANOUT) != 0U);
+    uint64_t gopPhys = 0ULL;
+    uint32_t gopLeafSz = 0U;
+    bool gopCoh = true;
+    assert(core->gmmu().translate(gopVa, &gopPhys, &gopLeafSz, &gopCoh));
+    assert(gopPhys == gopPages[0] && !gopCoh);
+    assert(mem.allocatedBoBytes() == bytes1 + bytes2);
+    assert(mem.inUseBoBytes() == bytes1 + bytes2 + regMapped + gopMapped);
+
+    // 4. Verify freeAllForClient and freeBo accounting.
+    mem.freeAllForClient(10U);
+    assert(mem.allocatedBoBytes() == bytes2);
+    assert(mem.inUseBoBytes() == bytes2);
+    assert(mem.freeBo(bo2, 20U, true) == NNV_OK);
+    assert(mem.allocatedBoBytes() == 0ULL);
+    assert(mem.inUseBoBytes() == 0ULL);
+
+    // 5. Verify NvidiaAcceleratorCore::isGrHwBusy() on GA10B_GR_STATUS.
+    mm.regs[GA10B_GR_STATUS] = 0U;
+    assert(!core->isGrHwBusy());
+    mm.regs[GA10B_GR_STATUS] = 0x1U;
+    assert(core->isGrHwBusy());
+    mm.regs[GA10B_GR_STATUS] = 0xBADF1234U;
+    assert(!core->isGrHwBusy());
+    mm.regs[GA10B_GR_STATUS] = 0xFFFFFFFFU;
+    assert(!core->isGrHwBusy());
+
+    core->detach();
+    delete core;
+    assert(mctx.pages.empty());
+    std::printf("[PASS] test_gop_scanout_ncoh_bo_accounting_and_gr_busy\n");
+}
+
 int main() {
     testGmmu5Level();
     testHalGa10bAndGspRm();
@@ -1517,6 +1601,7 @@ int main() {
     testLsPmuNextCoreAndPtcb();
     testPhaseDImportSyncCleanupAndScale();
     testNonStallInterruptTreeAndWaitSemAbi();
+    testGopScanoutNcohAndBoAccountingAndGrBusy();
     std::printf("ALL UNIXNU-NVIDIA-GPU HOST TESTS PASSED\n");
     return 0;
 }

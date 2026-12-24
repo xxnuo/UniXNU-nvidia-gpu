@@ -110,6 +110,8 @@ void NvidiaMemoryManager::shutdown() {
 			b = NvidiaBoRecord{};
 		}
 	}
+	allocatedBoBytes_ = 0ULL;
+	importedBoBytes_  = 0ULL;
 	if (fencePage_) {
 		ops_.freeBo(ops_.ctx, fencePagePhys_, fencePage_, sizeof(NativeNvidiaFencePage));
 		fencePage_           = nullptr;
@@ -186,6 +188,7 @@ int NvidiaMemoryManager::allocBo(
 	slot->sizeBytes     = allocSize;
 	slot->importCtx     = nullptr;
 	slot->importRelease = nullptr;
+	allocatedBoBytes_  += allocSize;
 
 	*handleOut = slot->handle;
 	if (allocBytesOut) *allocBytesOut = allocSize;
@@ -249,7 +252,7 @@ int NvidiaMemoryManager::importExternalPagesStream(
 	}
 
 	GmmuMapAttrs attrs{};
-	attrs.coherent = true;
+	attrs.coherent = (memFlags & NNV_MEM_FLAG_GOP_SCANOUT) == 0U;
 	attrs.vol      = (memFlags & NNV_MEM_FLAG_VOLATILE) != 0U;
 	attrs.readOnly = (memFlags & NNV_MEM_FLAG_READ_ONLY) != 0U;
 	attrs.priv     = (memFlags & NNV_MEM_FLAG_PRIVILEGED) != 0U;
@@ -303,13 +306,16 @@ int NvidiaMemoryManager::importExternalPagesStream(
 	bslot->handle        = nextHandle_++;
 	bslot->ownerClientId = ownerClientId;
 	bslot->mapCount      = 1U;
-	bslot->memFlags      = memFlags | NNV_MEM_FLAG_COHERENT;
+	bslot->memFlags      = ((memFlags & NNV_MEM_FLAG_GOP_SCANOUT) != 0U)
+		? (memFlags & ~NNV_MEM_FLAG_COHERENT)
+		: (memFlags | NNV_MEM_FLAG_COHERENT);
 	bslot->physAddr      = phys0;
 	bslot->cpuVirt       = cpuVirt;
 	bslot->backingObj    = nullptr;
 	bslot->sizeBytes     = len;
 	bslot->importCtx     = importCtx;
 	bslot->importRelease = releaseCb;
+	importedBoBytes_    += len;
 
 	mslot->inUse           = true;
 	mslot->vaAutoAllocated = true;
@@ -401,10 +407,20 @@ int NvidiaMemoryManager::freeBo(uint32_t boHandle, uint32_t ownerClientId, bool 
 				return NNV_ERR_BUSY;
 			}
 			if (b.imported) {
+				if (importedBoBytes_ >= b.sizeBytes) {
+					importedBoBytes_ -= b.sizeBytes;
+				} else {
+					importedBoBytes_ = 0ULL;
+				}
 				if (b.importRelease) {
 					b.importRelease(b.importCtx, b.cpuVirt, b.sizeBytes);
 				}
 			} else {
+				if (allocatedBoBytes_ >= b.sizeBytes) {
+					allocatedBoBytes_ -= b.sizeBytes;
+				} else {
+					allocatedBoBytes_ = 0ULL;
+				}
 				ops_.freeBo(ops_.ctx, b.physAddr, b.cpuVirt, static_cast<size_t>(b.sizeBytes));
 			}
 			b = NvidiaBoRecord{};
@@ -631,10 +647,20 @@ void NvidiaMemoryManager::freeAllForClient(uint32_t ownerClientId) {
 		}
 		b.mapCount = 0U;
 		if (b.imported) {
+			if (importedBoBytes_ >= b.sizeBytes) {
+				importedBoBytes_ -= b.sizeBytes;
+			} else {
+				importedBoBytes_ = 0ULL;
+			}
 			if (b.importRelease) {
 				b.importRelease(b.importCtx, b.cpuVirt, b.sizeBytes);
 			}
 		} else {
+			if (allocatedBoBytes_ >= b.sizeBytes) {
+				allocatedBoBytes_ -= b.sizeBytes;
+			} else {
+				allocatedBoBytes_ = 0ULL;
+			}
 			ops_.freeBo(ops_.ctx, b.physAddr, b.cpuVirt, static_cast<size_t>(b.sizeBytes));
 		}
 		b = NvidiaBoRecord{};
@@ -655,6 +681,14 @@ uint32_t NvidiaMemoryManager::liveMappingCount() const {
 		if (m.inUse) ++n;
 	}
 	return n;
+}
+
+uint64_t NvidiaMemoryManager::allocatedBoBytes() const {
+	return allocatedBoBytes_;
+}
+
+uint64_t NvidiaMemoryManager::inUseBoBytes() const {
+	return allocatedBoBytes_ + importedBoBytes_;
 }
 
 } // namespace unixnu::nv

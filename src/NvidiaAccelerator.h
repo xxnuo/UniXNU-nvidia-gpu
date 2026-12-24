@@ -31,6 +31,7 @@ public:
 	const NvidiaHal *hal() const { return hal_; }
 	void invalidateTlbIfDirty();
 	void flushGpuL2(bool invalidate);
+	bool isGrHwBusy() const;
 	bool isAttached() const { return attached_; }
 	const char *lastFailStep() const { return lastFailStep_; }
 	int lastFailRc() const { return lastFailRc_; }
@@ -99,6 +100,7 @@ public:
 	OSObject *copyProperty(const OSSymbol *aKey) const APPLE_KEXT_OVERRIDE;
 	OSObject *copyProperty(const OSString *aKey) const APPLE_KEXT_OVERRIDE;
 	OSObject *copyProperty(const char *aKey) const APPLE_KEXT_OVERRIDE;
+	bool serializeProperties(OSSerialize *s) const APPLE_KEXT_OVERRIDE;
 	IOReturn newUserClient(
 		task_t owningTask,
 		void *securityID,
@@ -116,6 +118,12 @@ public:
 	// GA10B L2 flush/invalidate serialized on its own lock (never under ioLock_) and coalesced:
 	// a request is satisfied by any flush of the same strength that started after it arrived.
 	void flushL2Coalesced(unixnu::nv::NvidiaAcceleratorCore *core, bool invalidate);
+	// PerformanceStatistics telemetry (Stats.app / Activity Monitor):
+	// record*Locked helpers require ioLock_ held; updatePerformanceStatistics must be called unlocked.
+	void recordGpuSubmitLocked(bool isGr);
+	void recordWaitSemBeginLocked(unixnu::nv::NvidiaAcceleratorCore *core);
+	void recordWaitSemEndLocked(unixnu::nv::NvidiaAcceleratorCore *core, bool waitOk);
+	void updatePerformanceStatistics() const;
 private:
 	IOLock *l2Lock_ = nullptr;
 	uint64_t l2AnyStartSeq_ = 0ULL;
@@ -135,6 +143,17 @@ private:
 	bool openedLogged_ = false;
 	mutable bool pluginNameLogged_ = false;
 	mutable bool pluginClassLogged_ = false;
+	mutable uint64_t perfLastUpdateNs_ = 0ULL;
+	mutable uint64_t perfPrevWindowNs_ = 0ULL;
+	mutable uint64_t perfDeviceBusyNs_ = 0ULL;
+	mutable uint64_t perfGrBusyNs_ = 0ULL;
+	mutable uint64_t perfPrevDeviceBusyNs_ = 0ULL;
+	mutable uint64_t perfPrevGrBusyNs_ = 0ULL;
+	mutable uint64_t perfDeviceActiveStartNs_ = 0ULL;
+	mutable uint64_t perfGrActiveStartNs_ = 0ULL;
+	mutable uint64_t perfLastSubmitNs_ = 0ULL;
+	mutable uint64_t perfLastGrSubmitNs_ = 0ULL;
+	mutable uint32_t perfWaiters_ = 0U;
 };
 
 class AGXDeviceUserClient final : public IOUserClient {

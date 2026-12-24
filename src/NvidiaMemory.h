@@ -90,6 +90,8 @@ public:
 	void *fencePageBackingObj() const { return fencePageBackingObj_; }
 	uint32_t liveBoCount() const;
 	uint32_t liveMappingCount() const;
+	uint64_t allocatedBoBytes() const;
+	uint64_t inUseBoBytes() const;
 	// Tegra234 GA10B is dma-coherent: when set, CPU cache maintenance (dc civac) is elided
 	// for BO alloc/import/sync because GPU SYS_MEM_COHERENT accesses snoop the CPU caches.
 	void setCpuCmoElided(bool on) { cpuCmoElided_ = on; }
@@ -112,6 +114,8 @@ private:
 	void *guardPageCpu_ = nullptr;
 	uint64_t guardPagePhys_ = 0ULL;
 	void *guardPageBackingObj_ = nullptr;
+	uint64_t allocatedBoBytes_ = 0ULL;
+	uint64_t importedBoBytes_ = 0ULL;
 	bool cpuCmoElided_ = false;
 };
 

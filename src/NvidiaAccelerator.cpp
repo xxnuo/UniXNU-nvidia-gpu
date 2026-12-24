@@ -221,6 +221,17 @@ void NvidiaAcceleratorCore::flushGpuL2(bool invalidate) {
 	}
 }
 
+bool NvidiaAcceleratorCore::isGrHwBusy() const {
+	if (!attached_ || !hal_ || hal_->caps().chipId != NATIVE_NV_CHIP_GA10B || !mmio_.read32) {
+		return false;
+	}
+	const uint32_t st = mmio_.read32(mmio_.ctx, 0U, GA10B_GR_STATUS);
+	if ((st & 0xFFFF0000U) == 0xBADF0000U || st == 0xFFFFFFFFU) {
+		return false;
+	}
+	return (st & 0x1U) != 0U;
+}
+
 void NvidiaAcceleratorCore::detach() {
 	if (!attached_) {
 		destroyPtSlabPool();
@@ -239,6 +250,11 @@ void NvidiaAcceleratorCore::detach() {
 #if defined(__APPLE__) && defined(KERNEL)
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <kern/clock.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSSerialize.h>
+#include <libkern/c++/OSString.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 
@@ -249,12 +265,23 @@ extern "C" IOReturn native_gop_handoff_call(uint32_t op, task_t task,
                                             void *out, size_t outSize);
 extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
 extern "C" int nvgpu_wait_sem_kernel(const void *cpuVirtU64, uint64_t target, uint64_t timeoutNs);
+// Exported by OrinPlatformMisc.cpp (libOrinBoardServices.a); strong extern to
+// satisfy build-nvidia-gpu-27.py's 0-weak-undefined-import gate.
+extern "C" bool orin_get_gpu_temp_mc(int32_t *out_mc);
 
 namespace {
 constexpr UInt32 kNvFenceMemType      = 0x4E46564EU; // 'NVFN'
 constexpr UInt32 kNvGopHandoffBase    = 0x7000U;
 constexpr UInt32 kNvGopHandoffLast    = 0x7003U;
 constexpr UInt32 kNvGopScanoutMemType = 0x5343U;     // 'SC' (matches NativeAdrenoScanoutType)
+
+static inline uint64_t nvaccMonotonicNs(void) {
+	uint64_t nowAbs = 0ULL;
+	uint64_t nowNs = 0ULL;
+	clock_get_uptime(&nowAbs);
+	absolutetime_to_nanoseconds(nowAbs, &nowNs);
+	return nowNs;
+}
 
 static bool nvacc_gop_wc_enabled(void) {
 	static int cached = -1;
@@ -484,6 +511,8 @@ bool AGXAccelerator::start(IOService *provider) {
 	if (!ioLock_ || !l2Lock_) {
 		return false;
 	}
+	setProperty("IOClass", "AGXAccelerator");
+	setProperty("model", "NVIDIA Orin GA10B");
 	setProperty("IOGLBundleName", "NativeNvidiaMetal");
 	setProperty("MetalPluginName", "NativeNvidiaMetal");
 	setProperty("MetalPluginClassName", "NativeNvidiaMetalDevice");
@@ -502,8 +531,192 @@ bool AGXAccelerator::start(IOService *provider) {
 	            "UIKitSystem,QuickLookUIService,QuickLookThumbnailing,QuickLookSatellite,"
 	            "Preview,Photos,Weather,Terminal,Console,Activity Monitor,"
 	            "VTDecoderXPCService,mediaanalysisd,photoanalysisd,coreservicesd,lsd,screencapture");
+	updatePerformanceStatistics();
 	registerService();
 	return true;
+}
+
+void AGXAccelerator::recordGpuSubmitLocked(bool isGr) {
+	const uint64_t nowNs = nvaccMonotonicNs();
+	perfLastSubmitNs_ = nowNs;
+	if (perfDeviceActiveStartNs_ == 0ULL) {
+		perfDeviceActiveStartNs_ = nowNs;
+	}
+	if (isGr) {
+		perfLastGrSubmitNs_ = nowNs;
+		if (perfGrActiveStartNs_ == 0ULL) {
+			perfGrActiveStartNs_ = nowNs;
+		}
+	}
+}
+
+void AGXAccelerator::recordWaitSemBeginLocked(unixnu::nv::NvidiaAcceleratorCore *core) {
+	const uint64_t nowNs = nvaccMonotonicNs();
+	const bool grHwBusy = (core && core->isAttached() && core->isGrHwBusy());
+	constexpr uint64_t kStaleUnwaitedNs = 50000000ULL;
+	constexpr uint64_t kUnwaitedTailCapNs = 1000000ULL;
+	if (perfWaiters_ == 0U && !grHwBusy) {
+		if (perfDeviceActiveStartNs_ != 0ULL && nowNs > perfLastSubmitNs_ &&
+		    (nowNs - perfLastSubmitNs_) > kStaleUnwaitedNs) {
+			uint64_t endNs = perfLastSubmitNs_ + kUnwaitedTailCapNs;
+			if (endNs > nowNs) endNs = nowNs;
+			if (endNs > perfDeviceActiveStartNs_) {
+				perfDeviceBusyNs_ += (endNs - perfDeviceActiveStartNs_);
+			}
+			perfDeviceActiveStartNs_ = 0ULL;
+		}
+		if (perfGrActiveStartNs_ != 0ULL && nowNs > perfLastGrSubmitNs_ &&
+		    (nowNs - perfLastGrSubmitNs_) > kStaleUnwaitedNs) {
+			uint64_t endNs = perfLastGrSubmitNs_ + kUnwaitedTailCapNs;
+			if (endNs > nowNs) endNs = nowNs;
+			if (endNs > perfGrActiveStartNs_) {
+				perfGrBusyNs_ += (endNs - perfGrActiveStartNs_);
+			}
+			perfGrActiveStartNs_ = 0ULL;
+		}
+	}
+	++perfWaiters_;
+	if (perfDeviceActiveStartNs_ == 0ULL) {
+		perfDeviceActiveStartNs_ = nowNs;
+	}
+	if (perfGrActiveStartNs_ == 0ULL && grHwBusy) {
+		perfGrActiveStartNs_ = nowNs;
+	}
+}
+
+void AGXAccelerator::recordWaitSemEndLocked(unixnu::nv::NvidiaAcceleratorCore *core, bool waitOk) {
+	const uint64_t nowNs = nvaccMonotonicNs();
+	const bool grHwBusy = (core && core->isAttached() && core->isGrHwBusy());
+	if (perfWaiters_ > 0U) {
+		--perfWaiters_;
+	}
+	if (perfDeviceActiveStartNs_ != 0ULL) {
+		if ((waitOk || grHwBusy) && nowNs > perfDeviceActiveStartNs_) {
+			perfDeviceBusyNs_ += (nowNs - perfDeviceActiveStartNs_);
+		}
+		perfDeviceActiveStartNs_ = (perfWaiters_ > 0U || grHwBusy) ? nowNs : 0ULL;
+	}
+	if (perfGrActiveStartNs_ != 0ULL) {
+		if ((waitOk || grHwBusy) && nowNs > perfGrActiveStartNs_) {
+			perfGrBusyNs_ += (nowNs - perfGrActiveStartNs_);
+		}
+		const bool keepGr = grHwBusy || (perfWaiters_ > 0U && perfLastGrSubmitNs_ >= perfLastSubmitNs_);
+		perfGrActiveStartNs_ = keepGr ? nowNs : 0ULL;
+	}
+}
+
+void AGXAccelerator::updatePerformanceStatistics() const {
+	if (!ioLock_) {
+		return;
+	}
+	const uint64_t nowNs = nvaccMonotonicNs();
+	constexpr uint64_t kMinUpdateIntervalNs = 100000000ULL; // 100 ms throttle
+	constexpr uint64_t kUnwaitedTailCapNs   = 1000000ULL;   // 1 ms max tail for un-waited submits
+
+	lock();
+	if (perfLastUpdateNs_ != 0ULL && nowNs >= perfLastUpdateNs_ &&
+	    (nowNs - perfLastUpdateNs_) < kMinUpdateIntervalNs) {
+		unlock();
+		return;
+	}
+
+	unixnu::nv::NvidiaAcceleratorCore *core = externalCore_;
+	const bool coreReady = (core && core->isAttached());
+	const bool grHwBusy = coreReady && core->isGrHwBusy();
+
+	if (perfDeviceActiveStartNs_ != 0ULL && nowNs > perfDeviceActiveStartNs_) {
+		if (perfWaiters_ > 0U || grHwBusy) {
+			perfDeviceBusyNs_ += (nowNs - perfDeviceActiveStartNs_);
+			perfDeviceActiveStartNs_ = nowNs;
+		} else {
+			uint64_t endNs = perfLastSubmitNs_ + kUnwaitedTailCapNs;
+			if (endNs > nowNs) endNs = nowNs;
+			if (endNs > perfDeviceActiveStartNs_) {
+				perfDeviceBusyNs_ += (endNs - perfDeviceActiveStartNs_);
+			}
+			perfDeviceActiveStartNs_ = 0ULL;
+		}
+	} else if (grHwBusy && perfDeviceActiveStartNs_ == 0ULL) {
+		perfDeviceActiveStartNs_ = nowNs;
+	}
+
+	if (perfGrActiveStartNs_ != 0ULL && nowNs > perfGrActiveStartNs_) {
+		if (grHwBusy || (perfWaiters_ > 0U && perfLastGrSubmitNs_ >= perfLastSubmitNs_)) {
+			perfGrBusyNs_ += (nowNs - perfGrActiveStartNs_);
+			perfGrActiveStartNs_ = nowNs;
+		} else {
+			uint64_t endNs = perfLastGrSubmitNs_ + kUnwaitedTailCapNs;
+			if (endNs > nowNs) endNs = nowNs;
+			if (endNs > perfGrActiveStartNs_) {
+				perfGrBusyNs_ += (endNs - perfGrActiveStartNs_);
+			}
+			perfGrActiveStartNs_ = 0ULL;
+		}
+	} else if (grHwBusy && perfGrActiveStartNs_ == 0ULL) {
+		perfGrActiveStartNs_ = nowNs;
+	}
+
+	uint32_t deviceUtil = 0U;
+	uint32_t rendererUtil = 0U;
+	if (perfPrevWindowNs_ != 0ULL && nowNs > perfPrevWindowNs_) {
+		const uint64_t dtNs = nowNs - perfPrevWindowNs_;
+		const uint64_t devDelta = (perfDeviceBusyNs_ >= perfPrevDeviceBusyNs_)
+			? (perfDeviceBusyNs_ - perfPrevDeviceBusyNs_) : 0ULL;
+		const uint64_t grDelta = (perfGrBusyNs_ >= perfPrevGrBusyNs_)
+			? (perfGrBusyNs_ - perfPrevGrBusyNs_) : 0ULL;
+		uint64_t devPct = (devDelta * 100ULL + (dtNs / 2ULL)) / dtNs;
+		uint64_t grPct  = (grDelta * 100ULL + (dtNs / 2ULL)) / dtNs;
+		if (devPct > 100ULL) devPct = 100ULL;
+		if (grPct > 100ULL)  grPct = 100ULL;
+		if (grPct > devPct)  devPct = grPct;
+		deviceUtil   = static_cast<uint32_t>(devPct);
+		rendererUtil = static_cast<uint32_t>(grPct);
+	}
+	const uint32_t tilerUtil = rendererUtil;
+
+	perfLastUpdateNs_     = nowNs;
+	perfPrevWindowNs_     = nowNs;
+	perfPrevDeviceBusyNs_ = perfDeviceBusyNs_;
+	perfPrevGrBusyNs_     = perfGrBusyNs_;
+
+	const uint64_t allocBytes = coreReady ? core->memory().allocatedBoBytes() : 0ULL;
+	const uint64_t inUseBytes = coreReady ? core->memory().inUseBoBytes() : 0ULL;
+	unlock();
+
+	int32_t gpuTempMc = 0;
+	const bool hasGpuTemp = orin_get_gpu_temp_mc(&gpuTempMc);
+
+	OSDictionary *dict = OSDictionary::withCapacity(8U);
+	if (!dict) {
+		return;
+	}
+	if (OSString *s = OSString::withCString("NVIDIA Orin GA10B")) {
+		dict->setObject("model", s);
+		s->release();
+	}
+	auto putU32 = [dict](const char *key, uint32_t val) {
+		if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(val), 32U)) {
+			dict->setObject(key, n);
+			n->release();
+		}
+	};
+	auto putU64 = [dict](const char *key, uint64_t val) {
+		if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(val), 64U)) {
+			dict->setObject(key, n);
+			n->release();
+		}
+	};
+	putU32("Device Utilization %", deviceUtil);
+	putU32("Renderer Utilization %", rendererUtil);
+	putU32("Tiler Utilization %", tilerUtil);
+	putU64("In use system memory", inUseBytes);
+	putU64("Alloc system memory", allocBytes);
+	if (hasGpuTemp) {
+		const uint32_t tempC = (gpuTempMc >= 0) ? static_cast<uint32_t>((gpuTempMc + 500) / 1000) : 0U;
+		putU32("Temperature(C)", tempC);
+	}
+	const_cast<AGXAccelerator *>(this)->setProperty("PerformanceStatistics", dict);
+	dict->release();
 }
 
 void AGXAccelerator::stop(IOService *provider) {
@@ -520,15 +733,19 @@ void AGXAccelerator::stop(IOService *provider) {
 
 OSObject *AGXAccelerator::copyProperty(const OSSymbol *aKey) const {
 	if (aKey) {
-		char pname[17]{};
-		if (!pluginNameLogged_ && aKey->isEqualTo("MetalPluginName")) {
-			pluginNameLogged_ = true;
-			proc_selfname(pname, sizeof(pname));
-			NVACC_LOG("NvidiaGpu: copyProperty MetalPluginName proc=%s\n", pname);
-		} else if (!pluginClassLogged_ && aKey->isEqualTo("MetalPluginClassName")) {
-			pluginClassLogged_ = true;
-			proc_selfname(pname, sizeof(pname));
-			NVACC_LOG("NvidiaGpu: copyProperty MetalPluginClassName proc=%s\n", pname);
+		if (aKey->isEqualTo("PerformanceStatistics")) {
+			updatePerformanceStatistics();
+		} else {
+			char pname[17]{};
+			if (!pluginNameLogged_ && aKey->isEqualTo("MetalPluginName")) {
+				pluginNameLogged_ = true;
+				proc_selfname(pname, sizeof(pname));
+				NVACC_LOG("NvidiaGpu: copyProperty MetalPluginName proc=%s\n", pname);
+			} else if (!pluginClassLogged_ && aKey->isEqualTo("MetalPluginClassName")) {
+				pluginClassLogged_ = true;
+				proc_selfname(pname, sizeof(pname));
+				NVACC_LOG("NvidiaGpu: copyProperty MetalPluginClassName proc=%s\n", pname);
+			}
 		}
 	}
 	return IORegistryEntry::copyProperty(aKey);
@@ -536,15 +753,19 @@ OSObject *AGXAccelerator::copyProperty(const OSSymbol *aKey) const {
 
 OSObject *AGXAccelerator::copyProperty(const OSString *aKey) const {
 	if (aKey) {
-		char pname[17]{};
-		if (!pluginNameLogged_ && aKey->isEqualTo("MetalPluginName")) {
-			pluginNameLogged_ = true;
-			proc_selfname(pname, sizeof(pname));
-			NVACC_LOG("NvidiaGpu: copyProperty MetalPluginName proc=%s\n", pname);
-		} else if (!pluginClassLogged_ && aKey->isEqualTo("MetalPluginClassName")) {
-			pluginClassLogged_ = true;
-			proc_selfname(pname, sizeof(pname));
-			NVACC_LOG("NvidiaGpu: copyProperty MetalPluginClassName proc=%s\n", pname);
+		if (aKey->isEqualTo("PerformanceStatistics")) {
+			updatePerformanceStatistics();
+		} else {
+			char pname[17]{};
+			if (!pluginNameLogged_ && aKey->isEqualTo("MetalPluginName")) {
+				pluginNameLogged_ = true;
+				proc_selfname(pname, sizeof(pname));
+				NVACC_LOG("NvidiaGpu: copyProperty MetalPluginName proc=%s\n", pname);
+			} else if (!pluginClassLogged_ && aKey->isEqualTo("MetalPluginClassName")) {
+				pluginClassLogged_ = true;
+				proc_selfname(pname, sizeof(pname));
+				NVACC_LOG("NvidiaGpu: copyProperty MetalPluginClassName proc=%s\n", pname);
+			}
 		}
 	}
 	return IORegistryEntry::copyProperty(aKey);
@@ -552,18 +773,29 @@ OSObject *AGXAccelerator::copyProperty(const OSString *aKey) const {
 
 OSObject *AGXAccelerator::copyProperty(const char *aKey) const {
 	if (aKey) {
-		char pname[17]{};
-		if (!pluginNameLogged_ && strcmp(aKey, "MetalPluginName") == 0) {
-			pluginNameLogged_ = true;
-			proc_selfname(pname, sizeof(pname));
-			NVACC_LOG("NvidiaGpu: copyProperty MetalPluginName proc=%s\n", pname);
-		} else if (!pluginClassLogged_ && strcmp(aKey, "MetalPluginClassName") == 0) {
-			pluginClassLogged_ = true;
-			proc_selfname(pname, sizeof(pname));
-			NVACC_LOG("NvidiaGpu: copyProperty MetalPluginClassName proc=%s\n", pname);
+		if (strcmp(aKey, "PerformanceStatistics") == 0) {
+			updatePerformanceStatistics();
+		} else {
+			char pname[17]{};
+			if (!pluginNameLogged_ && strcmp(aKey, "MetalPluginName") == 0) {
+				pluginNameLogged_ = true;
+				proc_selfname(pname, sizeof(pname));
+				NVACC_LOG("NvidiaGpu: copyProperty MetalPluginName proc=%s\n", pname);
+			} else if (!pluginClassLogged_ && strcmp(aKey, "MetalPluginClassName") == 0) {
+				pluginClassLogged_ = true;
+				proc_selfname(pname, sizeof(pname));
+				NVACC_LOG("NvidiaGpu: copyProperty MetalPluginClassName proc=%s\n", pname);
+			}
 		}
 	}
 	return IORegistryEntry::copyProperty(aKey);
+}
+
+bool AGXAccelerator::serializeProperties(OSSerialize *s) const {
+	updatePerformanceStatistics();
+	// MUST call IORegistryEntry::serializeProperties (not super::) to keep
+	// IOAccelerator imports strictly limited to {gMetaClass, ctor, dtor}.
+	return IORegistryEntry::serializeProperties(s);
 }
 
 IOReturn AGXAccelerator::newUserClient(
@@ -734,6 +966,7 @@ IOReturn AGXDeviceUserClient::externalMethod(
 					semCpu = static_cast<const uint8_t *>(bo->cpuVirt) + req.offsetBytes;
 					desc = static_cast<IOMemoryDescriptor *>(bo->backingObj);
 					desc->retain();
+					owner_->recordWaitSemBeginLocked(core);
 				}
 			}
 			owner_->unlock();
@@ -741,6 +974,9 @@ IOReturn AGXDeviceUserClient::externalMethod(
 				resp.status = nvgpu_wait_sem_kernel(semCpu, req.targetValue, req.timeoutNs);
 				resp.completedValue = __atomic_load_n(
 					reinterpret_cast<const volatile uint64_t *>(semCpu), __ATOMIC_ACQUIRE);
+				owner_->lock();
+				owner_->recordWaitSemEndLocked(owner_->activeCore(), resp.status == NNV_OK);
+				owner_->unlock();
 				desc->release();
 			}
 		}
@@ -861,7 +1097,7 @@ IOReturn AGXDeviceUserClient::externalMethod(
 				} else {
 					void *cpuVirt = ic->kmap ? reinterpret_cast<void *>(ic->kmap->getVirtualAddress()) : nullptr;
 					uint32_t importFlags = isGopScanout
-						? (req.memFlags | NNV_MEM_FLAG_VOLATILE)
+						? ((req.memFlags & ~NNV_MEM_FLAG_COHERENT) | NNV_MEM_FLAG_VOLATILE)
 						: req.memFlags;
 					if (readOnlyFallback) {
 						importFlags |= NNV_MEM_FLAG_READ_ONLY;
@@ -952,6 +1188,16 @@ IOReturn AGXDeviceUserClient::externalMethod(
 	}
 	if (selector == NNV_SEL_MAP_BO || selector == NNV_SEL_UNMAP_BO) {
 		core->invalidateTlbIfDirty();
+	}
+	if (selector == NNV_SEL_SUBMIT_GPFIFO && rc == NNV_OK && args->structureInput &&
+	    args->structureInputSize == sizeof(NativeNvidiaSubmitReq)) {
+		NativeNvidiaSubmitReq sreq{};
+		memcpy(&sreq, args->structureInput, sizeof(sreq));
+		const unixnu::nv::NvidiaChannelSlot *ch = core->channels().findChannel(sreq.channelHandle);
+		const unixnu::nv::NvidiaHal *hal = core->hal();
+		const bool isGr = (ch && hal) &&
+			(ch->engineClass == hal->caps().class3d || ch->engineClass == hal->caps().classCompute);
+		owner_->recordGpuSubmitLocked(isGr);
 	}
 	bool logCh = (selector == NNV_SEL_CREATE_CHANNEL && rc == NNV_OK && !firstChannelLogged_);
 	bool logSub = (selector == NNV_SEL_SUBMIT_GPFIFO && rc == NNV_OK && !firstSubmitLogged_);
