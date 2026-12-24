@@ -2098,21 +2098,46 @@ extern "C" void nvidia_gpu_probe(void) {
 	}
 
 	// 9. Register AGXAccelerator service in IORegistry.
+	// On macOS, System Information (SPDisplaysDataType) discovers the GPU as the
+	// first child of a service named "sgx" (with no device_type="sgx") carrying
+	// "model" and "gpu-core-count" properties (aligned with UniXNU-sheng 58f8ebb3).
 	IOService *parent = IOService::getResourceService();
 	auto *accel = new AGXAccelerator;
-	if (accel && parent && accel->init() && accel->attach(parent)) {
-		accel->attachExternalCore(&gState.core);
-		accel->setTimeoutDiagHook(onUserSubmitTimeout, &gState);
-		if (accel->start(parent)) {
-			gState.service = accel;
-			NVINFO("NvidiaGpu: AGXAccelerator registered (GA10B SM87)\n");
+	if (accel && parent && accel->init()) {
+		IOService *attachParent = parent;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+		accel->setProperty("model", "NVIDIA Orin GA10B");
+		accel->setProperty("gpu-core-count", 16U, 32U);
+		auto *gpuNode = new IOService;
+		if (gpuNode && gpuNode->init()) {
+			gpuNode->setName("sgx");
+			if (gpuNode->attach(parent)) {
+				attachParent = gpuNode;
+			}
+		}
+		const bool gpuNodeUp = (attachParent == gpuNode);
+		if (gpuNode) gpuNode->release();
+#endif
+		if (accel->attach(attachParent)) {
+			accel->attachExternalCore(&gState.core);
+			accel->setTimeoutDiagHook(onUserSubmitTimeout, &gState);
+			if (accel->start(attachParent)) {
+				gState.service = accel;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+				if (gpuNodeUp) attachParent->registerService();
+#endif
+				NVINFO("NvidiaGpu: AGXAccelerator registered (GA10B SM87)\n");
+			} else {
+				NVINFO("NvidiaGpu: AGXAccelerator start failed\n");
+				accel->detach(attachParent);
+				accel->release();
+			}
 		} else {
-			NVINFO("NvidiaGpu: AGXAccelerator start failed\n");
-			accel->detach(parent);
+			NVINFO("NvidiaGpu: AGXAccelerator attach failed\n");
 			accel->release();
 		}
 	} else {
-		NVINFO("NvidiaGpu: AGXAccelerator start failed\n");
+		NVINFO("NvidiaGpu: AGXAccelerator init failed\n");
 		if (accel) accel->release();
 	}
 }
