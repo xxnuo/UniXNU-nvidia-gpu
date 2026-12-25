@@ -194,12 +194,27 @@ int NvidiaClient::dispatchForClient(uint32_t clientId, uint32_t selector, const 
 			return (rc != NNV_OK) ? rc : NNV_ERR_INVALID_ARG;
 		}
 		// Kernel IRQ wait is dispatched directly in AGXDeviceUserClient::externalMethod
-		// (outside owner_->lock via nvgpu_wait_sem_kernel). Host fallback returns UNSUPPORTED.
+		// (outside locks via nvgpu_wait_sem_kernel). Host fallback returns UNSUPPORTED.
 		NativeNvidiaWaitSemResp resp{};
 		resp.status = NNV_ERR_UNSUPPORTED;
 		memcpy(outBuf, &resp, sizeof(resp));
 		*outSizeInOut = sizeof(resp);
 		return NNV_ERR_UNSUPPORTED;
+	}
+	case NNV_SEL_SET_PRIORITY: {
+		int rc = validateHeader(inBuf, inSize, selector, sizeof(NativeNvidiaSetPriorityReq));
+		if (rc != NNV_OK || !outBuf || outCap < sizeof(NativeNvidiaSetPriorityResp)) {
+			return (rc != NNV_OK) ? rc : NNV_ERR_INVALID_ARG;
+		}
+		NativeNvidiaSetPriorityReq req{};
+		NativeNvidiaSetPriorityResp resp{};
+		memcpy(&req, inBuf, sizeof(req));
+		resp.status = ch_->setPriority(req.channelId, req.priority, req.timesliceUs,
+		                               &resp.appliedPriority, &resp.appliedTimesliceUs,
+		                               clientId, enforceOwner);
+		memcpy(outBuf, &resp, sizeof(resp));
+		*outSizeInOut = sizeof(resp);
+		return resp.status;
 	}
 	default:
 		return NNV_ERR_UNSUPPORTED;

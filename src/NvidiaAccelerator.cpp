@@ -289,7 +289,8 @@ extern "C" IOReturn native_gop_handoff_call(uint32_t op, task_t task,
                                             const void *in, size_t inSize,
                                             void *out, size_t outSize);
 extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void);
-extern "C" int nvgpu_wait_sem_kernel(const void *cpuVirtU64, uint64_t target, uint64_t timeoutNs);
+extern "C" int nvgpu_wait_sem_kernel_ex(const void *cpuVirtU64, uint64_t target, uint64_t timeoutNs,
+                                        uint32_t clientId, uint32_t boHandle);
 // Exported by OrinPlatformMisc.cpp (libOrinBoardServices.a); strong extern to
 // satisfy build-nvidia-gpu-27.py's 0-weak-undefined-import gate.
 extern "C" bool orin_get_gpu_temp_mc(int32_t *out_mc);
@@ -431,19 +432,43 @@ static IOReturn nvStatusToIoReturn(int rc) {
 #define super IOAccelerator
 OSDefineMetaClassAndStructors(AGXAccelerator, IOAccelerator)
 
+static void lockRunlistCb(void *ctx)   { static_cast<AGXAccelerator *>(ctx)->lockRunlist(); }
+static void unlockRunlistCb(void *ctx) { static_cast<AGXAccelerator *>(ctx)->unlockRunlist(); }
+static void lockSubmitCb(void *ctx)    { static_cast<AGXAccelerator *>(ctx)->lockSubmit(); }
+static void unlockSubmitCb(void *ctx)  { static_cast<AGXAccelerator *>(ctx)->unlockSubmit(); }
+static void lockChanCb(void *ctx)      { static_cast<AGXAccelerator *>(ctx)->lockChan(); }
+static void unlockChanCb(void *ctx)    { static_cast<AGXAccelerator *>(ctx)->unlockChan(); }
+static void lockMemCb(void *ctx)       { static_cast<AGXAccelerator *>(ctx)->lockMem(); }
+static void unlockMemCb(void *ctx)     { static_cast<AGXAccelerator *>(ctx)->unlockMem(); }
+static void lockTlbCb(void *ctx)       { static_cast<AGXAccelerator *>(ctx)->lockTlb(); }
+static void unlockTlbCb(void *ctx)     { static_cast<AGXAccelerator *>(ctx)->unlockTlb(); }
+
 void AGXAccelerator::attachExternalCore(unixnu::nv::NvidiaAcceleratorCore *core) {
 	externalCore_ = core;
 	if (core && core->isAttached()) {
+		unixnu::nv::NvidiaChannelLockOps lops{};
+		lops.ctx           = this;
+		lops.lockRunlist   = lockRunlistCb;
+		lops.unlockRunlist = unlockRunlistCb;
+		lops.lockSubmit    = lockSubmitCb;
+		lops.unlockSubmit  = unlockSubmitCb;
+		lops.lockChan      = lockChanCb;
+		lops.unlockChan    = unlockChanCb;
+		lops.lockMem       = lockMemCb;
+		lops.unlockMem     = unlockMemCb;
+		lops.lockTlb       = lockTlbCb;
+		lops.unlockTlb     = unlockTlbCb;
+		core->channels().setLockOps(lops);
 		// Tegra234 DT marks gpu@17000000 `dma-coherent` and nvgpu sets NVGPU_USE_COHERENT_SYSMEM:
 		// GPU SYS_MEM_COHERENT reads snoop CPU caches via SCF, so CPU dc civac is redundant.
 		// `nvidia-gpu-cmo=1` restores legacy per-sync CPU cache maintenance.
 		unsigned cmo = 0U;
 		const bool forceCmo = PE_parse_boot_argn("nvidia-gpu-cmo", &cmo, sizeof(cmo)) && cmo == 1U;
 		const bool elide = core->gmmu().isIoCoherent() && !forceCmo;
-		lock();
+		lockMem();
 		core->memory().setCpuCmoElided(elide);
+		unlockMem();
 		core->initHwIdleCounters();
-		unlock();
 		NVACC_INFO("NvidiaGpu: io-coherent=%d cpu-cmo=%s\n",
 		           core->gmmu().isIoCoherent() ? 1 : 0, elide ? "elided" : "on");
 	}
@@ -481,33 +506,62 @@ unixnu::nv::NvidiaAcceleratorCore *AGXAccelerator::activeCore() {
 	return externalCore_;
 }
 
-void AGXAccelerator::lock() const {
-	if (ioLock_) {
-		IOLockLock(ioLock_);
+void AGXAccelerator::lockRunlist() const { if (runlistLock_) IOLockLock(runlistLock_); }
+void AGXAccelerator::unlockRunlist() const { if (runlistLock_) IOLockUnlock(runlistLock_); }
+void AGXAccelerator::lockSubmit() const { if (submitLock_) IOLockLock(submitLock_); }
+void AGXAccelerator::unlockSubmit() const { if (submitLock_) IOLockUnlock(submitLock_); }
+void AGXAccelerator::lockChan() const { if (chanLock_) IOLockLock(chanLock_); }
+void AGXAccelerator::unlockChan() const { if (chanLock_) IOLockUnlock(chanLock_); }
+void AGXAccelerator::lockMem() const { if (memLock_) IOLockLock(memLock_); }
+void AGXAccelerator::unlockMem() const { if (memLock_) IOLockUnlock(memLock_); }
+void AGXAccelerator::lockTlb() const { if (tlbLock_) IOLockLock(tlbLock_); }
+void AGXAccelerator::unlockTlb() const { if (tlbLock_) IOLockUnlock(tlbLock_); }
+void AGXAccelerator::lockPerf() const { if (perfLock_) IOLockLock(perfLock_); }
+void AGXAccelerator::unlockPerf() const { if (perfLock_) IOLockUnlock(perfLock_); }
+void AGXAccelerator::lockMeta() const { if (metaLock_) IOLockLock(metaLock_); }
+void AGXAccelerator::unlockMeta() const { if (metaLock_) IOLockUnlock(metaLock_); }
+
+void AGXAccelerator::invalidateTlbIfDirty(unixnu::nv::NvidiaAcceleratorCore *core) {
+	if (!core || !core->gmmu().hasTlbDirty()) {
+		return;
 	}
+	lockTlb();
+	core->invalidateTlbIfDirty();
+	unlockTlb();
 }
 
-void AGXAccelerator::unlock() const {
-	if (ioLock_) {
-		IOLockUnlock(ioLock_);
+uint32_t AGXAccelerator::defaultPriorityForProcess(const char *procName, uint32_t *timesliceUsOut) {
+	uint32_t prio = NNV_PRIO_MEDIUM;
+	if (procName) {
+		if (strcmp(procName, "WindowServer") == 0 ||
+		    strcmp(procName, "loginwindow") == 0 ||
+		    strcmp(procName, "Dock") == 0 ||
+		    strcmp(procName, "SystemUIServer") == 0 ||
+		    strcmp(procName, "ControlCenter") == 0) {
+			prio = NNV_PRIO_HIGH;
+		}
 	}
+	if (timesliceUsOut) {
+		*timesliceUsOut = unixnu::nv::NvidiaChannelManager::defaultTimesliceForPriority(prio);
+	}
+	return prio;
 }
 
 bool AGXAccelerator::takeDebugLogSlot() {
-	lock();
+	lockMeta();
 	bool allowed = (debugLogCount_ < 512U);
 	if (allowed) {
 		++debugLogCount_;
 	}
-	unlock();
+	unlockMeta();
 	return allowed;
 }
 
 void AGXAccelerator::setTimeoutDiagHook(TimeoutDiagHookFn fn, void *ctx) {
-	lock();
+	lockMeta();
 	timeoutDiagFn_ = fn;
 	timeoutDiagCtx_ = ctx;
-	unlock();
+	unlockMeta();
 }
 
 void AGXAccelerator::maybeRunTimeoutDiag(uint32_t clientId, const char *msg) {
@@ -516,13 +570,13 @@ void AGXAccelerator::maybeRunTimeoutDiag(uint32_t clientId, const char *msg) {
 	}
 	TimeoutDiagHookFn fn = nullptr;
 	void *ctx = nullptr;
-	lock();
+	lockMeta();
 	if (timeoutDiagFn_ && timeoutDiagCount_ < 4U) {
 		++timeoutDiagCount_;
 		fn = timeoutDiagFn_;
 		ctx = timeoutDiagCtx_;
 	}
-	unlock();
+	unlockMeta();
 	if (fn) {
 		fn(ctx, clientId);
 	}
@@ -532,9 +586,16 @@ bool AGXAccelerator::start(IOService *provider) {
 	if (!IOService::start(provider)) {
 		return false;
 	}
-	ioLock_ = IOLockAlloc();
-	l2Lock_ = IOLockAlloc();
-	if (!ioLock_ || !l2Lock_) {
+	runlistLock_ = IOLockAlloc();
+	submitLock_  = IOLockAlloc();
+	chanLock_    = IOLockAlloc();
+	memLock_     = IOLockAlloc();
+	tlbLock_     = IOLockAlloc();
+	perfLock_    = IOLockAlloc();
+	metaLock_    = IOLockAlloc();
+	l2Lock_      = IOLockAlloc();
+	if (!runlistLock_ || !submitLock_ || !chanLock_ || !memLock_ ||
+	    !tlbLock_ || !perfLock_ || !metaLock_ || !l2Lock_) {
 		return false;
 	}
 	setProperty("IOClass", "AGXAccelerator");
@@ -658,17 +719,17 @@ void AGXAccelerator::recordWaitSemEndLocked(unixnu::nv::NvidiaAcceleratorCore *c
 }
 
 void AGXAccelerator::updatePerformanceStatistics() const {
-	if (!ioLock_) {
+	if (!perfLock_) {
 		return;
 	}
 	const uint64_t nowNs = nvaccMonotonicNs();
 	constexpr uint64_t kMinUpdateIntervalNs = 100000000ULL; // 100 ms throttle
 	constexpr uint64_t kUnwaitedTailCapNs   = 300000ULL;    // 300 us max tail for un-waited submits
 
-	lock();
+	lockPerf();
 	if (perfLastUpdateNs_ != 0ULL && nowNs >= perfLastUpdateNs_ &&
 	    (nowNs - perfLastUpdateNs_) < kMinUpdateIntervalNs) {
-		unlock();
+		unlockPerf();
 		return;
 	}
 
@@ -739,7 +800,7 @@ void AGXAccelerator::updatePerformanceStatistics() const {
 
 	const uint64_t allocBytes = coreReady ? core->memory().allocatedBoBytes() : 0ULL;
 	const uint64_t inUseBytes = coreReady ? core->memory().inUseBoBytes() : 0ULL;
-	unlock();
+	unlockPerf();
 
 	int32_t gpuTempMc = 0;
 	const bool hasGpuTemp = orin_get_gpu_temp_mc(&gpuTempMc);
@@ -778,14 +839,14 @@ void AGXAccelerator::updatePerformanceStatistics() const {
 }
 
 void AGXAccelerator::stop(IOService *provider) {
-	if (ioLock_) {
-		IOLockFree(ioLock_);
-		ioLock_ = nullptr;
-	}
-	if (l2Lock_) {
-		IOLockFree(l2Lock_);
-		l2Lock_ = nullptr;
-	}
+	if (runlistLock_) { IOLockFree(runlistLock_); runlistLock_ = nullptr; }
+	if (submitLock_)  { IOLockFree(submitLock_);  submitLock_  = nullptr; }
+	if (chanLock_)    { IOLockFree(chanLock_);    chanLock_    = nullptr; }
+	if (memLock_)     { IOLockFree(memLock_);     memLock_     = nullptr; }
+	if (tlbLock_)     { IOLockFree(tlbLock_);     tlbLock_     = nullptr; }
+	if (perfLock_)    { IOLockFree(perfLock_);    perfLock_    = nullptr; }
+	if (metaLock_)    { IOLockFree(metaLock_);    metaLock_    = nullptr; }
+	if (l2Lock_)      { IOLockFree(l2Lock_);      l2Lock_      = nullptr; }
 	IOService::stop(provider);
 }
 
@@ -869,12 +930,12 @@ IOReturn AGXAccelerator::newUserClient(
 	char pname[17]{};
 	proc_selfname(pname, sizeof(pname));
 	if (type != NATIVE_NV_OPEN_TYPE_METAL) {
-		lock();
+		lockMeta();
 		bool shouldLog = (foreignOpenLogCount_ < 8U);
 		if (shouldLog) {
 			++foreignOpenLogCount_;
 		}
-		unlock();
+		unlockMeta();
 		if (shouldLog) {
 			NVACC_LOG("NvidiaGpu: foreign open rejected type=0x%x proc=%s\n",
 			          static_cast<unsigned>(type), pname);
@@ -882,10 +943,10 @@ IOReturn AGXAccelerator::newUserClient(
 		return kIOReturnUnsupported;
 	}
 
-	lock();
+	lockMeta();
 	unixnu::nv::NvidiaAcceleratorCore *core = activeCore();
 	if (!core || !core->isAttached()) {
-		unlock();
+		unlockMeta();
 		return kIOReturnNotReady;
 	}
 	uint32_t cid = nextClientId_++;
@@ -894,13 +955,18 @@ IOReturn AGXAccelerator::newUserClient(
 	}
 	bool firstOpen = !openedLogged_;
 	openedLogged_ = true;
-	unlock();
+	unlockMeta();
+
+	uint32_t defTimeslice = NNV_PRIO_MEDIUM_TIMESLICE_US;
+	uint32_t defPrio = defaultPriorityForProcess(pname, &defTimeslice);
+	(void)core->channels().setClientDefaultPriority(cid, defPrio, defTimeslice);
 
 	auto *client = new AGXDeviceUserClient;
 	if (!client) {
 		return kIOReturnNoMemory;
 	}
 	client->setClientIdentity(cid, owningTask);
+	client->setDefaultPriority(defPrio, defTimeslice);
 	if (!client->initWithTask(owningTask, securityID, type, properties) ||
 	    !client->attach(this) ||
 	    !client->start(this)) {
@@ -909,8 +975,8 @@ IOReturn AGXAccelerator::newUserClient(
 		return kIOReturnError;
 	}
 	if (firstOpen) {
-		NVACC_LOG("NvidiaGpu: first AGXDeviceUserClient open cid=%u type=0x%x proc=%s\n",
-		          cid, static_cast<unsigned>(type), pname);
+		NVACC_LOG("NvidiaGpu: first AGXDeviceUserClient open cid=%u type=0x%x proc=%s prio=%u ts=%uus\n",
+		          cid, static_cast<unsigned>(type), pname, defPrio, defTimeslice);
 	}
 	*handler = client;
 	return kIOReturnSuccess;
@@ -923,6 +989,11 @@ OSDefineMetaClassAndStructors(AGXDeviceUserClient, IOUserClient)
 void AGXDeviceUserClient::setClientIdentity(uint32_t clientId, task_t owningTask) {
 	clientId_   = clientId;
 	owningTask_ = owningTask;
+}
+
+void AGXDeviceUserClient::setDefaultPriority(uint32_t priority, uint32_t timesliceUs) {
+	defaultPriority_    = priority;
+	defaultTimesliceUs_ = timesliceUs;
 }
 
 bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) {
@@ -945,14 +1016,14 @@ void AGXDeviceUserClient::stop(IOService *provider) {
 
 IOReturn AGXDeviceUserClient::clientClose(void) {
 	if (owner_ && clientId_ != 0U) {
-		owner_->lock();
 		unixnu::nv::NvidiaAcceleratorCore *core = owner_->activeCore();
 		if (core && core->isAttached()) {
 			core->channels().destroyAllForClient(clientId_);
+			owner_->lockMem();
 			core->memory().freeAllForClient(clientId_);
-			core->invalidateTlbIfDirty();
+			owner_->unlockMem();
+			owner_->invalidateTlbIfDirty(core);
 		}
-		owner_->unlock();
 	}
 	if (!isInactive()) {
 		terminate();
@@ -973,7 +1044,7 @@ IOReturn AGXDeviceUserClient::externalMethod(
 	    args->structureOutputSize > NATIVE_NV_MIG_MAX_BYTES) {
 		return kIOReturnBadArgument;
 	}
-	// Forward GOP GPU hand-off (fb-gpu=1) without holding owner_->lock(), since
+	// Forward GOP GPU hand-off (fb-gpu=1) without holding driver locks, since
 	// NGP_METHOD_WAIT_SWAP (0x7002) sleeps for the next offered frame.
 	if (selector >= kNvGopHandoffBase && selector <= kNvGopHandoffLast) {
 		if (args->structureInputDescriptor || args->structureOutputDescriptor) {
@@ -1010,11 +1081,11 @@ IOReturn AGXDeviceUserClient::externalMethod(
 		} else {
 			const uint8_t *semCpu = nullptr;
 			IOMemoryDescriptor *desc = nullptr;
-			owner_->lock();
 			unixnu::nv::NvidiaAcceleratorCore *core = owner_->activeCore();
 			if (!core || !core->isAttached()) {
 				resp.status = NNV_ERR_UNSUPPORTED;
 			} else {
+				owner_->lockMem();
 				const unixnu::nv::NvidiaBoRecord *bo = core->memory().findBo(req.boHandle);
 				if (!bo || bo->ownerClientId != clientId_ || bo->imported || !bo->cpuVirt || !bo->backingObj) {
 					resp.status = NNV_ERR_NOT_FOUND;
@@ -1024,17 +1095,20 @@ IOReturn AGXDeviceUserClient::externalMethod(
 					semCpu = static_cast<const uint8_t *>(bo->cpuVirt) + req.offsetBytes;
 					desc = static_cast<IOMemoryDescriptor *>(bo->backingObj);
 					desc->retain();
-					owner_->recordWaitSemBeginLocked(core);
 				}
+				owner_->unlockMem();
 			}
-			owner_->unlock();
 			if (semCpu && desc) {
-				resp.status = nvgpu_wait_sem_kernel(semCpu, req.targetValue, req.timeoutNs);
+				owner_->lockPerf();
+				owner_->recordWaitSemBeginLocked(core);
+				owner_->unlockPerf();
+				resp.status = nvgpu_wait_sem_kernel_ex(semCpu, req.targetValue, req.timeoutNs,
+				                                       clientId_, req.boHandle);
 				resp.completedValue = __atomic_load_n(
 					reinterpret_cast<const volatile uint64_t *>(semCpu), __ATOMIC_ACQUIRE);
-				owner_->lock();
+				owner_->lockPerf();
 				owner_->recordWaitSemEndLocked(owner_->activeCore(), resp.status == NNV_OK);
-				owner_->unlock();
+				owner_->unlockPerf();
 				desc->release();
 			}
 		}
@@ -1099,11 +1173,9 @@ IOReturn AGXDeviceUserClient::externalMethod(
 				bool ok = false;
 				bool readOnlyFallback = false;
 				bool cmoElided = false;
-				owner_->lock();
 				if (unixnu::nv::NvidiaAcceleratorCore *c0 = owner_->activeCore(); c0 && c0->isAttached()) {
 					cmoElided = c0->memory().cpuCmoElided();
 				}
-				owner_->unlock();
 				if (isGopScanout) {
 					// Direct kernel import of the GOP scanout IODeviceMemory without
 					// bouncing through a userspace VM range or cacheable kIOMapDefaultCache alias.
@@ -1160,38 +1232,50 @@ IOReturn AGXDeviceUserClient::externalMethod(
 					if (readOnlyFallback) {
 						importFlags |= NNV_MEM_FLAG_READ_ONLY;
 					}
-					owner_->lock();
 					unixnu::nv::NvidiaAcceleratorCore *core = owner_->activeCore();
+					bool needLogGop = false;
+					bool needLogImp = false;
+					uint64_t pa0 = 0ULL;
+					uint64_t big64k = 0ULL;
 					if (!core || !core->isAttached()) {
 						resp.status = NNV_ERR_UNSUPPORTED;
 					} else {
+						owner_->lockMem();
 						resp.status = core->memory().importExternalPagesStream(
 							req.sizeBytes, fetchIoMemDescPages4K, ic->desc,
 							cpuVirt, importFlags, req.pageSizeBytes, clientId_,
 							ic, releaseUserImport,
 							&resp.boHandle, &resp.gpuVa, &resp.mappedBytes);
 						if (resp.status == NNV_OK) {
-							core->invalidateTlbIfDirty();
 							const unixnu::nv::NvidiaBoRecord *impBo = core->memory().findBo(resp.boHandle);
-							const uint64_t pa0 = impBo ? impBo->physAddr : 0ULL;
+							pa0 = impBo ? impBo->physAddr : 0ULL;
+							big64k = core->gmmu().mappedBigPages64K();
 							if (isGopScanout) {
-								NVACC_INFO("NvidiaGpu: GOP scanout imported cid=%u bo=%u bytes=%llu va=0x%llx pa0=0x%llx\n",
-								           clientId_, resp.boHandle,
-								           static_cast<unsigned long long>(resp.mappedBytes),
-								           static_cast<unsigned long long>(resp.gpuVa),
-								           static_cast<unsigned long long>(pa0));
+								needLogGop = true;
 							} else if (!firstImportLogged_ || req.sizeBytes >= (256ULL << 20U)) {
 								firstImportLogged_ = true;
-								NVACC_INFO("NvidiaGpu: import cid=%u bo=%u bytes=%llu va=0x%llx ro=%d big64k=%llu\n",
-								           clientId_, resp.boHandle,
-								           static_cast<unsigned long long>(resp.mappedBytes),
-								           static_cast<unsigned long long>(resp.gpuVa),
-								           readOnlyFallback ? 1 : 0,
-								           static_cast<unsigned long long>(core->gmmu().mappedBigPages64K()));
+								needLogImp = true;
 							}
 						}
+						owner_->unlockMem();
+						if (resp.status == NNV_OK) {
+							owner_->invalidateTlbIfDirty(core);
+						}
 					}
-					owner_->unlock();
+					if (needLogGop) {
+						NVACC_INFO("NvidiaGpu: GOP scanout imported cid=%u bo=%u bytes=%llu va=0x%llx pa0=0x%llx\n",
+						           clientId_, resp.boHandle,
+						           static_cast<unsigned long long>(resp.mappedBytes),
+						           static_cast<unsigned long long>(resp.gpuVa),
+						           static_cast<unsigned long long>(pa0));
+					} else if (needLogImp) {
+						NVACC_INFO("NvidiaGpu: import cid=%u bo=%u bytes=%llu va=0x%llx ro=%d big64k=%llu\n",
+						           clientId_, resp.boHandle,
+						           static_cast<unsigned long long>(resp.mappedBytes),
+						           static_cast<unsigned long long>(resp.gpuVa),
+						           readOnlyFallback ? 1 : 0,
+						           static_cast<unsigned long long>(big64k));
+					}
 					if (resp.status != NNV_OK) {
 						releaseUserImport(ic, cpuVirt, req.sizeBytes);
 					}
@@ -1203,15 +1287,112 @@ IOReturn AGXDeviceUserClient::externalMethod(
 		return kIOReturnSuccess;
 	}
 
-	owner_->lock();
 	unixnu::nv::NvidiaAcceleratorCore *core = owner_->activeCore();
 	if (!core || !core->isAttached()) {
-		owner_->unlock();
 		return kIOReturnNotReady;
 	}
+
+	const bool cmoElided = core->memory().cpuCmoElided();
+	size_t outLen = args->structureOutputSize;
+	int rc = NNV_OK;
+
+	// Hot path: submitGpfifo acquires only submitLock_ (+ brief chanLock_ lookup) and NEVER
+	// contends with memLock_, runlistLock_, teardownChannelHw, or submitRunlist.
+	if (selector == NNV_SEL_SUBMIT_GPFIFO) {
+		if (!args->structureInput || args->structureInputSize != sizeof(NativeNvidiaSubmitReq) ||
+		    !args->structureOutput || outLen < sizeof(NativeNvidiaSubmitResp)) {
+			return kIOReturnBadArgument;
+		}
+		NativeNvidiaSubmitReq req{};
+		NativeNvidiaSubmitResp resp{};
+		memcpy(&req, args->structureInput, sizeof(req));
+		uint32_t engineClass = 0U;
+		if (req.hdr.abiVersion != NATIVE_NV_ABI_VERSION) {
+			rc = NNV_ERR_VERSION_MISMATCH;
+		} else if (req.hdr.selector != selector || req.hdr.structSize != sizeof(req)) {
+			rc = NNV_ERR_INVALID_ARG;
+		} else {
+			rc = core->channels().submitGpfifo(req.channelHandle, req.entries, req.entryCount,
+			                                   req.fenceValue, &resp.gpPut, clientId_, true, &engineClass);
+		}
+		resp.status = rc;
+		resp.submittedFence = req.fenceValue;
+		memcpy(args->structureOutput, &resp, sizeof(resp));
+		outLen = sizeof(resp);
+		if (rc == NNV_OK) {
+			const unixnu::nv::NvidiaHal *hal = core->hal();
+			const bool isGr = hal &&
+				(engineClass == hal->caps().class3d || engineClass == hal->caps().classCompute);
+			owner_->lockPerf();
+			owner_->recordGpuSubmitLocked(core, isGr);
+			owner_->unlockPerf();
+			if (!firstSubmitLogged_) {
+				firstSubmitLogged_ = true;
+				NVACC_LOG("NvidiaGpu: first submit cid=%u\n", clientId_);
+			}
+		}
+		args->structureOutputSize = static_cast<uint32_t>(outLen);
+		return kIOReturnSuccess;
+	}
+
+	// Channel lifecycle & priority selectors manage runlistLock_ -> submitLock_ -> chanLock_ -> memLock_
+	// internally and release submitLock_/chanLock_/memLock_ before any hardware IODelay.
+	if (selector == NNV_SEL_CREATE_CHANNEL ||
+	    selector == NNV_SEL_DESTROY_CHANNEL ||
+	    selector == NNV_SEL_SET_PRIORITY) {
+		rc = core->client().dispatchForClient(
+			clientId_, selector,
+			args->structureInput, args->structureInputSize,
+			args->structureOutput, &outLen);
+		if (selector == NNV_SEL_SET_PRIORITY && rc == NNV_OK && args->structureInput &&
+		    args->structureInputSize == sizeof(NativeNvidiaSetPriorityReq) &&
+		    args->structureOutput && outLen >= sizeof(NativeNvidiaSetPriorityResp)) {
+			NativeNvidiaSetPriorityReq req{};
+			NativeNvidiaSetPriorityResp resp{};
+			memcpy(&req, args->structureInput, sizeof(req));
+			memcpy(&resp, args->structureOutput, sizeof(resp));
+			if (req.channelId == NNV_PRIO_ALL_CHANNELS) {
+				defaultPriority_ = resp.appliedPriority;
+				defaultTimesliceUs_ = resp.appliedTimesliceUs;
+			}
+		}
+		if (selector == NNV_SEL_CREATE_CHANNEL && rc == NNV_OK && !firstChannelLogged_) {
+			firstChannelLogged_ = true;
+			NVACC_LOG("NvidiaGpu: first channel create cid=%u\n", clientId_);
+		}
+		args->structureOutputSize = static_cast<uint32_t>(outLen);
+		if (outLen > 0U && args->structureOutput != nullptr) {
+			return kIOReturnSuccess;
+		}
+		return nvStatusToIoReturn(rc);
+	}
+
+	// Lock-free read-only selectors.
+	if (selector == NNV_SEL_QUERY_CAPS || selector == NNV_SEL_WAIT_FENCE) {
+		rc = core->client().dispatchForClient(
+			clientId_, selector,
+			args->structureInput, args->structureInputSize,
+			args->structureOutput, &outLen);
+		if (selector == NNV_SEL_QUERY_CAPS && rc == NNV_OK && args->structureOutput &&
+		    outLen >= sizeof(NativeNvidiaCaps)) {
+			auto *caps = static_cast<NativeNvidiaCaps *>(args->structureOutput);
+			if (caps->ioCoherent != 0U) {
+				caps->ioCoherent |= NNV_CAPS_IOCOH_COHERENT;
+				if (cmoElided) {
+					caps->ioCoherent |= NNV_CAPS_IOCOH_NO_CPU_CMO;
+				}
+			}
+		}
+		args->structureOutputSize = static_cast<uint32_t>(outLen);
+		if (outLen > 0U && args->structureOutput != nullptr) {
+			return kIOReturnSuccess;
+		}
+		return nvStatusToIoReturn(rc);
+	}
+
+	// Memory selectors acquire only memLock_ (never contending with submitGpfifo or runlistLock_).
 	uint32_t syncFlags = 0U;
 	bool syncCpuOnly = false;
-	const bool cmoElided = core->memory().cpuCmoElided();
 	if (selector == NNV_SEL_SYNC_BO && args->structureInput &&
 	    args->structureInputSize == sizeof(NativeNvidiaSyncBoReq)) {
 		NativeNvidiaSyncBoReq sreq{};
@@ -1219,62 +1400,27 @@ IOReturn AGXDeviceUserClient::externalMethod(
 		syncFlags = sreq.syncFlags;
 		syncCpuOnly = (syncFlags & NNV_SYNC_FLAG_CPU_ONLY) != 0U;
 		if (!cmoElided && !syncCpuOnly && (syncFlags & NNV_SYNC_FLAG_FOR_CPU) != 0U) {
-			core->flushGpuL2(false);
+			owner_->flushL2Coalesced(core, false);
 		}
 	}
-	size_t outLen = args->structureOutputSize;
-	int rc = core->client().dispatchForClient(
-		clientId_,
-		selector,
-		args->structureInput,
-		args->structureInputSize,
-		args->structureOutput,
-		&outLen);
-	if (!cmoElided && selector == NNV_SEL_SYNC_BO && rc == NNV_OK && !syncCpuOnly &&
-	    (syncFlags & NNV_SYNC_FLAG_FOR_GPU) != 0U) {
-		core->flushGpuL2(true);
-	}
-	if (selector == NNV_SEL_QUERY_CAPS && rc == NNV_OK && args->structureOutput &&
-	    outLen >= sizeof(NativeNvidiaCaps)) {
-		auto *caps = static_cast<NativeNvidiaCaps *>(args->structureOutput);
-		if (caps->ioCoherent != 0U) {
-			caps->ioCoherent |= NNV_CAPS_IOCOH_COHERENT;
-			if (cmoElided) {
-				caps->ioCoherent |= NNV_CAPS_IOCOH_NO_CPU_CMO;
-			}
-		}
-	}
+
+	owner_->lockMem();
+	rc = core->client().dispatchForClient(
+		clientId_, selector,
+		args->structureInput, args->structureInputSize,
+		args->structureOutput, &outLen);
+	owner_->unlockMem();
+
 	if (selector == NNV_SEL_MAP_BO || selector == NNV_SEL_UNMAP_BO) {
-		core->invalidateTlbIfDirty();
+		owner_->invalidateTlbIfDirty(core);
 	}
-	if (selector == NNV_SEL_SUBMIT_GPFIFO && rc == NNV_OK && args->structureInput &&
-	    args->structureInputSize == sizeof(NativeNvidiaSubmitReq)) {
-		NativeNvidiaSubmitReq sreq{};
-		memcpy(&sreq, args->structureInput, sizeof(sreq));
-		const unixnu::nv::NvidiaChannelSlot *ch = core->channels().findChannel(sreq.channelHandle);
-		const unixnu::nv::NvidiaHal *hal = core->hal();
-		const bool isGr = (ch && hal) &&
-			(ch->engineClass == hal->caps().class3d || ch->engineClass == hal->caps().classCompute);
-		owner_->recordGpuSubmitLocked(core, isGr);
-	}
-	bool logCh = (selector == NNV_SEL_CREATE_CHANNEL && rc == NNV_OK && !firstChannelLogged_);
-	bool logSub = (selector == NNV_SEL_SUBMIT_GPFIFO && rc == NNV_OK && !firstSubmitLogged_);
-	if (logCh) firstChannelLogged_ = true;
-	if (logSub) firstSubmitLogged_ = true;
-	owner_->unlock();
-
-	// CMO-elided mode: the BO lookup/validation above was cheap (no dc civac); do the GA10B
-	// L2 flush outside the global ioLock_ so it never serializes behind alloc/map/submit.
-	if (cmoElided && selector == NNV_SEL_SYNC_BO && rc == NNV_OK && !syncCpuOnly &&
+	if (selector == NNV_SEL_SYNC_BO && rc == NNV_OK && !syncCpuOnly &&
 	    (syncFlags & (NNV_SYNC_FLAG_FOR_GPU | NNV_SYNC_FLAG_FOR_CPU)) != 0U) {
-		owner_->flushL2Coalesced(core, (syncFlags & NNV_SYNC_FLAG_FOR_GPU) != 0U);
-	}
-
-	if (logCh) {
-		NVACC_LOG("NvidiaGpu: first channel create cid=%u\n", clientId_);
-	}
-	if (logSub) {
-		NVACC_LOG("NvidiaGpu: first submit cid=%u\n", clientId_);
+		if (!cmoElided && (syncFlags & NNV_SYNC_FLAG_FOR_GPU) != 0U) {
+			owner_->flushL2Coalesced(core, true);
+		} else if (cmoElided) {
+			owner_->flushL2Coalesced(core, (syncFlags & NNV_SYNC_FLAG_FOR_GPU) != 0U);
+		}
 	}
 
 	args->structureOutputSize = static_cast<uint32_t>(outLen);
@@ -1300,18 +1446,17 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
 		*options = kIOMapAnywhere | (nvacc_gop_wc_enabled() ? kIOMapWriteCombineCache : kIOMapInhibitCache);
 		return kIOReturnSuccess;
 	}
-	owner_->lock();
 	unixnu::nv::NvidiaAcceleratorCore *core = owner_->activeCore();
 	if (!core || !core->isAttached()) {
-		owner_->unlock();
 		return kIOReturnNotReady;
 	}
 	if (type == kNvFenceMemType) {
+		owner_->lockMem();
 		auto *desc = static_cast<IOMemoryDescriptor *>(core->memory().fencePageBackingObj());
 		if (desc) {
 			desc->retain();
 		}
-		owner_->unlock();
+		owner_->unlockMem();
 		if (!desc) {
 			return kIOReturnNotReady;
 		}
@@ -1321,13 +1466,14 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
 	}
 	if ((type & NATIVE_NV_BO_MEM_TYPE_FLAG) != 0U) {
 		uint32_t boHandle = type & ~NATIVE_NV_BO_MEM_TYPE_FLAG;
+		owner_->lockMem();
 		const unixnu::nv::NvidiaBoRecord *bo = core->memory().findBo(boHandle);
 		IOMemoryDescriptor *desc = nullptr;
 		if (bo && bo->ownerClientId == clientId_ && !bo->imported && bo->backingObj) {
 			desc = static_cast<IOMemoryDescriptor *>(bo->backingObj);
 			desc->retain();
 		}
-		owner_->unlock();
+		owner_->unlockMem();
 		if (!desc) {
 			return kIOReturnNotFound;
 		}
@@ -1335,7 +1481,6 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
 		*memory = desc;
 		return kIOReturnSuccess;
 	}
-	owner_->unlock();
 	return kIOReturnUnsupported;
 }
 #endif

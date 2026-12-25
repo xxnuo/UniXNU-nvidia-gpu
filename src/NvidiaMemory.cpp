@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Buffer object manager implementation.
+// Buffer object manager implementation with O(1) handle/VA hash indices and free-slot stacks.
 
 #include "NvidiaMemory.h"
 
@@ -9,6 +9,241 @@ namespace unixnu::nv {
 
 static uint64_t alignUp(uint64_t v, uint64_t a) {
 	return (v + a - 1ULL) & ~(a - 1ULL);
+}
+
+uint32_t NvidiaMemoryManager::hashBoHandle(uint32_t handle) {
+	return (handle * 0x9E3779B1U) & kHashMask;
+}
+
+uint32_t NvidiaMemoryManager::hashGpuVa(uint64_t gpuVa) {
+	uint32_t mixed = static_cast<uint32_t>((gpuVa >> 12U) ^ (gpuVa >> 27U) ^ (gpuVa >> 42U));
+	return (mixed * 0x9E3779B1U) & kHashMask;
+}
+
+uint32_t NvidiaMemoryManager::allocNextHandle() {
+	uint32_t h = nextHandle_++;
+	if (h == 0U) {
+		h = nextHandle_++;
+	}
+	return h;
+}
+
+void NvidiaMemoryManager::resetIndices() {
+	memset(boHash_, 0, sizeof(boHash_));
+	memset(mapVaHash_, 0, sizeof(mapVaHash_));
+	for (uint32_t i = 0U; i < NNV_MAX_BOS; ++i) {
+		freeBoSlots_[i] = NNV_MAX_BOS - 1U - i;
+	}
+	freeBoTop_ = NNV_MAX_BOS;
+	for (uint32_t i = 0U; i < NNV_MAX_MAPPINGS; ++i) {
+		freeMapSlots_[i] = NNV_MAX_MAPPINGS - 1U - i;
+	}
+	freeMapTop_ = NNV_MAX_MAPPINGS;
+	liveBoCount_ = 0U;
+	liveMapCount_ = 0U;
+}
+
+int NvidiaMemoryManager::allocBoSlot() {
+	if (freeBoTop_ == 0U) {
+		return -1;
+	}
+	return static_cast<int>(freeBoSlots_[--freeBoTop_]);
+}
+
+void NvidiaMemoryManager::releaseBoSlot(uint32_t slot) {
+	if (slot < NNV_MAX_BOS && freeBoTop_ < NNV_MAX_BOS) {
+		freeBoSlots_[freeBoTop_++] = slot;
+	}
+	if (liveBoCount_ > 0U) {
+		--liveBoCount_;
+	}
+}
+
+int NvidiaMemoryManager::allocMapSlot() {
+	if (freeMapTop_ == 0U) {
+		return -1;
+	}
+	return static_cast<int>(freeMapSlots_[--freeMapTop_]);
+}
+
+void NvidiaMemoryManager::releaseMapSlot(uint32_t slot) {
+	if (slot < NNV_MAX_MAPPINGS && freeMapTop_ < NNV_MAX_MAPPINGS) {
+		freeMapSlots_[freeMapTop_++] = slot;
+	}
+	if (liveMapCount_ > 0U) {
+		--liveMapCount_;
+	}
+}
+
+int NvidiaMemoryManager::findBoSlot(uint32_t boHandle) const {
+	if (boHandle == 0U) {
+		return -1;
+	}
+	uint32_t idx = hashBoHandle(boHandle);
+	for (uint32_t probes = 0U; probes < kHashCap; ++probes) {
+		uint32_t entry = boHash_[idx];
+		if (entry == 0U) {
+			return -1;
+		}
+		uint32_t slot = entry - 1U;
+		if (bos_[slot].inUse && bos_[slot].handle == boHandle) {
+			return static_cast<int>(slot);
+		}
+		idx = (idx + 1U) & kHashMask;
+	}
+	return -1;
+}
+
+void NvidiaMemoryManager::boHashInsert(uint32_t handle, uint32_t slot) {
+	uint32_t idx = hashBoHandle(handle);
+	for (uint32_t probes = 0U; probes < kHashCap; ++probes) {
+		if (boHash_[idx] == 0U) {
+			boHash_[idx] = slot + 1U;
+			return;
+		}
+		idx = (idx + 1U) & kHashMask;
+	}
+}
+
+void NvidiaMemoryManager::boHashRemove(uint32_t handle) {
+	if (handle == 0U) {
+		return;
+	}
+	uint32_t idx = hashBoHandle(handle);
+	uint32_t found = kHashCap;
+	for (uint32_t probes = 0U; probes < kHashCap; ++probes) {
+		uint32_t entry = boHash_[idx];
+		if (entry == 0U) {
+			return;
+		}
+		if (bos_[entry - 1U].handle == handle) {
+			found = idx;
+			break;
+		}
+		idx = (idx + 1U) & kHashMask;
+	}
+	if (found == kHashCap) {
+		return;
+	}
+	// Knuth Algorithm R backward-shift deletion: zero tombstones even under unbounded churn.
+	uint32_t i = found;
+	for (;;) {
+		uint32_t j = (i + 1U) & kHashMask;
+		for (;;) {
+			uint32_t entryJ = boHash_[j];
+			if (entryJ == 0U) {
+				boHash_[i] = 0U;
+				return;
+			}
+			uint32_t k = hashBoHandle(bos_[entryJ - 1U].handle);
+			bool kInOpenClosed = (i <= j) ? (k > i && k <= j) : (k > i || k <= j);
+			if (!kInOpenClosed) {
+				break;
+			}
+			j = (j + 1U) & kHashMask;
+		}
+		boHash_[i] = boHash_[j];
+		i = j;
+	}
+}
+
+int NvidiaMemoryManager::findMapSlot(uint64_t gpuVa, uint64_t lengthBytes) const {
+	if (gpuVa == 0ULL) {
+		return -1;
+	}
+	uint32_t idx = hashGpuVa(gpuVa);
+	for (uint32_t probes = 0U; probes < kHashCap; ++probes) {
+		uint32_t entry = mapVaHash_[idx];
+		if (entry == 0U) {
+			return -1;
+		}
+		uint32_t slot = entry - 1U;
+		const NvidiaMappingRecord &m = maps_[slot];
+		if (m.inUse && m.gpuVa == gpuVa && (lengthBytes == 0ULL || m.lengthBytes == lengthBytes)) {
+			return static_cast<int>(slot);
+		}
+		idx = (idx + 1U) & kHashMask;
+	}
+	return -1;
+}
+
+void NvidiaMemoryManager::mapHashInsert(uint64_t gpuVa, uint32_t slot) {
+	uint32_t idx = hashGpuVa(gpuVa);
+	for (uint32_t probes = 0U; probes < kHashCap; ++probes) {
+		if (mapVaHash_[idx] == 0U) {
+			mapVaHash_[idx] = slot + 1U;
+			return;
+		}
+		idx = (idx + 1U) & kHashMask;
+	}
+}
+
+void NvidiaMemoryManager::mapHashRemove(uint64_t gpuVa, uint32_t slot) {
+	if (gpuVa == 0ULL) {
+		return;
+	}
+	uint32_t target = slot + 1U;
+	uint32_t idx = hashGpuVa(gpuVa);
+	uint32_t found = kHashCap;
+	for (uint32_t probes = 0U; probes < kHashCap; ++probes) {
+		uint32_t entry = mapVaHash_[idx];
+		if (entry == 0U) {
+			return;
+		}
+		if (entry == target) {
+			found = idx;
+			break;
+		}
+		idx = (idx + 1U) & kHashMask;
+	}
+	if (found == kHashCap) {
+		return;
+	}
+	uint32_t i = found;
+	for (;;) {
+		uint32_t j = (i + 1U) & kHashMask;
+		for (;;) {
+			uint32_t entryJ = mapVaHash_[j];
+			if (entryJ == 0U) {
+				mapVaHash_[i] = 0U;
+				return;
+			}
+			uint32_t k = hashGpuVa(maps_[entryJ - 1U].gpuVa);
+			bool kInOpenClosed = (i <= j) ? (k > i && k <= j) : (k > i || k <= j);
+			if (!kInOpenClosed) {
+				break;
+			}
+			j = (j + 1U) & kHashMask;
+		}
+		mapVaHash_[i] = mapVaHash_[j];
+		i = j;
+	}
+}
+
+void NvidiaMemoryManager::linkMapToBo(uint32_t boSlot, uint32_t mapSlot) {
+	NvidiaBoRecord &bo = bos_[boSlot];
+	NvidiaMappingRecord &m = maps_[mapSlot];
+	m.prevMapSlotPlus1 = 0U;
+	m.nextMapSlotPlus1 = bo.firstMapSlotPlus1;
+	if (bo.firstMapSlotPlus1 != 0U) {
+		maps_[bo.firstMapSlotPlus1 - 1U].prevMapSlotPlus1 = mapSlot + 1U;
+	}
+	bo.firstMapSlotPlus1 = mapSlot + 1U;
+}
+
+void NvidiaMemoryManager::unlinkMapFromBo(uint32_t boSlot, uint32_t mapSlot) {
+	NvidiaBoRecord &bo = bos_[boSlot];
+	NvidiaMappingRecord &m = maps_[mapSlot];
+	if (m.prevMapSlotPlus1 != 0U) {
+		maps_[m.prevMapSlotPlus1 - 1U].nextMapSlotPlus1 = m.nextMapSlotPlus1;
+	} else if (bo.firstMapSlotPlus1 == mapSlot + 1U) {
+		bo.firstMapSlotPlus1 = m.nextMapSlotPlus1;
+	}
+	if (m.nextMapSlotPlus1 != 0U) {
+		maps_[m.nextMapSlotPlus1 - 1U].prevMapSlotPlus1 = m.prevMapSlotPlus1;
+	}
+	m.prevMapSlotPlus1 = 0U;
+	m.nextMapSlotPlus1 = 0U;
 }
 
 NvidiaMemoryManager::~NvidiaMemoryManager() {
@@ -22,6 +257,7 @@ bool NvidiaMemoryManager::init(const NvidiaBoBackingOps &ops, NvidiaGmmu *gmmu) 
 	}
 	ops_  = ops;
 	gmmu_ = gmmu;
+	resetIndices();
 
 	uint64_t phys = 0ULL;
 	void *cpu = nullptr;
@@ -110,8 +346,9 @@ void NvidiaMemoryManager::shutdown() {
 			b = NvidiaBoRecord{};
 		}
 	}
-	allocatedBoBytes_ = 0ULL;
-	importedBoBytes_  = 0ULL;
+	resetIndices();
+	__atomic_store_n(&allocatedBoBytes_, 0ULL, __ATOMIC_RELEASE);
+	__atomic_store_n(&importedBoBytes_, 0ULL, __ATOMIC_RELEASE);
 	if (fencePage_) {
 		ops_.freeBo(ops_.ctx, fencePagePhys_, fencePage_, sizeof(NativeNvidiaFencePage));
 		fencePage_           = nullptr;
@@ -147,14 +384,8 @@ int NvidiaMemoryManager::allocBo(
 		return NNV_ERR_INVALID_ARG;
 	}
 	uint64_t allocSize = alignUp(sizeBytes, NNV_PAGE_SIZE_4K);
-	NvidiaBoRecord *slot = nullptr;
-	for (auto &b : bos_) {
-		if (!b.inUse) {
-			slot = &b;
-			break;
-		}
-	}
-	if (!slot) {
+	int slotIdx = allocBoSlot();
+	if (slotIdx < 0) {
 		return NNV_ERR_NO_MEMORY;
 	}
 	uint64_t phys = 0ULL;
@@ -164,6 +395,7 @@ int NvidiaMemoryManager::allocBo(
 		? ops_.allocBoEx(ops_.ctx, static_cast<size_t>(allocSize), static_cast<size_t>(align), &phys, &cpu, &backingObj)
 		: ops_.allocBo(ops_.ctx, static_cast<size_t>(allocSize), static_cast<size_t>(align), &phys, &cpu);
 	if (!ok || !cpu) {
+		freeBoSlots_[freeBoTop_++] = static_cast<uint32_t>(slotIdx);
 		return NNV_ERR_NO_MEMORY;
 	}
 	memset(cpu, 0, static_cast<size_t>(allocSize));
@@ -175,20 +407,24 @@ int NvidiaMemoryManager::allocBo(
 		nvCleanInvalidateRange(cpu, static_cast<size_t>(allocSize));
 	}
 
-	slot->inUse         = true;
-	slot->imported      = false;
-	slot->nonContig     = (ops_.getPhysPages4K != nullptr && backingObj != nullptr && allocSize > 16384ULL);
-	slot->handle        = nextHandle_++;
-	slot->ownerClientId = ownerClientId;
-	slot->mapCount      = 0U;
-	slot->memFlags      = memFlags;
-	slot->physAddr      = phys;
-	slot->cpuVirt       = cpu;
-	slot->backingObj    = backingObj;
-	slot->sizeBytes     = allocSize;
-	slot->importCtx     = nullptr;
-	slot->importRelease = nullptr;
-	allocatedBoBytes_  += allocSize;
+	NvidiaBoRecord *slot = &bos_[slotIdx];
+	slot->inUse             = true;
+	slot->imported          = false;
+	slot->nonContig         = (ops_.getPhysPages4K != nullptr && backingObj != nullptr && allocSize > 16384ULL);
+	slot->handle            = allocNextHandle();
+	slot->ownerClientId     = ownerClientId;
+	slot->mapCount          = 0U;
+	slot->memFlags          = memFlags;
+	slot->physAddr          = phys;
+	slot->cpuVirt           = cpu;
+	slot->backingObj        = backingObj;
+	slot->sizeBytes         = allocSize;
+	slot->importCtx         = nullptr;
+	slot->importRelease     = nullptr;
+	slot->firstMapSlotPlus1 = 0U;
+	boHashInsert(slot->handle, static_cast<uint32_t>(slotIdx));
+	++liveBoCount_;
+	__atomic_fetch_add(&allocatedBoBytes_, allocSize, __ATOMIC_RELEASE);
 
 	*handleOut = slot->handle;
 	if (allocBytesOut) *allocBytesOut = allocSize;
@@ -219,23 +455,20 @@ int NvidiaMemoryManager::importExternalPagesStream(
 	if (sizeBytes > maxImport) {
 		return NNV_ERR_INVALID_ARG;
 	}
-	NvidiaBoRecord *bslot = nullptr;
-	for (auto &b : bos_) {
-		if (!b.inUse) {
-			bslot = &b;
-			break;
-		}
-	}
-	NvidiaMappingRecord *mslot = nullptr;
-	for (auto &m : maps_) {
-		if (!m.inUse) {
-			mslot = &m;
-			break;
-		}
-	}
-	if (!bslot || !mslot) {
+	int bslotIdx = allocBoSlot();
+	if (bslotIdx < 0) {
 		return NNV_ERR_NO_MEMORY;
 	}
+	int mslotIdx = allocMapSlot();
+	if (mslotIdx < 0) {
+		freeBoSlots_[freeBoTop_++] = static_cast<uint32_t>(bslotIdx);
+		return NNV_ERR_NO_MEMORY;
+	}
+	auto returnSlots = [&]() {
+		freeMapSlots_[freeMapTop_++] = static_cast<uint32_t>(mslotIdx);
+		freeBoSlots_[freeBoTop_++] = static_cast<uint32_t>(bslotIdx);
+	};
+
 	const uint64_t len = sizeBytes;
 	const uint64_t guardBytes = (guardPagePhys_ != 0ULL) ? NNV_AUTO_VA_GUARD_BYTES : 0ULL;
 	uint64_t vaAlign = NNV_PAGE_SIZE_4K;
@@ -245,8 +478,10 @@ int NvidiaMemoryManager::importExternalPagesStream(
 	uint64_t va = 0ULL;
 	if (!gmmu_->allocVa(len + guardBytes, vaAlign, &va)) {
 		if (vaAlign != NNV_PAGE_SIZE_4K && !gmmu_->allocVa(len + guardBytes, NNV_PAGE_SIZE_4K, &va)) {
+			returnSlots();
 			return NNV_ERR_NO_MEMORY;
 		} else if (vaAlign == NNV_PAGE_SIZE_4K) {
+			returnSlots();
 			return NNV_ERR_NO_MEMORY;
 		}
 	}
@@ -286,6 +521,7 @@ int NvidiaMemoryManager::importExternalPagesStream(
 			(void)gmmu_->unmapRange(va, mappedPages * NNV_PAGE_SIZE_4K);
 		}
 		gmmu_->freeVa(va, len + guardBytes);
+		returnSlots();
 		return rc;
 	}
 	if (guardBytes > 0ULL) {
@@ -293,6 +529,7 @@ int NvidiaMemoryManager::importExternalPagesStream(
 		if (rc != NNV_OK) {
 			(void)gmmu_->unmapRange(va, len);
 			gmmu_->freeVa(va, len + guardBytes);
+			returnSlots();
 			return rc;
 		}
 	}
@@ -300,22 +537,24 @@ int NvidiaMemoryManager::importExternalPagesStream(
 		nvCleanInvalidateRange(cpuVirt, static_cast<size_t>(len));
 	}
 
-	bslot->inUse         = true;
-	bslot->imported      = true;
-	bslot->nonContig     = true;
-	bslot->handle        = nextHandle_++;
-	bslot->ownerClientId = ownerClientId;
-	bslot->mapCount      = 1U;
-	bslot->memFlags      = ((memFlags & NNV_MEM_FLAG_GOP_SCANOUT) != 0U)
+	NvidiaBoRecord *bslot = &bos_[bslotIdx];
+	NvidiaMappingRecord *mslot = &maps_[mslotIdx];
+	bslot->inUse             = true;
+	bslot->imported          = true;
+	bslot->nonContig         = true;
+	bslot->handle            = allocNextHandle();
+	bslot->ownerClientId     = ownerClientId;
+	bslot->mapCount          = 1U;
+	bslot->memFlags          = ((memFlags & NNV_MEM_FLAG_GOP_SCANOUT) != 0U)
 		? (memFlags & ~NNV_MEM_FLAG_COHERENT)
 		: (memFlags | NNV_MEM_FLAG_COHERENT);
-	bslot->physAddr      = phys0;
-	bslot->cpuVirt       = cpuVirt;
-	bslot->backingObj    = nullptr;
-	bslot->sizeBytes     = len;
-	bslot->importCtx     = importCtx;
-	bslot->importRelease = releaseCb;
-	importedBoBytes_    += len;
+	bslot->physAddr          = phys0;
+	bslot->cpuVirt           = cpuVirt;
+	bslot->backingObj        = nullptr;
+	bslot->sizeBytes         = len;
+	bslot->importCtx         = importCtx;
+	bslot->importRelease     = releaseCb;
+	bslot->firstMapSlotPlus1 = 0U;
 
 	mslot->inUse           = true;
 	mslot->vaAutoAllocated = true;
@@ -323,6 +562,13 @@ int NvidiaMemoryManager::importExternalPagesStream(
 	mslot->gpuVa           = va;
 	mslot->lengthBytes     = len;
 	mslot->guardBytes      = guardBytes;
+
+	boHashInsert(bslot->handle, static_cast<uint32_t>(bslotIdx));
+	mapHashInsert(va, static_cast<uint32_t>(mslotIdx));
+	linkMapToBo(static_cast<uint32_t>(bslotIdx), static_cast<uint32_t>(mslotIdx));
+	++liveBoCount_;
+	++liveMapCount_;
+	__atomic_fetch_add(&importedBoBytes_, len, __ATOMIC_RELEASE);
 
 	*handleOut = bslot->handle;
 	*gpuVaOut  = va;
@@ -372,62 +618,67 @@ int NvidiaMemoryManager::importExternalPages(
 }
 
 const NvidiaBoRecord *NvidiaMemoryManager::findBo(uint32_t boHandle) const {
-	if (boHandle == 0U) {
-		return nullptr;
-	}
-	for (const auto &b : bos_) {
-		if (b.inUse && b.handle == boHandle) {
-			return &b;
-		}
-	}
-	return nullptr;
+	int slot = findBoSlot(boHandle);
+	return (slot >= 0) ? &bos_[slot] : nullptr;
+}
+
+const NvidiaMappingRecord *NvidiaMemoryManager::findMap(uint64_t gpuVa, uint64_t lengthBytes) const {
+	int slot = findMapSlot(gpuVa, lengthBytes);
+	return (slot >= 0) ? &maps_[slot] : nullptr;
 }
 
 int NvidiaMemoryManager::freeBo(uint32_t boHandle, uint32_t ownerClientId, bool enforceOwner) {
-	for (auto &b : bos_) {
-		if (b.inUse && b.handle == boHandle) {
-			if (enforceOwner && b.ownerClientId != ownerClientId) {
-				return NNV_ERR_NOT_FOUND;
-			}
-			if (b.imported && b.mapCount != 0U) {
-				for (auto &m : maps_) {
-					if (m.inUse && m.boHandle == b.handle) {
-						if (gmmu_) {
-							(void)gmmu_->unmapRange(m.gpuVa, m.lengthBytes + m.guardBytes);
-							if (m.vaAutoAllocated) {
-								gmmu_->freeVa(m.gpuVa, m.lengthBytes + m.guardBytes);
-							}
-						}
-						m = NvidiaMappingRecord{};
-						if (b.mapCount > 0U) b.mapCount--;
-					}
+	int slotIdx = findBoSlot(boHandle);
+	if (slotIdx < 0) {
+		return NNV_ERR_NOT_FOUND;
+	}
+	NvidiaBoRecord &b = bos_[slotIdx];
+	if (enforceOwner && b.ownerClientId != ownerClientId) {
+		return NNV_ERR_NOT_FOUND;
+	}
+	if (b.imported && b.mapCount != 0U) {
+		while (b.firstMapSlotPlus1 != 0U) {
+			uint32_t mapSlot = b.firstMapSlotPlus1 - 1U;
+			NvidiaMappingRecord &m = maps_[mapSlot];
+			if (gmmu_) {
+				(void)gmmu_->unmapRange(m.gpuVa, m.lengthBytes + m.guardBytes);
+				if (m.vaAutoAllocated) {
+					gmmu_->freeVa(m.gpuVa, m.lengthBytes + m.guardBytes);
 				}
 			}
-			if (b.mapCount != 0U) {
-				return NNV_ERR_BUSY;
-			}
-			if (b.imported) {
-				if (importedBoBytes_ >= b.sizeBytes) {
-					importedBoBytes_ -= b.sizeBytes;
-				} else {
-					importedBoBytes_ = 0ULL;
-				}
-				if (b.importRelease) {
-					b.importRelease(b.importCtx, b.cpuVirt, b.sizeBytes);
-				}
-			} else {
-				if (allocatedBoBytes_ >= b.sizeBytes) {
-					allocatedBoBytes_ -= b.sizeBytes;
-				} else {
-					allocatedBoBytes_ = 0ULL;
-				}
-				ops_.freeBo(ops_.ctx, b.physAddr, b.cpuVirt, static_cast<size_t>(b.sizeBytes));
-			}
-			b = NvidiaBoRecord{};
-			return NNV_OK;
+			mapHashRemove(m.gpuVa, mapSlot);
+			unlinkMapFromBo(static_cast<uint32_t>(slotIdx), mapSlot);
+			m = NvidiaMappingRecord{};
+			releaseMapSlot(mapSlot);
+			if (b.mapCount > 0U) b.mapCount--;
 		}
 	}
-	return NNV_ERR_NOT_FOUND;
+	if (b.mapCount != 0U) {
+		return NNV_ERR_BUSY;
+	}
+	uint64_t sz = b.sizeBytes;
+	bool imported = b.imported;
+	void (*rel)(void *, void *, uint64_t) = b.importRelease;
+	void *impCtx = b.importCtx;
+	void *cpu = b.cpuVirt;
+	uint64_t phys = b.physAddr;
+
+	boHashRemove(b.handle);
+	b = NvidiaBoRecord{};
+	releaseBoSlot(static_cast<uint32_t>(slotIdx));
+
+	if (imported) {
+		uint64_t prev = __atomic_load_n(&importedBoBytes_, __ATOMIC_RELAXED);
+		__atomic_store_n(&importedBoBytes_, (prev >= sz) ? (prev - sz) : 0ULL, __ATOMIC_RELEASE);
+		if (rel) {
+			rel(impCtx, cpu, sz);
+		}
+	} else {
+		uint64_t prev = __atomic_load_n(&allocatedBoBytes_, __ATOMIC_RELAXED);
+		__atomic_store_n(&allocatedBoBytes_, (prev >= sz) ? (prev - sz) : 0ULL, __ATOMIC_RELEASE);
+		ops_.freeBo(ops_.ctx, phys, cpu, static_cast<size_t>(sz));
+	}
+	return NNV_OK;
 }
 
 int NvidiaMemoryManager::mapBo(
@@ -444,16 +695,11 @@ int NvidiaMemoryManager::mapBo(
 	if (!gmmu_ || !gpuVaOut) {
 		return NNV_ERR_INVALID_ARG;
 	}
-	NvidiaBoRecord *bo = nullptr;
-	for (auto &b : bos_) {
-		if (b.inUse && b.handle == boHandle) {
-			bo = &b;
-			break;
-		}
-	}
-	if (!bo) {
+	int boSlotIdx = findBoSlot(boHandle);
+	if (boSlotIdx < 0) {
 		return NNV_ERR_NOT_FOUND;
 	}
+	NvidiaBoRecord *bo = &bos_[boSlotIdx];
 	if (enforceOwner && bo->ownerClientId != ownerClientId) {
 		return NNV_ERR_NOT_FOUND;
 	}
@@ -469,14 +715,8 @@ int NvidiaMemoryManager::mapBo(
 	}
 	uint32_t pgSz = (pageSizeBytes == 0U) ? NNV_PAGE_SIZE_4K : pageSizeBytes;
 
-	NvidiaMappingRecord *mslot = nullptr;
-	for (auto &m : maps_) {
-		if (!m.inUse) {
-			mslot = &m;
-			break;
-		}
-	}
-	if (!mslot) {
+	int mslotIdx = allocMapSlot();
+	if (mslotIdx < 0) {
 		return NNV_ERR_NO_MEMORY;
 	}
 
@@ -493,9 +733,11 @@ int NvidiaMemoryManager::mapBo(
 		if (!gmmu_->allocVa(len + guardBytes, align, &va)) {
 			if (align == NNV_PAGE_SIZE_2M && pgSz != NNV_PAGE_SIZE_2M) {
 				if (!gmmu_->allocVa(len + guardBytes, pgSz, &va)) {
+					freeMapSlots_[freeMapTop_++] = static_cast<uint32_t>(mslotIdx);
 					return NNV_ERR_NO_MEMORY;
 				}
 			} else {
+				freeMapSlots_[freeMapTop_++] = static_cast<uint32_t>(mslotIdx);
 				return NNV_ERR_NO_MEMORY;
 			}
 		}
@@ -539,6 +781,7 @@ int NvidiaMemoryManager::mapBo(
 		if (vaAuto) {
 			gmmu_->freeVa(va, len + guardBytes);
 		}
+		freeMapSlots_[freeMapTop_++] = static_cast<uint32_t>(mslotIdx);
 		return rc;
 	}
 	if (guardBytes > 0ULL) {
@@ -548,15 +791,21 @@ int NvidiaMemoryManager::mapBo(
 			if (vaAuto) {
 				gmmu_->freeVa(va, len + guardBytes);
 			}
+			freeMapSlots_[freeMapTop_++] = static_cast<uint32_t>(mslotIdx);
 			return rc;
 		}
 	}
+
+	NvidiaMappingRecord *mslot = &maps_[mslotIdx];
 	mslot->inUse           = true;
 	mslot->vaAutoAllocated = vaAuto;
 	mslot->boHandle        = boHandle;
 	mslot->gpuVa           = va;
 	mslot->lengthBytes     = len;
 	mslot->guardBytes      = guardBytes;
+	mapHashInsert(va, static_cast<uint32_t>(mslotIdx));
+	linkMapToBo(static_cast<uint32_t>(boSlotIdx), static_cast<uint32_t>(mslotIdx));
+	++liveMapCount_;
 	bo->mapCount++;
 
 	*gpuVaOut = va;
@@ -568,32 +817,34 @@ int NvidiaMemoryManager::unmapBo(uint64_t gpuVa, uint64_t lengthBytes, uint32_t 
 	if (!gmmu_ || gpuVa == 0ULL) {
 		return NNV_ERR_INVALID_ARG;
 	}
-	for (auto &m : maps_) {
-		if (m.inUse && m.gpuVa == gpuVa && (lengthBytes == 0ULL || m.lengthBytes == lengthBytes)) {
-			if (enforceOwner) {
-				const NvidiaBoRecord *bo = findBo(m.boHandle);
-				if (!bo || bo->ownerClientId != ownerClientId) {
-					return NNV_ERR_NOT_FOUND;
-				}
-			}
-			int rc = gmmu_->unmapRange(m.gpuVa, m.lengthBytes + m.guardBytes);
-			if (rc != NNV_OK) {
-				return rc;
-			}
-			if (m.vaAutoAllocated) {
-				gmmu_->freeVa(m.gpuVa, m.lengthBytes + m.guardBytes);
-			}
-			for (auto &b : bos_) {
-				if (b.inUse && b.handle == m.boHandle && b.mapCount > 0U) {
-					b.mapCount--;
-					break;
-				}
-			}
-			m = NvidiaMappingRecord{};
-			return NNV_OK;
+	int mapSlotIdx = findMapSlot(gpuVa, lengthBytes);
+	if (mapSlotIdx < 0) {
+		return NNV_ERR_NOT_FOUND;
+	}
+	NvidiaMappingRecord &m = maps_[mapSlotIdx];
+	int boSlotIdx = findBoSlot(m.boHandle);
+	if (enforceOwner) {
+		if (boSlotIdx < 0 || bos_[boSlotIdx].ownerClientId != ownerClientId) {
+			return NNV_ERR_NOT_FOUND;
 		}
 	}
-	return NNV_ERR_NOT_FOUND;
+	int rc = gmmu_->unmapRange(m.gpuVa, m.lengthBytes + m.guardBytes);
+	if (rc != NNV_OK) {
+		return rc;
+	}
+	if (m.vaAutoAllocated) {
+		gmmu_->freeVa(m.gpuVa, m.lengthBytes + m.guardBytes);
+	}
+	mapHashRemove(m.gpuVa, static_cast<uint32_t>(mapSlotIdx));
+	if (boSlotIdx >= 0) {
+		unlinkMapFromBo(static_cast<uint32_t>(boSlotIdx), static_cast<uint32_t>(mapSlotIdx));
+		if (bos_[boSlotIdx].mapCount > 0U) {
+			bos_[boSlotIdx].mapCount--;
+		}
+	}
+	m = NvidiaMappingRecord{};
+	releaseMapSlot(static_cast<uint32_t>(mapSlotIdx));
+	return NNV_OK;
 }
 
 int NvidiaMemoryManager::syncBo(
@@ -630,65 +881,66 @@ void NvidiaMemoryManager::freeAllForClient(uint32_t ownerClientId) {
 	if (ownerClientId == 0U) {
 		return;
 	}
-	for (auto &b : bos_) {
+	for (uint32_t slotIdx = 0U; slotIdx < NNV_MAX_BOS; ++slotIdx) {
+		NvidiaBoRecord &b = bos_[slotIdx];
 		if (!b.inUse || b.ownerClientId != ownerClientId) {
 			continue;
 		}
-		for (auto &m : maps_) {
-			if (m.inUse && m.boHandle == b.handle) {
-				if (gmmu_) {
-					(void)gmmu_->unmapRange(m.gpuVa, m.lengthBytes + m.guardBytes);
-					if (m.vaAutoAllocated) {
-						gmmu_->freeVa(m.gpuVa, m.lengthBytes + m.guardBytes);
-					}
+		while (b.firstMapSlotPlus1 != 0U) {
+			uint32_t mapSlot = b.firstMapSlotPlus1 - 1U;
+			NvidiaMappingRecord &m = maps_[mapSlot];
+			if (gmmu_) {
+				(void)gmmu_->unmapRange(m.gpuVa, m.lengthBytes + m.guardBytes);
+				if (m.vaAutoAllocated) {
+					gmmu_->freeVa(m.gpuVa, m.lengthBytes + m.guardBytes);
 				}
-				m = NvidiaMappingRecord{};
 			}
+			mapHashRemove(m.gpuVa, mapSlot);
+			unlinkMapFromBo(slotIdx, mapSlot);
+			m = NvidiaMappingRecord{};
+			releaseMapSlot(mapSlot);
 		}
 		b.mapCount = 0U;
-		if (b.imported) {
-			if (importedBoBytes_ >= b.sizeBytes) {
-				importedBoBytes_ -= b.sizeBytes;
-			} else {
-				importedBoBytes_ = 0ULL;
-			}
-			if (b.importRelease) {
-				b.importRelease(b.importCtx, b.cpuVirt, b.sizeBytes);
+		uint64_t sz = b.sizeBytes;
+		bool imported = b.imported;
+		void (*rel)(void *, void *, uint64_t) = b.importRelease;
+		void *impCtx = b.importCtx;
+		void *cpu = b.cpuVirt;
+		uint64_t phys = b.physAddr;
+
+		boHashRemove(b.handle);
+		b = NvidiaBoRecord{};
+		releaseBoSlot(slotIdx);
+
+		if (imported) {
+			uint64_t prev = __atomic_load_n(&importedBoBytes_, __ATOMIC_RELAXED);
+			__atomic_store_n(&importedBoBytes_, (prev >= sz) ? (prev - sz) : 0ULL, __ATOMIC_RELEASE);
+			if (rel) {
+				rel(impCtx, cpu, sz);
 			}
 		} else {
-			if (allocatedBoBytes_ >= b.sizeBytes) {
-				allocatedBoBytes_ -= b.sizeBytes;
-			} else {
-				allocatedBoBytes_ = 0ULL;
-			}
-			ops_.freeBo(ops_.ctx, b.physAddr, b.cpuVirt, static_cast<size_t>(b.sizeBytes));
+			uint64_t prev = __atomic_load_n(&allocatedBoBytes_, __ATOMIC_RELAXED);
+			__atomic_store_n(&allocatedBoBytes_, (prev >= sz) ? (prev - sz) : 0ULL, __ATOMIC_RELEASE);
+			ops_.freeBo(ops_.ctx, phys, cpu, static_cast<size_t>(sz));
 		}
-		b = NvidiaBoRecord{};
 	}
 }
 
 uint32_t NvidiaMemoryManager::liveBoCount() const {
-	uint32_t n = 0U;
-	for (const auto &b : bos_) {
-		if (b.inUse) ++n;
-	}
-	return n;
+	return liveBoCount_;
 }
 
 uint32_t NvidiaMemoryManager::liveMappingCount() const {
-	uint32_t n = 0U;
-	for (const auto &m : maps_) {
-		if (m.inUse) ++n;
-	}
-	return n;
+	return liveMapCount_;
 }
 
 uint64_t NvidiaMemoryManager::allocatedBoBytes() const {
-	return allocatedBoBytes_;
+	return __atomic_load_n(&allocatedBoBytes_, __ATOMIC_ACQUIRE);
 }
 
 uint64_t NvidiaMemoryManager::inUseBoBytes() const {
-	return allocatedBoBytes_ + importedBoBytes_;
+	return __atomic_load_n(&allocatedBoBytes_, __ATOMIC_ACQUIRE) +
+	       __atomic_load_n(&importedBoBytes_, __ATOMIC_ACQUIRE);
 }
 
 } // namespace unixnu::nv

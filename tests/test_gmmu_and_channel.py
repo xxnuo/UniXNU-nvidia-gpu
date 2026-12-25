@@ -1180,7 +1180,8 @@ static void testPhaseDImportSyncCleanupAndScale() {
     assert(core->attach(&ga, rMmio, ptAlloc, boOps));
     assert(NATIVE_NV_OPEN_TYPE_METAL == 0x4E56U);
     assert(NATIVE_NV_BO_MEM_TYPE_FLAG == 0x80000000U);
-    assert(NNV_SEL_MAX == 13);
+    assert(NNV_SEL_MAX == 14);
+    assert(NNV_SEL_SET_PRIORITY == 13);
 
     // 0. Verify allocBoEx backingObj passthrough on both fence page and owned BO.
     static uint32_t dummyFenceBacking = 0xF00DU;
@@ -1626,6 +1627,418 @@ static void testGopScanoutNcohAndBoAccountingAndGrBusy() {
     std::printf("[PASS] test_gop_scanout_ncoh_bo_accounting_and_gr_busy\n");
 }
 
+static void testSetPriorityAbiAndRunlistInterleave() {
+    static_assert(sizeof(NativeNvidiaSetPriorityReq) == 32, "req size");
+    static_assert(sizeof(NativeNvidiaSetPriorityResp) == 16, "resp size");
+    assert(NNV_PRIO_LOW == 0U && NNV_PRIO_MEDIUM == 1U && NNV_PRIO_HIGH == 2U);
+    assert(NvidiaChannelManager::defaultTimesliceForPriority(NNV_PRIO_LOW) == 1000U);
+    assert(NvidiaChannelManager::defaultTimesliceForPriority(NNV_PRIO_MEDIUM) == 2600U);
+    assert(NvidiaChannelManager::defaultTimesliceForPriority(NNV_PRIO_HIGH) == 5200U);
+
+    // 1. Timeslice encoding bitfields (`hw_ram_ga10b.h:168-172`, `runlist_ram_gv11b_fusa.c:46-75`).
+    auto checkTsgTs = [](uint32_t tsUs, uint32_t expectTimeout, uint32_t expectScale) {
+        NvidiaRunlistEntry e{};
+        NvidiaChannelManager::encodeRunlistTsgEntry(&e, 9U, 1U, tsUs);
+        assert((e.w[0] & 0x1U) == 1U);
+        assert(((e.w[0] >> 16U) & 0xFU) == expectScale);
+        assert(((e.w[0] >> 24U) & 0xFFU) == expectTimeout);
+        assert(e.w[1] == 1U && e.w[2] == 9U && e.w[3] == 0U);
+    };
+    checkTsgTs(1000U, 250U, 2U); // 250 << 2 = 1000 us
+    checkTsgTs(2600U, 162U, 4U); // 162 << 4 = 2592 us
+    checkTsgTs(5200U, 162U, 5U); // 162 << 5 = 5184 us
+    checkTsgTs(0xFFFFFFFFU, 0xFFU, 0xFU); // clamped
+
+    // 2. Interleave ordering & overflow fallback.
+    auto extractChids = [](const NvidiaRunlistEntry *entries, uint32_t count) {
+        std::vector<uint32_t> ids;
+        for (uint32_t i = 0U; i < count; i += 2U) {
+            assert((entries[i].w[0] & 0x1U) == 1U);
+            assert((entries[i + 1U].w[0] & 0x1U) == 0U);
+            assert(entries[i].w[2] == (entries[i + 1U].w[2] & 0xFFFU));
+            ids.push_back(entries[i].w[2]);
+        }
+        return ids;
+    };
+
+    NvidiaRunlistSchedInput items3[3] = {
+        {10U, NNV_PRIO_LOW,    1000U, 0x10000ULL, 0x20000ULL},
+        {20U, NNV_PRIO_MEDIUM, 2600U, 0x11000ULL, 0x21000ULL},
+        {30U, NNV_PRIO_HIGH,   5200U, 0x12000ULL, 0x22000ULL},
+    };
+    NvidiaRunlistEntry out[64]{};
+    bool fellBack = true;
+    uint32_t n = NvidiaChannelManager::buildRunlistSchedule(items3, 3U, true, out, 64U, &fellBack);
+    assert(n == 8U && !fellBack);
+    assert((extractChids(out, n) == std::vector<uint32_t>{30U, 20U, 30U, 10U}));
+
+    NvidiaRunlistSchedInput items4[4] = {
+        {1U, NNV_PRIO_HIGH,   5200U, 0x10000ULL, 0x20000ULL},
+        {2U, NNV_PRIO_HIGH,   5200U, 0x11000ULL, 0x21000ULL},
+        {3U, NNV_PRIO_MEDIUM, 2600U, 0x12000ULL, 0x22000ULL},
+        {4U, NNV_PRIO_LOW,    1000U, 0x13000ULL, 0x23000ULL},
+    };
+    n = NvidiaChannelManager::buildRunlistSchedule(items4, 4U, true, out, 64U, &fellBack);
+    assert(n == 12U && !fellBack);
+    assert((extractChids(out, n) == std::vector<uint32_t>{1U, 2U, 3U, 1U, 2U, 4U}));
+
+    NvidiaRunlistSchedInput items5[5] = {
+        {1U, NNV_PRIO_HIGH,   5200U, 0x10000ULL, 0x20000ULL},
+        {2U, NNV_PRIO_MEDIUM, 2600U, 0x11000ULL, 0x21000ULL},
+        {3U, NNV_PRIO_MEDIUM, 2600U, 0x12000ULL, 0x22000ULL},
+        {4U, NNV_PRIO_LOW,    1000U, 0x13000ULL, 0x23000ULL},
+        {5U, NNV_PRIO_LOW,    1000U, 0x14000ULL, 0x24000ULL},
+    };
+    n = NvidiaChannelManager::buildRunlistSchedule(items5, 5U, true, out, 64U, &fellBack);
+    assert(n == 16U && !fellBack);
+    assert((extractChids(out, n) == std::vector<uint32_t>{1U, 2U, 1U, 3U, 1U, 4U, 1U, 5U}));
+
+    // Overflow fallback: 4 HIGH + 4 MED + 4 LOW needs 2*(8*5)=80 entries; cap=32 must fall back flat (24 entries).
+    NvidiaRunlistSchedInput items12[12]{};
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        items12[i]      = {100U + i, NNV_PRIO_LOW,    1000U, 0x10000ULL, 0x20000ULL};
+        items12[4U + i] = {200U + i, NNV_PRIO_MEDIUM, 2600U, 0x10000ULL, 0x20000ULL};
+        items12[8U + i] = {300U + i, NNV_PRIO_HIGH,   5200U, 0x10000ULL, 0x20000ULL};
+    }
+    n = NvidiaChannelManager::buildRunlistSchedule(items12, 12U, true, out, 32U, &fellBack);
+    assert(n == 24U && fellBack);
+    auto flatIds = extractChids(out, n);
+    assert((flatIds == std::vector<uint32_t>{300U, 301U, 302U, 303U, 200U, 201U, 202U, 203U, 100U, 101U, 102U, 103U}));
+
+    // 3. End-to-end NNV_SEL_SET_PRIORITY ABI dispatch + ownership + client default + runlist resubmit.
+    MockMem mctx;
+    MockMmio mm;
+    HalGa10b ga;
+    NvidiaMmioOps mmio{&mm, MockMmio::rd, MockMmio::wr, MockMmio::delay};
+    GmmuPageAllocator ptAlloc{&mctx, MockMem::allocPage, MockMem::freePage};
+    NvidiaBoBackingOps boOps{&mctx, MockMem::allocBo, MockMem::freeBo};
+    auto *core = new NvidiaAcceleratorCore();
+    assert(core->attach(&ga, mmio, ptAlloc, boOps));
+    NvidiaRunlistTarget ceTgt{true, 1U, 0U, 0x00800000U, 0x00820000U, 31U};
+    core->channels().configureRunlistTargets(NvidiaRunlistTarget{}, ceTgt);
+
+    uint32_t h1 = 0U, h2 = 0U, h3 = 0U;
+    assert(core->channels().createChannel(0xC7B5U, 64U, 0U, &h1, nullptr, nullptr, nullptr, 10U) == NNV_OK);
+    assert(core->channels().createChannel(0xC7B5U, 64U, 1U, &h2, nullptr, nullptr, nullptr, 20U) == NNV_OK);
+    assert(core->channels().findChannel(h1)->priority == NNV_PRIO_MEDIUM);
+    assert(core->channels().findChannel(h1)->timesliceUs == 2600U);
+
+    size_t submitsBefore = mm.submittedRunlistAddrs.size();
+    NativeNvidiaSetPriorityReq preq{};
+    NativeNvidiaSetPriorityResp presp{};
+    preq.hdr = {NATIVE_NV_ABI_VERSION, NNV_SEL_SET_PRIORITY, sizeof(preq), 0U};
+    preq.channelId = h1;
+    preq.priority = NNV_PRIO_HIGH;
+    preq.timesliceUs = 0U;
+    size_t pOut = sizeof(presp);
+    // Ownership check: client 20 cannot modify client 10's channel.
+    assert(core->client().dispatchForClient(20U, NNV_SEL_SET_PRIORITY, &preq, sizeof(preq), &presp, &pOut) == NNV_ERR_NOT_FOUND);
+    // Client 10 sets h1 -> HIGH (5200 us) -> triggers runlist resubmit.
+    pOut = sizeof(presp);
+    assert(core->client().dispatchForClient(10U, NNV_SEL_SET_PRIORITY, &preq, sizeof(preq), &presp, &pOut) == NNV_OK);
+    assert(pOut == sizeof(presp) && presp.status == NNV_OK);
+    assert(presp.appliedPriority == NNV_PRIO_HIGH && presp.appliedTimesliceUs == 5200U);
+    assert(core->channels().findChannel(h1)->priority == NNV_PRIO_HIGH);
+    assert(core->channels().findChannel(h1)->timesliceUs == 5200U);
+    assert(mm.submittedRunlistAddrs.size() == submitsBefore + 1U);
+    // Verify submitted HW runlist actually has 4 entries (H, M) -> wait: 1H + 1M = [H, M] = 4 entries.
+    assert(mm.regs[0x00800000U + GA10B_RUNLIST_SUBMIT] == 4U);
+
+    // Client-wide 0xFFFFFFFFU updates default priority for future channels and updates existing ones.
+    preq.channelId = NNV_PRIO_ALL_CHANNELS;
+    preq.priority = NNV_PRIO_LOW;
+    preq.timesliceUs = 0U;
+    pOut = sizeof(presp);
+    assert(core->client().dispatchForClient(20U, NNV_SEL_SET_PRIORITY, &preq, sizeof(preq), &presp, &pOut) == NNV_OK);
+    assert(presp.appliedPriority == NNV_PRIO_LOW && presp.appliedTimesliceUs == 1000U);
+    assert(core->channels().findChannel(h2)->priority == NNV_PRIO_LOW);
+    assert(core->channels().createChannel(0xC7B5U, 64U, 2U, &h3, nullptr, nullptr, nullptr, 20U) == NNV_OK);
+    assert(core->channels().findChannel(h3)->priority == NNV_PRIO_LOW);
+    assert(core->channels().findChannel(h3)->timesliceUs == 1000U);
+    // Now 1H + 2L -> [H, L0, H, L1] = 4 pairs = 8 entries!
+    assert(mm.regs[0x00800000U + GA10B_RUNLIST_SUBMIT] == 8U);
+
+    // Validation failures: bad priority, out-of-range timeslice, bad ABI version.
+    preq.priority = 3U;
+    pOut = sizeof(presp);
+    assert(core->client().dispatchForClient(20U, NNV_SEL_SET_PRIORITY, &preq, sizeof(preq), &presp, &pOut) == NNV_ERR_INVALID_ARG);
+    preq.priority = NNV_PRIO_HIGH;
+    preq.timesliceUs = 500U;
+    pOut = sizeof(presp);
+    assert(core->client().dispatchForClient(20U, NNV_SEL_SET_PRIORITY, &preq, sizeof(preq), &presp, &pOut) == NNV_ERR_INVALID_ARG);
+    preq.timesliceUs = 60000U;
+    pOut = sizeof(presp);
+    assert(core->client().dispatchForClient(20U, NNV_SEL_SET_PRIORITY, &preq, sizeof(preq), &presp, &pOut) == NNV_ERR_INVALID_ARG);
+    preq.hdr.abiVersion = 99U;
+    preq.timesliceUs = 0U;
+    pOut = sizeof(presp);
+    assert(core->client().dispatchForClient(20U, NNV_SEL_SET_PRIORITY, &preq, sizeof(preq), &presp, &pOut) == NNV_ERR_VERSION_MISMATCH);
+
+    core->channels().destroyAllForClient(10U);
+    core->channels().destroyAllForClient(20U);
+    core->detach();
+    delete core;
+    assert(mctx.pages.empty());
+    std::printf("[PASS] test_set_priority_abi_and_runlist_interleave\n");
+}
+
+static void testO1BoAndMapChurn() {
+    MockMem mctx;
+    MockMmio mm;
+    HalGa10b ga;
+    NvidiaMmioOps mmio{&mm, MockMmio::rd, MockMmio::wr, nullptr};
+    GmmuPageAllocator ptAlloc{&mctx, MockMem::allocPage, MockMem::freePage};
+    NvidiaBoBackingOps boOps{&mctx, MockMem::allocBo, MockMem::freeBo};
+    auto *core = new NvidiaAcceleratorCore();
+    assert(core->attach(&ga, mmio, ptAlloc, boOps));
+    auto &mem = core->memory();
+
+    struct LiveEntry { uint32_t bo; uint64_t va; };
+    std::vector<LiveEntry> live;
+    live.reserve(512U);
+    uint64_t state = 0x123456789ABCDEF0ULL;
+    auto nextRand = [&]() -> uint64_t {
+        state ^= state << 13U;
+        state ^= state >> 7U;
+        state ^= state << 17U;
+        return state;
+    };
+
+    for (uint32_t step = 0U; step < 25000U; ++step) {
+        bool doAlloc = live.empty() || (live.size() < 512U && (nextRand() & 1U) == 0U);
+        if (doAlloc) {
+            uint32_t bo = 0U;
+            uint64_t va = 0ULL;
+            assert(mem.allocBo(4096U, NNV_MEM_FLAG_COHERENT, NNV_PAGE_SIZE_4K, &bo, nullptr, nullptr, 1U) == NNV_OK);
+            assert(mem.mapBo(bo, NNV_PAGE_SIZE_4K, 0ULL, 0ULL, 4096U, NNV_MEM_FLAG_COHERENT, &va, nullptr, 1U, true) == NNV_OK);
+            live.push_back({bo, va});
+        } else {
+            size_t pick = static_cast<size_t>(nextRand() % live.size());
+            LiveEntry e = live[pick];
+            live[pick] = live.back();
+            live.pop_back();
+            const NvidiaBoRecord *br = mem.findBo(e.bo);
+            const NvidiaMappingRecord *mr = mem.findMap(e.va, 4096ULL);
+            assert(br && br->handle == e.bo && br->mapCount == 1U);
+            assert(mr && mr->boHandle == e.bo && mr->gpuVa == e.va);
+            assert(mem.unmapBo(e.va, 4096ULL, 1U, true) == NNV_OK);
+            assert(mem.findMap(e.va, 4096ULL) == nullptr);
+            assert(mem.freeBo(e.bo, 1U, true) == NNV_OK);
+            assert(mem.findBo(e.bo) == nullptr);
+        }
+        if ((step & 0x3FFU) == 0U && !live.empty()) {
+            const LiveEntry &probe = live[static_cast<size_t>(nextRand() % live.size())];
+            assert(mem.findBo(probe.bo) != nullptr);
+            assert(mem.findMap(probe.va, 4096ULL) != nullptr);
+            assert(mem.liveBoCount() == live.size());
+            assert(mem.liveMappingCount() == live.size());
+        }
+    }
+    for (const auto &e : live) {
+        assert(mem.unmapBo(e.va, 4096ULL, 1U, true) == NNV_OK);
+        assert(mem.freeBo(e.bo, 1U, true) == NNV_OK);
+    }
+    assert(mem.liveBoCount() == 0U && mem.liveMappingCount() == 0U && mem.allocatedBoBytes() == 0ULL);
+    core->detach();
+    delete core;
+    assert(mctx.pages.empty());
+    std::printf("[PASS] test_o1_bo_and_map_churn\n");
+}
+
+static void testLockOrderAndGfxpAndL2EvictLast() {
+    // 1. Verify lock order & that submitGpfifo / IODelay never hold conflicting locks.
+    struct LockAudit {
+        // Order: runlist=1 < submit=2 < chan=3 < mem=4; leaf tlb=5.
+        std::vector<int> stack;
+        uint32_t runlistAcqs = 0U;
+        uint32_t submitAcqs = 0U;
+        uint32_t chanAcqs = 0U;
+        uint32_t memAcqs = 0U;
+        uint32_t tlbAcqs = 0U;
+        bool inDelaySawSubmit = false;
+        bool inDelaySawChan = false;
+        bool inDelaySawMem = false;
+        uint32_t delayCalls = 0U;
+        void push(int id) {
+            if (!stack.empty()) {
+                int top = stack.back();
+                assert(top != 5); // tlb is leaf
+                assert(top < id); // strict ascending order
+            }
+            stack.push_back(id);
+            if (id == 1) ++runlistAcqs;
+            if (id == 2) ++submitAcqs;
+            if (id == 3) ++chanAcqs;
+            if (id == 4) ++memAcqs;
+            if (id == 5) ++tlbAcqs;
+        }
+        void pop(int id) {
+            assert(!stack.empty() && stack.back() == id);
+            stack.pop_back();
+        }
+        bool holds(int id) const {
+            for (int x : stack) if (x == id) return true;
+            return false;
+        }
+    } audit;
+
+    MockMmio mm;
+    struct AuditMmioCtx { MockMmio *mm; LockAudit *audit; } amCtx{&mm, &audit};
+    auto auditDelay = [](void *c, uint32_t) {
+        auto *a = static_cast<AuditMmioCtx *>(c)->audit;
+        ++a->delayCalls;
+        if (a->holds(2)) a->inDelaySawSubmit = true;
+        if (a->holds(3)) a->inDelaySawChan = true;
+        if (a->holds(4)) a->inDelaySawMem = true;
+    };
+    auto auditRd = [](void *c, uint32_t b, uint32_t o) { return MockMmio::rd(static_cast<AuditMmioCtx *>(c)->mm, b, o); };
+    auto auditWr = [](void *c, uint32_t b, uint32_t o, uint32_t v) { MockMmio::wr(static_cast<AuditMmioCtx *>(c)->mm, b, o, v); };
+    NvidiaMmioOps mmio{&amCtx, auditRd, auditWr, auditDelay};
+
+    // Verify GA10B L2 max_evict_last default=16 when 0, preserved when non-zero, plus FB atomic RMW/L2.
+    HalGa10b ga;
+    mm.regs[GA10B_FB_HSHUB_PRG_CONFIG(0U)] = (1U << 1U);
+    mm.regs[GA10B_LTC_TSTG_SET_MGMT_0] = 0x00000042U;
+    mm.regs[GA10B_FB_MMU_CTRL] = (1U << 27U) | (1U << 24U);
+    assert(ga.configureFbAtomicMode(mmio) == NNV_OK);
+    assert((mm.regs[GA10B_FB_MMU_CTRL] & (0x3U << 24U)) == (0x2U << 24U));
+    assert((mm.regs[GA10B_FB_MMU_CTRL] & (1U << 27U)) == 0U);
+    assert((mm.regs[GA10B_LTC_TSTG_SET_MGMT_0] & GA10B_LTC_TSTG_SET_MGMT_0_MAX_EVICT_LAST_MASK) == (16U << 16U));
+    assert((mm.regs[GA10B_LTC_TSTG_SET_MGMT_0] & 0xFFU) == 0x42U);
+    mm.regs[GA10B_LTC_TSTG_SET_MGMT_0] = (8U << 16U) | 0x42U;
+    assert(ga.configureFbAtomicMode(mmio) == NNV_OK);
+    assert((mm.regs[GA10B_LTC_TSTG_SET_MGMT_0] & GA10B_LTC_TSTG_SET_MGMT_0_MAX_EVICT_LAST_MASK) == (8U << 16U));
+
+    // Verify GFXP FECS discovery (0x1a), headers, and patch list.
+    struct GfxpFecsMock {
+        std::map<uint32_t, uint32_t> regs;
+        uint32_t lastMethod = 0U;
+        bool sawMethod1a = false;
+        static uint32_t rd(void *c, uint32_t, uint32_t off) {
+            auto *g = static_cast<GfxpFecsMock *>(c);
+            if (off == GA10B_GR_FECS_BASE + GA10B_FALCON_HWCFG2 || off == GA10B_GR_GPCCS_BASE + GA10B_FALCON_HWCFG2) return 0U;
+            if (off == GA10B_GR_STATUS || off == GA10B_GR_FE_PWR_MODE) return 0U;
+            if (off == GA10B_GR_GPC0_FS_GPC || off == GA10B_GR_GPC0_FS_GPC + GA10B_GR_GPC_STRIDE) return 4U;
+            if (off == GA10B_GR_FECS_CTXSW_MAILBOX(0U)) {
+                if (g->lastMethod == 0x10U) return 0x20000U;
+                if (g->lastMethod == 0x16U) return 0x1000U;
+                if (g->lastMethod == GA10B_GR_FECS_METHOD_DISCOVER_PREEMPTION_IMAGE_SIZE) return 0x180000U;
+                return 1U;
+            }
+            return g->regs[off];
+        }
+        static void wr(void *c, uint32_t, uint32_t off, uint32_t val) {
+            auto *g = static_cast<GfxpFecsMock *>(c);
+            g->regs[off] = val;
+            if (off == GA10B_GR_FECS_METHOD_PUSH) {
+                g->lastMethod = val;
+                if (val == GA10B_GR_FECS_METHOD_DISCOVER_PREEMPTION_IMAGE_SIZE) g->sawMethod1a = true;
+            }
+        }
+    } gfMock;
+    NvidiaMmioOps gfMmio{&gfMock, GfxpFecsMock::rd, GfxpFecsMock::wr, MockMmio::delay};
+    Ga10bNetlistRegions emptyNet{};
+    uint32_t gSz = 0U, zSz = 0U, pSz = 0U;
+    assert(ga.startFecsAndDiscoverGrCtxSize(gfMmio, emptyNet, &gSz, &zSz, nullptr, true, nullptr) == NNV_OK);
+    assert(!gfMock.sawMethod1a);
+    gfMock.lastMethod = 0U;
+    assert(ga.startFecsAndDiscoverGrCtxSize(gfMmio, emptyNet, &gSz, &zSz, nullptr, true, &pSz) == NNV_OK);
+    assert(gfMock.sawMethod1a && pSz == 0x180000U);
+
+    uint32_t patchBuf[1024]{};
+    uint32_t pCnt = HalGa10b::buildGfxpPatchList(
+        patchBuf, sizeof(patchBuf),
+        0x100010000ULL, GA10B_GR_GFXP_SPILL_BYTES,
+        0x100040000ULL, GA10B_GR_GFXP_PAGEPOOL_BYTES,
+        0x100080000ULL, GA10B_GR_GFXP_ATTRIB_CB_BYTES,
+        0x100220000ULL);
+    assert(pCnt == 18U);
+    assert(patchBuf[18U * 2U - 2U] == GA10B_GR_SCC_RM_GFXP_RESERVE);
+    assert(patchBuf[18U * 2U - 1U] == GA10B_GR_GFXP_RTV_CB_ADDER_DIV_256B);
+    // Reject >40-bit VA for >>8 registers.
+    assert(HalGa10b::buildGfxpPatchList(
+        patchBuf, sizeof(patchBuf),
+        0x10000000000ULL, GA10B_GR_GFXP_SPILL_BYTES,
+        0x100040000ULL, GA10B_GR_GFXP_PAGEPOOL_BYTES,
+        0x100080000ULL, GA10B_GR_GFXP_ATTRIB_CB_BYTES,
+        0x100220000ULL) == 0U);
+
+    MockMem mctx;
+    GmmuPageAllocator ptAlloc{&mctx, MockMem::allocPage, MockMem::freePage};
+    NvidiaBoBackingOps boOps{&mctx, MockMem::allocBo, MockMem::freeBo};
+    auto *core = new NvidiaAcceleratorCore();
+    assert(core->attach(&ga, mmio, ptAlloc, boOps));
+
+    NvidiaChannelLockOps lops{};
+    lops.ctx           = &audit;
+    lops.lockRunlist   = [](void *c) { static_cast<LockAudit *>(c)->push(1); };
+    lops.unlockRunlist = [](void *c) { static_cast<LockAudit *>(c)->pop(1); };
+    lops.lockSubmit    = [](void *c) { static_cast<LockAudit *>(c)->push(2); };
+    lops.unlockSubmit  = [](void *c) { static_cast<LockAudit *>(c)->pop(2); };
+    lops.lockChan      = [](void *c) { static_cast<LockAudit *>(c)->push(3); };
+    lops.unlockChan    = [](void *c) { static_cast<LockAudit *>(c)->pop(3); };
+    lops.lockMem       = [](void *c) { static_cast<LockAudit *>(c)->push(4); };
+    lops.unlockMem     = [](void *c) { static_cast<LockAudit *>(c)->pop(4); };
+    lops.lockTlb       = [](void *c) { static_cast<LockAudit *>(c)->push(5); };
+    lops.unlockTlb     = [](void *c) { static_cast<LockAudit *>(c)->pop(5); };
+    core->channels().setLockOps(lops);
+
+    NvidiaRunlistTarget grT{true, 0U, 0U, 0x00C00000U, 0x00C20000U, 31U};
+    core->channels().configureRunlistTargets(grT, NvidiaRunlistTarget{});
+    std::vector<uint8_t> golden(4096U, 0U);
+
+    // Default (enableGfxp=false) leaves gfxpEnabled=false.
+    core->channels().setGrGoldenContext(golden.data(), 4096U, 0x1001C0000ULL, 0x40000U, false);
+    uint32_t hWfi = 0U, hGfxp = 0U;
+    mm.rlPendingDelay = 2U;
+    assert(core->channels().createChannel(0xC797U, 64U, 0U, &hWfi, nullptr, nullptr, nullptr, 1U) == NNV_OK);
+    const NvidiaChannelSlot *sWfi = core->channels().findChannel(hWfi);
+    assert(sWfi && !sWfi->gfxpEnabled && sWfi->preemptCtxswBo == 0U);
+
+    // Opt-in GFXP allocates and binds all 5 preemption buffers & writes ctxsw offsets 0x64/0x68/0x70/0x74/0x80.
+    core->channels().setGrGoldenContext(golden.data(), 4096U, 0x1001C0000ULL, 0x40000U, true);
+    assert(core->channels().createChannel(0xC797U, 64U, 1U, &hGfxp, nullptr, nullptr, nullptr, 1U) == NNV_OK);
+    const NvidiaChannelSlot *sGfxp = core->channels().findChannel(hGfxp);
+    assert(sGfxp && sGfxp->gfxpEnabled && sGfxp->preemptCtxswBo != 0U && sGfxp->spillBo != 0U &&
+           sGfxp->pagepoolBo != 0U && sGfxp->betacbBo != 0U && sGfxp->rtvCbBo != 0U);
+    auto *grW = static_cast<const uint32_t *>(core->memory().findBo(sGfxp->grCtxBo)->cpuVirt);
+    auto *hdrW = static_cast<const uint32_t *>(core->memory().findBo(sGfxp->ctxHeaderBo)->cpuVirt);
+    uint64_t expShift = sGfxp->preemptCtxswGpuVa >> 8U;
+    assert(grW[0x80U / 4U] == 1U && grW[0x10U / 4U] == 18U);
+    assert(grW[0x68U / 4U] == static_cast<uint32_t>(expShift) && grW[0x64U / 4U] == static_cast<uint32_t>(expShift >> 32U));
+    assert(grW[0x74U / 4U] == static_cast<uint32_t>(expShift) && grW[0x70U / 4U] == static_cast<uint32_t>(expShift >> 32U));
+    assert(hdrW[0x68U / 4U] == static_cast<uint32_t>(expShift) && hdrW[0x64U / 4U] == static_cast<uint32_t>(expShift >> 32U));
+
+    // Hot-path submitGpfifo with clean TLB must NOT acquire runlistLock, memLock, or tlbLock.
+    assert(!core->gmmu().hasTlbDirty());
+    audit.runlistAcqs = audit.submitAcqs = audit.chanAcqs = audit.memAcqs = audit.tlbAcqs = 0U;
+    NativeNvidiaGpfifoEntry gpe{0x1000U, (8U << 10U)};
+    uint32_t gpPut = 0U, engCls = 0U;
+    assert(core->channels().submitGpfifo(hGfxp, &gpe, 1U, 1ULL, &gpPut, 1U, true, &engCls) == NNV_OK);
+    assert(engCls == 0xC797U && audit.submitAcqs == 1U && audit.chanAcqs == 1U);
+    assert(audit.runlistAcqs == 0U && audit.memAcqs == 0U && audit.tlbAcqs == 0U);
+
+    // Dirty TLB triggers tlbLock on submitGpfifo and clears tlbDirty_.
+    core->gmmu().markTlbDirty();
+    assert(core->channels().submitGpfifo(hGfxp, &gpe, 1U, 2ULL, &gpPut, 1U, true, &engCls) == NNV_OK);
+    assert(audit.tlbAcqs == 1U && !core->gmmu().hasTlbDirty());
+
+    // Destroy active channel: teardownChannelHw + submitRunlist IODelay must run WITHOUT submit/chan/mem locks.
+    mm.regs[0x00C20000U + GA10B_CHRAM_CHANNEL(sGfxp->hwChannelId)] = 0x000000C6U;
+    mm.rlPendingDelay = 2U;
+    audit.delayCalls = 0U;
+    audit.inDelaySawSubmit = audit.inDelaySawChan = audit.inDelaySawMem = false;
+    assert(core->channels().destroyChannel(hGfxp, 1U, true) == NNV_OK);
+    assert(audit.delayCalls > 0U && !audit.inDelaySawSubmit && !audit.inDelaySawChan && !audit.inDelaySawMem);
+    assert(core->channels().destroyChannel(hWfi, 1U, true) == NNV_OK);
+    assert(audit.stack.empty());
+
+    core->detach();
+    delete core;
+    assert(mctx.pages.empty());
+    std::printf("[PASS] test_lock_order_gfxp_and_l2_evict_last\n");
+}
+
 int main() {
     testGmmu5Level();
     testHalGa10bAndGspRm();
@@ -1636,6 +2049,9 @@ int main() {
     testPhaseDImportSyncCleanupAndScale();
     testNonStallInterruptTreeAndWaitSemAbi();
     testGopScanoutNcohAndBoAccountingAndGrBusy();
+    testSetPriorityAbiAndRunlistInterleave();
+    testO1BoAndMapChurn();
+    testLockOrderAndGfxpAndL2EvictLast();
     std::printf("ALL UNIXNU-NVIDIA-GPU HOST TESTS PASSED\n");
     return 0;
 }

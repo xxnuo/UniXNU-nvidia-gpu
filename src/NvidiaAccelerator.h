@@ -111,17 +111,34 @@ public:
 		IOUserClient **handler) APPLE_KEXT_OVERRIDE;
 	void attachExternalCore(unixnu::nv::NvidiaAcceleratorCore *core);
 	unixnu::nv::NvidiaAcceleratorCore *activeCore();
-	void lock() const;
-	void unlock() const;
+	// Strict lock order (acquire top-to-bottom, NEVER reverse):
+	//   1. runlistLock_ -> 2. submitLock_ -> 3. chanLock_ -> 4. memLock_
+	// Leaf locks (never acquire any other lock): tlbLock_, perfLock_, metaLock_, l2Lock_.
+	void lockRunlist() const;
+	void unlockRunlist() const;
+	void lockSubmit() const;
+	void unlockSubmit() const;
+	void lockChan() const;
+	void unlockChan() const;
+	void lockMem() const;
+	void unlockMem() const;
+	void lockTlb() const;
+	void unlockTlb() const;
+	void lockPerf() const;
+	void unlockPerf() const;
+	void lockMeta() const;
+	void unlockMeta() const;
+	void invalidateTlbIfDirty(unixnu::nv::NvidiaAcceleratorCore *core);
+	static uint32_t defaultPriorityForProcess(const char *procName, uint32_t *timesliceUsOut);
 	bool takeDebugLogSlot();
 	using TimeoutDiagHookFn = void (*)(void *ctx, uint32_t clientId);
 	void setTimeoutDiagHook(TimeoutDiagHookFn fn, void *ctx);
 	void maybeRunTimeoutDiag(uint32_t clientId, const char *msg);
-	// GA10B L2 flush/invalidate serialized on its own lock (never under ioLock_) and coalesced:
+	// GA10B L2 flush/invalidate serialized on its own leaf lock and coalesced:
 	// a request is satisfied by any flush of the same strength that started after it arrived.
 	void flushL2Coalesced(unixnu::nv::NvidiaAcceleratorCore *core, bool invalidate);
 	// PerformanceStatistics telemetry (Stats.app / Activity Monitor):
-	// record*Locked helpers require ioLock_ held; updatePerformanceStatistics must be called unlocked.
+	// record*Locked helpers require perfLock_ held; updatePerformanceStatistics must be called unlocked.
 	void recordGpuSubmitLocked(unixnu::nv::NvidiaAcceleratorCore *core, bool isGr);
 	void recordWaitSemBeginLocked(unixnu::nv::NvidiaAcceleratorCore *core);
 	void recordWaitSemEndLocked(unixnu::nv::NvidiaAcceleratorCore *core, bool waitOk);
@@ -135,7 +152,13 @@ private:
 	uint64_t l2Flushes_ = 0ULL;
 	uint64_t l2Coalesced_ = 0ULL;
 	unixnu::nv::NvidiaAcceleratorCore *externalCore_ = nullptr;
-	IOLock *ioLock_ = nullptr;
+	IOLock *runlistLock_ = nullptr;
+	IOLock *submitLock_ = nullptr;
+	IOLock *chanLock_ = nullptr;
+	IOLock *memLock_ = nullptr;
+	IOLock *tlbLock_ = nullptr;
+	IOLock *perfLock_ = nullptr;
+	IOLock *metaLock_ = nullptr;
 	TimeoutDiagHookFn timeoutDiagFn_ = nullptr;
 	void *timeoutDiagCtx_ = nullptr;
 	uint32_t timeoutDiagCount_ = 0U;
@@ -173,10 +196,13 @@ public:
 		void *reference) override;
 	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
 	void setClientIdentity(uint32_t clientId, task_t owningTask);
+	void setDefaultPriority(uint32_t priority, uint32_t timesliceUs);
 private:
 	AGXAccelerator *owner_ = nullptr;
 	task_t owningTask_ = nullptr;
 	uint32_t clientId_ = 0U;
+	uint32_t defaultPriority_ = NNV_PRIO_MEDIUM;
+	uint32_t defaultTimesliceUs_ = NNV_PRIO_MEDIUM_TIMESLICE_US;
 	bool firstChannelLogged_ = false;
 	bool firstImportLogged_ = false;
 	bool firstSubmitLogged_ = false;

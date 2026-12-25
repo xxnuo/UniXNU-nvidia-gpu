@@ -54,8 +54,20 @@ enum NativeNvidiaSelector {
 	NNV_SEL_SYNC_BO           = 10,
 	NNV_SEL_DEBUG_LOG         = 11,
 	NNV_SEL_WAIT_SEM          = 12,
+	NNV_SEL_SET_PRIORITY      = 13,
 	NNV_SEL_MAX
 };
+
+// TSG scheduling priority levels and default timeslices (NNV_SEL_SET_PRIORITY = 13).
+#define NNV_PRIO_LOW              0U   // 默认 timeslice 1000 us
+#define NNV_PRIO_MEDIUM           1U   // 默认 timeslice 2600 us
+#define NNV_PRIO_HIGH             2U   // 默认 timeslice 5200 us (runlist 重复插入到每个 MED/LOW 之前)
+#define NNV_PRIO_LOW_TIMESLICE_US    1000U
+#define NNV_PRIO_MEDIUM_TIMESLICE_US 2600U
+#define NNV_PRIO_HIGH_TIMESLICE_US   5200U
+#define NNV_PRIO_MIN_TIMESLICE_US    1000U
+#define NNV_PRIO_MAX_TIMESLICE_US    50000U
+#define NNV_PRIO_ALL_CHANNELS        0xFFFFFFFFU
 
 // Error codes returned in response status (0 == OK).
 enum NativeNvidiaStatus {
@@ -276,6 +288,22 @@ typedef struct NativeNvidiaWaitSemResp {
 	uint64_t completedValue;
 } NativeNvidiaWaitSemResp;
 
+// Channel / client TSG priority and timeslice request / response (NNV_SEL_SET_PRIORITY = 13).
+typedef struct NativeNvidiaSetPriorityReq {
+	NativeNvidiaHeader hdr;       // 16 bytes, selector = NNV_SEL_SET_PRIORITY
+	uint32_t channelId;           // 0xFFFFFFFFU 表示作用于当前 client 的全部已建 channel 并更新默认优先级
+	uint32_t priority;            // NNV_PRIO_LOW / MEDIUM / HIGH
+	uint32_t timesliceUs;         // 0 表示按 priority 采用内核默认值
+	uint32_t reserved;            // 0
+} NativeNvidiaSetPriorityReq;     // 32 bytes
+
+typedef struct NativeNvidiaSetPriorityResp {
+	int32_t  status;
+	uint32_t appliedPriority;
+	uint32_t appliedTimesliceUs;
+	uint32_t reserved;
+} NativeNvidiaSetPriorityResp;    // 16 bytes
+
 // Read-only shared fence page mapped into userspace clients (exact 4096 bytes).
 typedef struct NativeNvidiaFencePage {
 	volatile uint32_t magic;        // 'NVFN' = 0x4E46564E
@@ -308,6 +336,10 @@ static_assert(sizeof(NativeNvidiaWaitSemReq) == 48, "wait sem req size");
 static_assert(sizeof(NativeNvidiaWaitSemReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
 static_assert(sizeof(NativeNvidiaWaitSemResp) == 16, "wait sem resp size");
 static_assert(sizeof(NativeNvidiaWaitSemResp) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
+static_assert(sizeof(NativeNvidiaSetPriorityReq) == 32, "set priority req size");
+static_assert(sizeof(NativeNvidiaSetPriorityReq) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
+static_assert(sizeof(NativeNvidiaSetPriorityResp) == 16, "set priority resp size");
+static_assert(sizeof(NativeNvidiaSetPriorityResp) <= NATIVE_NV_MIG_MAX_BYTES, "MIG limit");
 static_assert(sizeof(NativeNvidiaFencePage) == 4096, "fence page must be 4 KiB");
 }
 #endif

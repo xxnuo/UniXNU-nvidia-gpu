@@ -278,7 +278,7 @@ int NvidiaGmmu::mapSingleLeaf(uint64_t gpuVa, uint64_t physAddr, bool big64k, co
 	} else if ((pteIdx & 7U) == 7U) {
 		nvCleanInvalidateRangeNoBarrier(pte - 14U, 64U);
 	}
-	tlbDirty_ = true;
+	markTlbDirty();
 	return NNV_OK;
 }
 
@@ -540,7 +540,7 @@ int NvidiaGmmu::unmapRange(uint64_t gpuVa, uint64_t lengthBytes) {
 			pte[0] = 0U;
 			pte[1] = 0U;
 			nvCleanInvalidateRangeNoBarrier(pte, 8U);
-			tlbDirty_ = true;
+			markTlbDirty();
 			off += NNV_PAGE_SIZE_64K;
 		} else {
 			const uint32_t sidx = idxPteSmall(va);
@@ -553,7 +553,7 @@ int NvidiaGmmu::unmapRange(uint64_t gpuVa, uint64_t lengthBytes) {
 			if ((sidx & 7U) == 7U || (off + NNV_PAGE_SIZE_4K) >= lengthBytes || pteTbl->livePtes == 0U) {
 				nvCleanInvalidateRangeNoBarrier(pte, 8U);
 			}
-			tlbDirty_ = true;
+			markTlbDirty();
 			off += NNV_PAGE_SIZE_4K;
 		}
 		// Reclaim empty leaf PTE table and clear PDE0 slot so VA ranges can switch 4K <-> 64K cleanly.

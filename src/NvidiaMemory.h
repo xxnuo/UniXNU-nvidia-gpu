@@ -38,6 +38,7 @@ struct NvidiaBoRecord {
 	uint64_t sizeBytes = 0ULL;
 	void *importCtx = nullptr;
 	void (*importRelease)(void *importCtx, void *cpuVirt, uint64_t sizeBytes) = nullptr;
+	uint32_t firstMapSlotPlus1 = 0U;
 };
 
 struct NvidiaMappingRecord {
@@ -47,6 +48,8 @@ struct NvidiaMappingRecord {
 	uint64_t gpuVa = 0ULL;
 	uint64_t lengthBytes = 0ULL;
 	uint64_t guardBytes = 0ULL;
+	uint32_t prevMapSlotPlus1 = 0U;
+	uint32_t nextMapSlotPlus1 = 0U;
 };
 
 class NvidiaMemoryManager {
@@ -84,6 +87,7 @@ public:
 	void freeAllForClient(uint32_t ownerClientId);
 
 	const NvidiaBoRecord *findBo(uint32_t boHandle) const;
+	const NvidiaMappingRecord *findMap(uint64_t gpuVa, uint64_t lengthBytes = 0ULL) const;
 	NativeNvidiaFencePage *fencePage() { return fencePage_; }
 	const NativeNvidiaFencePage *fencePage() const { return fencePage_; }
 	uint64_t fencePagePhys() const { return fencePagePhys_; }
@@ -99,6 +103,25 @@ public:
 
 private:
 	static constexpr size_t kMapChunkPages = 512U; // 2 MiB chunk (exact GA10B PDE0 slot)
+	static constexpr uint32_t kHashCap = 8192U;    // Power of 2, load factor <= 0.5 for 4096 entries
+	static constexpr uint32_t kHashMask = kHashCap - 1U;
+
+	static uint32_t hashBoHandle(uint32_t handle);
+	static uint32_t hashGpuVa(uint64_t gpuVa);
+	void resetIndices();
+	int allocBoSlot();
+	void releaseBoSlot(uint32_t slot);
+	int allocMapSlot();
+	void releaseMapSlot(uint32_t slot);
+	int findBoSlot(uint32_t boHandle) const;
+	void boHashInsert(uint32_t handle, uint32_t slot);
+	void boHashRemove(uint32_t handle);
+	int findMapSlot(uint64_t gpuVa, uint64_t lengthBytes) const;
+	void mapHashInsert(uint64_t gpuVa, uint32_t slot);
+	void mapHashRemove(uint64_t gpuVa, uint32_t slot);
+	void linkMapToBo(uint32_t boSlot, uint32_t mapSlot);
+	void unlinkMapFromBo(uint32_t boSlot, uint32_t mapSlot);
+	uint32_t allocNextHandle();
 
 	int mapTrailingGuardPages(uint64_t endVa, uint64_t guardBytes);
 
@@ -107,6 +130,14 @@ private:
 	uint32_t nextHandle_ = 1U;
 	NvidiaBoRecord bos_[NNV_MAX_BOS]{};
 	NvidiaMappingRecord maps_[NNV_MAX_MAPPINGS]{};
+	uint32_t boHash_[kHashCap]{};      // 0 = empty, else boSlot + 1
+	uint32_t mapVaHash_[kHashCap]{};   // 0 = empty, else mapSlot + 1
+	uint32_t freeBoSlots_[NNV_MAX_BOS]{};
+	uint32_t freeBoTop_ = 0U;
+	uint32_t freeMapSlots_[NNV_MAX_MAPPINGS]{};
+	uint32_t freeMapTop_ = 0U;
+	uint32_t liveBoCount_ = 0U;
+	uint32_t liveMapCount_ = 0U;
 	uint64_t chunkPages_[kMapChunkPages]{};
 	NativeNvidiaFencePage *fencePage_ = nullptr;
 	uint64_t fencePagePhys_ = 0ULL;

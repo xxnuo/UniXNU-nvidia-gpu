@@ -36,6 +36,8 @@ extern "C" IOReturn armcpu_spi_attach(
 	uint64_t *router);
 extern "C" int IODTGetLoaderInfo(const char *key, void **infoAddr, int *infoSize);
 extern "C" int nvgpu_wait_sem_kernel(const void *cpuVirtU64, uint64_t target, uint64_t timeoutNs);
+extern "C" int nvgpu_wait_sem_kernel_ex(const void *cpuVirtU64, uint64_t target, uint64_t timeoutNs,
+                                        uint32_t clientId, uint32_t boHandle);
 
 namespace {
 
@@ -76,6 +78,15 @@ static bool nvprobe_irqwait_enabled(void) {
 	return cached == 1;
 }
 
+static bool nvprobe_gfxp_enabled(void) {
+	static int cached = -1;
+	if (cached < 0) {
+		unsigned v = 0u;
+		cached = (PE_parse_boot_argn("nvgpu-gfxp", &v, sizeof(v)) && v == 1u) ? 1 : 0;
+	}
+	return cached == 1;
+}
+
 #define NVLOG(fmt, ...) do { \
 	if (nvprobe_debug_enabled()) { \
 		kprintf(fmt, ##__VA_ARGS__); \
@@ -99,6 +110,18 @@ struct XnuAllocRec {
 };
 
 constexpr size_t kMaxAllocRecs = 4096U;
+
+struct NonStallWaitSlot {
+	volatile uint32_t claimed = 0U;   // 1 while slot is owned by a waiting thread
+	volatile uint32_t active = 0U;    // 1 while semCpu/target are valid for ISR reads
+	volatile uint32_t isrBusy = 0U;   // refcount held by ISR while dereferencing semCpu
+	volatile uint32_t gen = 0U;
+	uint32_t event = 0U;
+	uint32_t clientId = 0U;
+	uint32_t boHandle = 0U;
+	const volatile uint64_t *semCpu = nullptr;
+	uint64_t target = 0ULL;
+};
 
 struct Ga10bXnuState {
 	bool probed = false;
@@ -172,6 +195,8 @@ struct Ga10bXnuState {
 	volatile uint32_t nonStallAckCount = 0U;
 	volatile uint32_t nonStallGen = 0U;
 	uint32_t nonStallEvent = 0U;
+	volatile uint32_t nonStallOverflowWaiters = 0U;
+	NonStallWaitSlot waitSlots[NNV_MAX_CHANNELS]{};
 	uint64_t nonStallStormWindowAbs = 0ULL;
 	uint64_t nonStallStorm1MsAbs = 0ULL;
 	uint32_t nonStallStormNoProg = 0U;
@@ -359,9 +384,10 @@ static void ga10bNonStallIsr(void *ctx) {
 	const bool hadTop = HalGa10b::ackNonStallInterrupts(mmio, false, &ackedMask);
 
 	// IRQ storm guard: mask HOST2SOC_0 and wake sleepers (forcing poll fallback) if
-	// >= 64 no-progress IRQs or >= 2000 total IRQs occur within a 1 ms window.
-	constexpr uint32_t kStormMaxNoProg = 64U;
-	constexpr uint32_t kStormMaxPerMs  = 2000U;
+	// >= 256 no-progress IRQs or >= 8000 total IRQs occur within a 1 ms window.
+	// Sized high enough to avoid false masking under concurrent multi-channel bursts.
+	constexpr uint32_t kStormMaxNoProg = 256U;
+	constexpr uint32_t kStormMaxPerMs  = 8000U;
 	const uint64_t nowAbs = mach_absolute_time();
 	const uint64_t win1Ms = st->nonStallStorm1MsAbs;
 	if (win1Ms == 0ULL || (nowAbs - st->nonStallStormWindowAbs) >= win1Ms) {
@@ -382,6 +408,13 @@ static void ga10bNonStallIsr(void *ctx) {
 		__atomic_store_n(&st->nonStallStormMasked, true, __ATOMIC_RELEASE);
 		__atomic_store_n(&st->nonStallEnabled, false, __ATOMIC_RELEASE);
 		__atomic_store_n(&st->nonStallStormLogPending, true, __ATOMIC_RELEASE);
+		for (uint32_t i = 0U; i < NNV_MAX_CHANNELS; ++i) {
+			NonStallWaitSlot &ws = st->waitSlots[i];
+			if (__atomic_load_n(&ws.active, __ATOMIC_ACQUIRE) != 0U) {
+				__atomic_fetch_add(&ws.gen, 1U, __ATOMIC_RELEASE);
+				thread_wakeup(reinterpret_cast<event_t>(&ws.event));
+			}
+		}
 		__atomic_fetch_add(&st->nonStallGen, 1U, __ATOMIC_RELEASE);
 		thread_wakeup(reinterpret_cast<event_t>(&st->nonStallEvent));
 		return;
@@ -392,8 +425,43 @@ static void ga10bNonStallIsr(void *ctx) {
 	}
 	if (ackedMask != 0ULL) {
 		__atomic_fetch_add(&st->nonStallAckCount, 1U, __ATOMIC_RELAXED);
-		__atomic_fetch_add(&st->nonStallGen, 1U, __ATOMIC_RELEASE);
-		thread_wakeup(reinterpret_cast<event_t>(&st->nonStallEvent));
+		const bool coherent = st->core.memory().cpuCmoElided();
+		bool wokeAny = false;
+		bool hadActive = false;
+		if (coherent) {
+			for (uint32_t i = 0U; i < NNV_MAX_CHANNELS; ++i) {
+				NonStallWaitSlot &ws = st->waitSlots[i];
+				if (__atomic_load_n(&ws.active, __ATOMIC_ACQUIRE) == 0U) {
+					continue;
+				}
+				__atomic_fetch_add(&ws.isrBusy, 1U, __ATOMIC_ACQ_REL);
+				if (__atomic_load_n(&ws.active, __ATOMIC_ACQUIRE) != 0U && ws.semCpu != nullptr) {
+					hadActive = true;
+					const uint64_t val = __atomic_load_n(ws.semCpu, __ATOMIC_ACQUIRE);
+					if (val >= ws.target) {
+						__atomic_fetch_add(&ws.gen, 1U, __ATOMIC_RELEASE);
+						thread_wakeup(reinterpret_cast<event_t>(&ws.event));
+						wokeAny = true;
+					}
+				}
+				__atomic_fetch_sub(&ws.isrBusy, 1U, __ATOMIC_RELEASE);
+			}
+		}
+		// Fallback wake only if no exact semaphore matched (prevents lost wakeup when a pushbuf
+		// omits WFI before NON_STALL_INTERRUPT or when cpuCmoElided is false).
+		if (!wokeAny && (hadActive || !coherent)) {
+			for (uint32_t i = 0U; i < NNV_MAX_CHANNELS; ++i) {
+				NonStallWaitSlot &ws = st->waitSlots[i];
+				if (__atomic_load_n(&ws.active, __ATOMIC_ACQUIRE) != 0U) {
+					__atomic_fetch_add(&ws.gen, 1U, __ATOMIC_RELEASE);
+					thread_wakeup(reinterpret_cast<event_t>(&ws.event));
+				}
+			}
+		}
+		if (__atomic_load_n(&st->nonStallOverflowWaiters, __ATOMIC_ACQUIRE) != 0U) {
+			__atomic_fetch_add(&st->nonStallGen, 1U, __ATOMIC_RELEASE);
+			thread_wakeup(reinterpret_cast<event_t>(&st->nonStallEvent));
+		}
 	}
 }
 
@@ -884,9 +952,13 @@ static bool initGr0GoldenContext(
 	const Ga10bNetlistRegions &netFull,
 	bool preNonCtxDone) {
 	logGrFalconDiag("pre_fecs");
-	uint32_t goldenSize = 0U, zcullSize = 0U, mb0 = 0U;
-	int frc = gState.hal->startFecsAndDiscoverGrCtxSize(mmio, netFull, &goldenSize, &zcullSize, &mb0, preNonCtxDone);
-	NVLOG("NvidiaGpu: FECS start rc=%d golden=%u zcull=%u mb0=0x%08x\n", frc, goldenSize, zcullSize, mb0);
+	const bool wantGfxp = nvprobe_gfxp_enabled();
+	uint32_t goldenSize = 0U, zcullSize = 0U, preemptSize = 0U, mb0 = 0U;
+	int frc = gState.hal->startFecsAndDiscoverGrCtxSize(
+		mmio, netFull, &goldenSize, &zcullSize, &mb0, preNonCtxDone,
+		wantGfxp ? &preemptSize : nullptr);
+	NVLOG("NvidiaGpu: FECS start rc=%d golden=%u zcull=%u preempt=%u gfxp=%d mb0=0x%08x\n",
+	      frc, goldenSize, zcullSize, preemptSize, wantGfxp ? 1 : 0, mb0);
 	if (frc != NNV_OK || goldenSize == 0U) {
 		logGrFalconDiag("fecs_start_fail");
 		logPriErrorState("fecs_start_fail");
@@ -991,7 +1063,12 @@ static bool initGr0GoldenContext(
 	gState.goldenGrCtxBytes = goldenSize;
 	gState.privAccessMapVa = privVa;
 	gState.goldenGrCtxCpu = grRec->cpuVirt;
-	gState.core.channels().setGrGoldenContext(grRec->cpuVirt, goldenSize, privVa);
+	const bool enableGfxp = wantGfxp && preemptSize > 0U;
+	if (wantGfxp && !enableGfxp) {
+		NVINFO("NvidiaGpu: nvgpu-gfxp=1 requested but FECS preempt size is 0; staying on WFI\n");
+	}
+	NVINFO("NvidiaGpu: GR0 GFXP=%s (preempt_size=%u)\n", enableGfxp ? "enabled" : "disabled", preemptSize);
+	gState.core.channels().setGrGoldenContext(grRec->cpuVirt, goldenSize, privVa, preemptSize, enableGfxp);
 	return true;
 }
 
@@ -1457,7 +1534,12 @@ static void onUserSubmitTimeout(void *ctx, uint32_t clientId) {
 
 } // namespace
 
-extern "C" int nvgpu_wait_sem_kernel(const void *cpuVirtU64, uint64_t target, uint64_t timeoutNs) {
+extern "C" int nvgpu_wait_sem_kernel_ex(
+	const void *cpuVirtU64,
+	uint64_t target,
+	uint64_t timeoutNs,
+	uint32_t clientId,
+	uint32_t boHandle) {
 	if (!cpuVirtU64 || (reinterpret_cast<uintptr_t>(cpuVirtU64) & 7U) != 0U) {
 		return NNV_ERR_INVALID_ARG;
 	}
@@ -1493,39 +1575,66 @@ extern "C" int nvgpu_wait_sem_kernel(const void *cpuVirtU64, uint64_t target, ui
 	nanoseconds_to_absolutetime(clampedNs, &deltaAbs);
 	const uint64_t deadlineAbs = mach_absolute_time() + deltaAbs;
 
+	// Claim a dedicated per-waiter slot so ga10bNonStallIsr wakes only completed semaphores.
+	NonStallWaitSlot *slot = nullptr;
+	uint32_t startIdx = (boHandle ^ (clientId * 7U)) % NNV_MAX_CHANNELS;
+	for (uint32_t off = 0U; off < NNV_MAX_CHANNELS; ++off) {
+		NonStallWaitSlot &cand = gState.waitSlots[(startIdx + off) % NNV_MAX_CHANNELS];
+		uint32_t expected = 0U;
+		if (__atomic_compare_exchange_n(&cand.claimed, &expected, 1U, false,
+		                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+			cand.clientId = clientId;
+			cand.boHandle = boHandle;
+			cand.semCpu   = static_cast<const volatile uint64_t *>(cpuVirtU64);
+			cand.target   = target;
+			__atomic_store_n(&cand.active, 1U, __ATOMIC_RELEASE);
+			slot = &cand;
+			break;
+		}
+	}
+	if (!slot) {
+		__atomic_fetch_add(&gState.nonStallOverflowWaiters, 1U, __ATOMIC_ACQ_REL);
+	}
+
+	volatile uint32_t *genPtr = slot ? &slot->gen : &gState.nonStallGen;
+	event_t waitEvt = reinterpret_cast<event_t>(slot ? &slot->event : &gState.nonStallEvent);
+	int rc = NNV_ERR_TIMEOUT;
+
 	for (;;) {
-		const uint32_t genBefore = __atomic_load_n(&gState.nonStallGen, __ATOMIC_ACQUIRE);
+		const uint32_t genBefore = __atomic_load_n(genPtr, __ATOMIC_ACQUIRE);
 		if (readSem() >= target) {
-			return NNV_OK;
+			rc = NNV_OK;
+			break;
 		}
 		if (!__atomic_load_n(&gState.nonStallEnabled, __ATOMIC_ACQUIRE) ||
 		    __atomic_load_n(&gState.nonStallStormMasked, __ATOMIC_ACQUIRE)) {
-			return NNV_ERR_UNSUPPORTED;
+			rc = NNV_ERR_UNSUPPORTED;
+			break;
 		}
 		if (mach_absolute_time() >= deadlineAbs) {
-			return NNV_ERR_TIMEOUT;
+			rc = NNV_ERR_TIMEOUT;
+			break;
 		}
 
-		wait_result_t wr = assert_wait_deadline(
-			reinterpret_cast<event_t>(&gState.nonStallEvent),
-			THREAD_ABORTSAFE,
-			deadlineAbs);
+		wait_result_t wr = assert_wait_deadline(waitEvt, THREAD_ABORTSAFE, deadlineAbs);
 		if (wr != THREAD_WAITING) {
 			if (readSem() >= target) {
-				return NNV_OK;
+				rc = NNV_OK;
+			} else if (wr == THREAD_TIMED_OUT) {
+				rc = NNV_ERR_TIMEOUT;
+			} else {
+				rc = NNV_ERR_BUSY;
 			}
-			if (wr == THREAD_TIMED_OUT) {
-				return NNV_ERR_TIMEOUT;
-			}
-			return NNV_ERR_BUSY;
+			break;
 		}
 
 		// Recheck after assert_wait_deadline to close the lost-wakeup race window.
 		if (readSem() >= target) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
-			return NNV_OK;
+			rc = NNV_OK;
+			break;
 		}
-		if (__atomic_load_n(&gState.nonStallGen, __ATOMIC_ACQUIRE) != genBefore ||
+		if (__atomic_load_n(genPtr, __ATOMIC_ACQUIRE) != genBefore ||
 		    !__atomic_load_n(&gState.nonStallEnabled, __ATOMIC_ACQUIRE)) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
 			continue;
@@ -1533,15 +1642,37 @@ extern "C" int nvgpu_wait_sem_kernel(const void *cpuVirtU64, uint64_t target, ui
 
 		wr = thread_block(THREAD_CONTINUE_NULL);
 		if (readSem() >= target) {
-			return NNV_OK;
+			rc = NNV_OK;
+			break;
 		}
 		if (wr == THREAD_INTERRUPTED) {
-			return NNV_ERR_BUSY;
+			rc = NNV_ERR_BUSY;
+			break;
 		}
 		if (wr == THREAD_TIMED_OUT || mach_absolute_time() >= deadlineAbs) {
-			return NNV_ERR_TIMEOUT;
+			rc = NNV_ERR_TIMEOUT;
+			break;
 		}
 	}
+
+	if (slot) {
+		__atomic_store_n(&slot->active, 0U, __ATOMIC_RELEASE);
+		while (__atomic_load_n(&slot->isrBusy, __ATOMIC_ACQUIRE) != 0U) {
+			__asm__ volatile("yield" ::: "memory");
+		}
+		slot->semCpu = nullptr;
+		slot->target = 0ULL;
+		slot->clientId = 0U;
+		slot->boHandle = 0U;
+		__atomic_store_n(&slot->claimed, 0U, __ATOMIC_RELEASE);
+	} else {
+		__atomic_fetch_sub(&gState.nonStallOverflowWaiters, 1U, __ATOMIC_RELEASE);
+	}
+	return rc;
+}
+
+extern "C" int nvgpu_wait_sem_kernel(const void *cpuVirtU64, uint64_t target, uint64_t timeoutNs) {
+	return nvgpu_wait_sem_kernel_ex(cpuVirtU64, target, timeoutNs, 0U, 0U);
 }
 
 extern "C" void nvidia_gpu_probe(void) {

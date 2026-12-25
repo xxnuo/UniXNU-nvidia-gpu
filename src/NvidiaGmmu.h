@@ -133,10 +133,14 @@ public:
 	size_t allocatedTablePages() const { return tableCount_; }
 	size_t freeVaRangeCount() const { return vaFreeCount_; }
 	uint64_t mappedBigPages64K() const { return mappedBigPages64K_; }
+	bool hasTlbDirty() const {
+		return __atomic_load_n(&tlbDirty_, __ATOMIC_ACQUIRE);
+	}
 	bool takeTlbDirty() {
-		bool d = tlbDirty_;
-		tlbDirty_ = false;
-		return d;
+		return __atomic_exchange_n(&tlbDirty_, false, __ATOMIC_ACQ_REL);
+	}
+	void markTlbDirty() {
+		__atomic_store_n(&tlbDirty_, true, __ATOMIC_RELEASE);
 	}
 
 private:

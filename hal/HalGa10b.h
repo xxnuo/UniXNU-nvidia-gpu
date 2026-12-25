@@ -137,6 +137,10 @@ constexpr uint32_t GA10B_GR_GPCCS_BASE              = 0x0041a000U;
 constexpr uint32_t GA10B_GR_GPCS_GPCCS_ENGINE_RESET_CTL = 0x0041a610U;
 constexpr uint32_t GA10B_GR_GPC0_GPCCS_ENGINE_RESET_CTL = 0x00502610U;
 
+constexpr uint32_t GA10B_LTC_TSTG_SET_MGMT_0        = 0x0017e2acU;
+constexpr uint32_t GA10B_LTC_TSTG_SET_MGMT_0_MAX_EVICT_LAST_SHIFT   = 16U;
+constexpr uint32_t GA10B_LTC_TSTG_SET_MGMT_0_MAX_EVICT_LAST_MASK    = (0x1FU << 16U);
+constexpr uint32_t GA10B_LTC_TSTG_SET_MGMT_0_MAX_EVICT_LAST_DEFAULT = 16U;
 constexpr uint32_t GA10B_LTC_TSTG_SET_MGMT_1        = 0x0017e39cU;
 constexpr uint32_t GA10B_LTC_TSTG_SET_MGMT_3        = 0x0017e2b4U;
 constexpr uint32_t GA10B_LTC_DSTG_ZBC_INDEX         = 0x0017e338U;
@@ -166,6 +170,7 @@ constexpr uint32_t GA10B_GR_FE_HWW_ESR              = 0x00404000U;
 constexpr uint32_t GA10B_GR_FE_GO_IDLE_TIMEOUT      = 0x00404154U;
 constexpr uint32_t GA10B_GR_FE_COMPUTE_GO_IDLE_TIMEOUT = 0x00404160U;
 constexpr uint32_t GA10B_GR_FE_PWR_MODE             = 0x00404170U;
+constexpr uint32_t GA10B_GR_FE_GFXP_WFI_TIMEOUT     = 0x004041c0U;
 constexpr uint32_t GA10B_GR_MME_SHADOW_RAM_INDEX    = 0x00404488U;
 constexpr uint32_t GA10B_GR_MME_SHADOW_RAM_DATA     = 0x0040448cU;
 constexpr uint32_t GA10B_GR_MME_HWW_ESR             = 0x00404490U;
@@ -199,6 +204,7 @@ constexpr uint32_t GA10B_GR_FECS_CTXSW_STATUS_1     = 0x00409400U;
 constexpr uint32_t GA10B_GR_FECS_CTXSW_IDLESTATE    = 0x00409420U;
 constexpr uint32_t GA10B_GR_FECS_METHOD_DATA        = 0x00409500U;
 constexpr uint32_t GA10B_GR_FECS_METHOD_PUSH        = 0x00409504U;
+constexpr uint32_t GA10B_GR_FECS_METHOD_DISCOVER_PREEMPTION_IMAGE_SIZE = 0x1aU;
 constexpr uint32_t GA10B_GR_FECS_CTX_STATE_STORE_MAJOR_REV_ID = 0x0040960cU;
 constexpr uint32_t GA10B_GR_FECS_CTXSW_RESET_CTL    = 0x00409614U;
 constexpr uint32_t GA10B_GR_FECS_CFG                = 0x00409620U;
@@ -256,6 +262,10 @@ constexpr uint32_t GA10B_GR_PPCS_WWDX_MAP_GPC_MAP(uint32_t i) { return 0x0041bf0
 constexpr uint32_t GA10B_GR_PPCS_WWDX_MAP_TABLE_CFG_COEFF(uint32_t i) { return 0x0041bfb0U + i * 4U; }
 constexpr uint32_t GA10B_GR_PPCS_WWDX_MAP_TABLE_CFG = 0x0041bfd0U;
 constexpr uint32_t GA10B_GR_GPC0_SWDX_PES_MASK      = 0x005001d0U;
+constexpr uint32_t GA10B_GR_GPC0_SWDX_RM_SPILL_BUFFER_ADDR = 0x005001d8U;
+constexpr uint32_t GA10B_GR_GPC0_SWDX_RM_SPILL_BUFFER_SIZE = 0x005001dcU;
+constexpr uint32_t GA10B_GR_GPCS_SWDX_BETA_CB_CTRL  = 0x004181e4U;
+constexpr uint32_t GA10B_GR_GPCS_PPCS_CBM_BETA_CB_CTRL = 0x0041befcU;
 constexpr uint32_t GA10B_GR_GPC0_GPM_PD_SM_ID(uint32_t i) { return 0x00500c10U + i * 4U; }
 constexpr uint32_t GA10B_GR_GPC0_GPM_PD_PES_TPC_ID_MASK(uint32_t i) { return 0x00500c30U + i * 4U; }
 constexpr uint32_t GA10B_GR_GPC0_GPM_PD_LIVE_PHYSICAL_PES = 0x00500c50U;
@@ -283,6 +293,17 @@ constexpr uint32_t GA10B_GR_BUNDLE_CB_SIZE          = 0x30U * 256U;   // 12 KiB
 constexpr uint32_t GA10B_GR_PAGEPOOL_CB_SIZE        = 0x200U * 256U;  // 128 KiB
 constexpr uint32_t GA10B_GR_ATTRIB_CB_SIZE          = 0x800U * 32U * 8U * 2U; // 1 MiB (8 TPCs, alpha+beta)
 constexpr uint32_t GA10B_GR_RTV_CB_SIZE             = 0x800U * 256U;  // 512 KiB
+// Verified GA10B GFXP preemption buffer sizes (`gr_init_ga10b.c`, `gr_init_tu104.c`, `gr_init_gp10b_fusa.c`).
+constexpr uint32_t GA10B_GR_GFXP_SPILL_BYTES        = 0x2e0U * 256U;  // 188416 B (184 KiB)
+constexpr uint32_t GA10B_GR_GFXP_PAGEPOOL_BYTES     = 0x200U * 256U;  // 131072 B (128 KiB)
+constexpr uint32_t GA10B_GR_GFXP_BETA_CB_SIZE       = 0x1100U;
+constexpr uint32_t GA10B_GR_GFXP_ALPHA_CB_SIZE      = 0x800U;
+constexpr uint32_t GA10B_GR_GFXP_ATTRIB_CB_BYTES    = (GA10B_GR_GFXP_BETA_CB_SIZE + GA10B_GR_GFXP_ALPHA_CB_SIZE) * 32U * 8U; // 1638400 B
+constexpr uint32_t GA10B_GR_GFXP_RTV_CB_DIV_256B    = 0x820U;         // default(0x800) + db_adder(0) + gfxp_adder(0x20)
+constexpr uint32_t GA10B_GR_GFXP_RTV_CB_ADDER_DIV_256B = 0x20U;
+constexpr uint32_t GA10B_GR_GFXP_RTV_CB_BYTES       = GA10B_GR_GFXP_RTV_CB_DIV_256B * 256U; // 532480 B
+constexpr uint32_t GA10B_GR_GFXP_CBES_RESERVE       = 0x100U;
+constexpr uint32_t GA10B_GR_GFXP_WFI_TIMEOUT_US     = 100U;
 
 // NVC797 subchannel and report semaphore methods (`clc797.h`).
 constexpr uint32_t GA10B_SUBCH_3D                   = 0U;
@@ -880,7 +901,8 @@ public:
 		uint32_t *hdrW,
 		uint64_t grCtxVa,
 		uint64_t patchCtxVa,
-		uint64_t privAccessMapVa);
+		uint64_t privAccessMapVa,
+		uint64_t preemptCtxswVa = 0ULL);
 
 	// Set main GR image zcull mode to no_ctxsw right before GOLDEN_IMAGE_SAVE (`ctx.c:656-664`).
 	static void initMainGrCtxHeaderPreSave(uint32_t *mainImgW);
@@ -890,7 +912,22 @@ public:
 		uint32_t *mainImgW,
 		uint64_t patchCtxVa,
 		uint64_t privAccessMapVa,
-		uint32_t patchCount = 0U);
+		uint32_t patchCount = 0U,
+		bool enableGfxp = false,
+		uint64_t preemptCtxswVa = 0ULL);
+
+	// Populate GA10B GFXP preemption buffer register patches into `patchCtxW` (`obj_ctx.c:337-368`).
+	// Returns number of (addr, data) entries written, or 0 on invalid/overflowing arguments.
+	static uint32_t buildGfxpPatchList(
+		uint32_t *patchCtxW,
+		size_t patchCtxBytes,
+		uint64_t spillVa,
+		uint32_t spillBytes,
+		uint64_t pagepoolVa,
+		uint32_t pagepoolBytes,
+		uint64_t betacbVa,
+		uint32_t betacbBytes,
+		uint64_t rtvCbVa);
 
 	// Point RAMIN engine_wfi_ptr (`raminW[132..133]`) at a virtual ctx_header GPU VA.
 	static void setRaminGrPtr(uint32_t *raminW, uint64_t ctxHeaderVa);
@@ -965,7 +1002,8 @@ public:
 		uint32_t *goldenSizeOut,
 		uint32_t *zcullSizeOut = nullptr,
 		uint32_t *fecsMb0Out = nullptr,
-		bool skipPreNonCtx = false) const;
+		bool skipPreNonCtx = false,
+		uint32_t *preemptSizeOut = nullptr) const;
 
 	// Post-ACR GR0 phase 2: bind golden instblk, load sw_ctx/bundles/methods, save golden GR context.
 	int buildAndSaveGoldenGrCtx(

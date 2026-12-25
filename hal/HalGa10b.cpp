@@ -534,6 +534,14 @@ int HalGa10b::configureFbAtomicMode(const NvidiaMmioOps &mmio) const {
 	mgmt1 &= ~((1U << 7U) | (1U << 29U));
 	mmio.write32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_1, mgmt1);
 
+	// Match `ga10b_set_default_l2_max_ways_evict_last` (`ltc_ga10b_fusa.c:98-115`):
+	// set max_evict_last=16 only when unconfigured (0) so existing fuse/HW defaults stay intact.
+	uint32_t mgmt0 = mmio.read32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_0);
+	if ((mgmt0 & GA10B_LTC_TSTG_SET_MGMT_0_MAX_EVICT_LAST_MASK) == 0U) {
+		mgmt0 |= (GA10B_LTC_TSTG_SET_MGMT_0_MAX_EVICT_LAST_DEFAULT << GA10B_LTC_TSTG_SET_MGMT_0_MAX_EVICT_LAST_SHIFT);
+		mmio.write32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_0, mgmt0);
+	}
+
 	// Match `NVGPU_ERRATA_200601972` (`ltc_ga10b_fusa.c:60-73`, `hal_ga10b.c:2047`):
 	// run post-ACR (`nvgpu_init.c:1150-1158`) to set disallow_clean_ce_imm | disallow_clean_fclr_imm.
 	uint32_t mgmt3 = mmio.read32(mmio.ctx, 0U, GA10B_LTC_TSTG_SET_MGMT_3);
@@ -1551,17 +1559,25 @@ void HalGa10b::initGrCtxHeader(
 	uint32_t *hdrW,
 	uint64_t grCtxVa,
 	uint64_t patchCtxVa,
-	uint64_t privAccessMapVa) {
+	uint64_t privAccessMapVa,
+	uint64_t preemptCtxswVa) {
 	if (!hdrW) {
 		return;
 	}
-	// Exact `hw_ctxsw_prog_ga10b.h` byte offsets (`subctx.c:143-158`).
+	// Exact `hw_ctxsw_prog_ga10b.h` byte offsets (`subctx.c:143-158, 207-212`).
 	memset(hdrW, 0, 0x300U);
 	hdrW[0x0cU / 4U] = 0x21U; // ctl = type_per_veid_header_v()
 	hdrW[0x10U / 4U] = 0U;    // patch_count
 	hdrW[0x14U / 4U] = static_cast<uint32_t>(patchCtxVa);
 	hdrW[0x18U / 4U] = static_cast<uint32_t>(patchCtxVa >> 32U);
 	hdrW[0x1cU / 4U] = 1U;    // zcull_mode_no_ctxsw_v()
+	if (preemptCtxswVa != 0ULL) {
+		uint64_t pShifted = preemptCtxswVa >> 8U;
+		hdrW[0x64U / 4U] = static_cast<uint32_t>(pShifted >> 32U);
+		hdrW[0x68U / 4U] = static_cast<uint32_t>(pShifted);
+		hdrW[0x70U / 4U] = static_cast<uint32_t>(pShifted >> 32U);
+		hdrW[0x74U / 4U] = static_cast<uint32_t>(pShifted);
+	}
 	hdrW[0x78U / 4U] = static_cast<uint32_t>(grCtxVa >> 32U);
 	hdrW[0x7cU / 4U] = static_cast<uint32_t>(grCtxVa);
 	hdrW[0xa0U / 4U] = 2U;    // priv_access_map_config_mode_use_map_f()
@@ -1583,7 +1599,9 @@ void HalGa10b::initMainGrCtxHeaderFields(
 	uint32_t *mainImgW,
 	uint64_t patchCtxVa,
 	uint64_t privAccessMapVa,
-	uint32_t patchCount) {
+	uint32_t patchCount,
+	bool enableGfxp,
+	uint64_t preemptCtxswVa) {
 	if (!mainImgW) {
 		return;
 	}
@@ -1606,11 +1624,92 @@ void HalGa10b::initMainGrCtxHeaderFields(
 	mainImgW[0x2cU / 4U] = 0U;
 	mainImgW[0x94U / 4U] = 0U;
 	mainImgW[0x3cU / 4U] &= ~(1U << 3U); // verif_features_disabled
-	mainImgW[0x80U / 4U] = 0U; // graphics_preemption_options = WFI
+	if (enableGfxp && preemptCtxswVa != 0ULL) {
+		uint64_t pShifted = preemptCtxswVa >> 8U;
+		mainImgW[0x64U / 4U] = static_cast<uint32_t>(pShifted >> 32U);
+		mainImgW[0x68U / 4U] = static_cast<uint32_t>(pShifted);
+		mainImgW[0x70U / 4U] = static_cast<uint32_t>(pShifted >> 32U);
+		mainImgW[0x74U / 4U] = static_cast<uint32_t>(pShifted);
+		mainImgW[0x80U / 4U] = 1U; // graphics_preemption_options = GFXP
+	} else {
+		mainImgW[0x80U / 4U] = 0U; // graphics_preemption_options = WFI
+	}
 	mainImgW[0x84U / 4U] = 1U; // compute_preemption_options = CTA
 	mainImgW[0xa0U / 4U] = 2U; // priv_access_map_config_mode_use_map
 	mainImgW[0xa4U / 4U] = static_cast<uint32_t>(privAccessMapVa);
 	mainImgW[0xa8U / 4U] = static_cast<uint32_t>(privAccessMapVa >> 32U);
+}
+
+uint32_t HalGa10b::buildGfxpPatchList(
+	uint32_t *patchCtxW,
+	size_t patchCtxBytes,
+	uint64_t spillVa,
+	uint32_t spillBytes,
+	uint64_t pagepoolVa,
+	uint32_t pagepoolBytes,
+	uint64_t betacbVa,
+	uint32_t betacbBytes,
+	uint64_t rtvCbVa) {
+	// Verified against `obj_ctx.c:337-368`, `gr_init_tu104.c:195-219`, `gr_init_gv11b_fusa.c:727-745,1215-1295`,
+	// `gr_init_gp10b_fusa.c:155-188`, `gr_init_gm20b_fusa.c:413-438`.
+	// All >> 8 addresses must fit in 32 bits (i.e. GPU VA < 1 TiB / 40-bit).
+	if (!patchCtxW || patchCtxBytes < (18U * 8U) ||
+	    spillVa == 0ULL || pagepoolVa == 0ULL || betacbVa == 0ULL || rtvCbVa == 0ULL ||
+	    spillBytes == 0U || pagepoolBytes == 0U || betacbBytes == 0U ||
+	    ((spillVa >> 40U) != 0ULL) || ((pagepoolVa >> 40U) != 0ULL) ||
+	    ((betacbVa >> 40U) != 0ULL) || ((rtvCbVa >> 40U) != 0ULL)) {
+		return 0U;
+	}
+	uint32_t maxEntries = static_cast<uint32_t>(patchCtxBytes / 8U);
+	uint32_t count = 0U;
+	auto emit = [&](uint32_t addr, uint32_t val) {
+		if (count < maxEntries) {
+			patchCtxW[count * 2U]      = addr;
+			patchCtxW[count * 2U + 1U] = val;
+			++count;
+		}
+	};
+
+	// 1. BETACB (attrib CB) with GFXP extra capacity (`gv11b_gr_init_commit_global_attrib_cb`).
+	uint32_t attrAddr = static_cast<uint32_t>(betacbVa >> 12U);
+	uint32_t attrAddr28 = attrAddr & 0x0FFFFFFFU;
+	uint32_t attrDiv128 = (betacbBytes / 128U) & 0x1FFFFFU;
+	emit(GA10B_GR_GPCS_SETUP_ATTRIB_CB_BASE, attrAddr28 | 0x80000000U);
+	emit(GA10B_GR_GPCS_TPCS_PE_PIN_CB_GLOBAL_BASE, attrAddr28 | 0x10000000U);
+	emit(GA10B_GR_GPCS_TPCS_MPC_VTG_CB_GLOBAL_BASE, attrAddr28 | 0x10000000U);
+	emit(GA10B_GR_GPCS_TPCS_TEX_RM_CB_0, attrAddr);
+	emit(GA10B_GR_GPCS_TPCS_TEX_RM_CB_1, attrDiv128 | 0x80000000U);
+
+	// 2. Per-channel pagepool (`gp10b_gr_init_commit_global_pagepool`, global_ctx=false).
+	uint32_t ppAddr = static_cast<uint32_t>(pagepoolVa >> 8U);
+	uint32_t ppPages = pagepoolBytes / 256U;
+	if (ppPages == 0x200U) {
+		ppPages = 0U; // hwmax encoding
+	}
+	emit(GA10B_GR_SCC_PAGEPOOL_BASE, ppAddr);
+	emit(GA10B_GR_SCC_PAGEPOOL, (ppPages & 0x3FFU) | 0x80000000U);
+	emit(GA10B_GR_GPCS_GCC_PAGEPOOL_BASE, ppAddr);
+	emit(GA10B_GR_GPCS_GCC_PAGEPOOL, ppPages & 0x3FFU);
+
+	// 3. GFXP spill buffer (`gv11b_gr_init_commit_ctxsw_spill`).
+	emit(GA10B_GR_GPC0_SWDX_RM_SPILL_BUFFER_ADDR, static_cast<uint32_t>(spillVa >> 8U));
+	emit(GA10B_GR_GPC0_SWDX_RM_SPILL_BUFFER_SIZE, (spillBytes / 256U) & 0xFFFFU);
+
+	// 4. CBES reserve (`gv11b_gr_init_commit_cbes_reserve`).
+	emit(GA10B_GR_GPCS_SWDX_BETA_CB_CTRL, GA10B_GR_GFXP_CBES_RESERVE);
+	emit(GA10B_GR_GPCS_PPCS_CBM_BETA_CB_CTRL, GA10B_GR_GFXP_CBES_RESERVE);
+
+	// 5. GFXP WFI timeout (`gv11b_gr_init_commit_gfxp_wfi_timeout`, unit already usec in GR_DEBUG_2).
+	emit(GA10B_GR_FE_GFXP_WFI_TIMEOUT, GA10B_GR_GFXP_WFI_TIMEOUT_US);
+
+	// 6. GFXP RTV circular buffer (`tu104_gr_init_commit_gfxp_rtv_cb`).
+	uint32_t rtvAddr = static_cast<uint32_t>(rtvCbVa >> 8U);
+	emit(GA10B_GR_SCC_RM_RTV_CB_BASE, rtvAddr);
+	emit(GA10B_GR_SCC_RM_RTV_CB_SIZE, GA10B_GR_GFXP_RTV_CB_DIV_256B & 0x7FFFU);
+	emit(GA10B_GR_GPCS_GCC_RM_RTV_CB_BASE, rtvAddr);
+	emit(GA10B_GR_SCC_RM_GFXP_RESERVE, GA10B_GR_GFXP_RTV_CB_ADDER_DIV_256B & 0x7FFFU);
+
+	return count;
 }
 
 void HalGa10b::setRaminGrPtr(uint32_t *raminW, uint64_t ctxHeaderVa) {
@@ -2601,12 +2700,14 @@ int HalGa10b::startFecsAndDiscoverGrCtxSize(
 	uint32_t *goldenSizeOut,
 	uint32_t *zcullSizeOut,
 	uint32_t *fecsMb0Out,
-	bool skipPreNonCtx) const {
+	bool skipPreNonCtx,
+	uint32_t *preemptSizeOut) const {
 	if (!mmio.read32 || !mmio.write32 || !goldenSizeOut) {
 		return NNV_ERR_INVALID_ARG;
 	}
 	*goldenSizeOut = 0U;
 	if (zcullSizeOut) *zcullSizeOut = 0U;
+	if (preemptSizeOut) *preemptSizeOut = 0U;
 
 	if (!skipPreNonCtx) {
 		(void)prepareGrPreAcr(mmio, net);
@@ -2643,6 +2744,10 @@ int HalGa10b::startFecsAndDiscoverGrCtxSize(
 	}
 	if (zcullSizeOut) {
 		(void)fecsSubmitMethod(mmio, 0x16U, 0xDEADCA11U, 0xFFFFFFFFU, 0U, 0U, true, zcullSizeOut);
+	}
+	if (preemptSizeOut) {
+		(void)fecsSubmitMethod(mmio, GA10B_GR_FECS_METHOD_DISCOVER_PREEMPTION_IMAGE_SIZE,
+		                       0xDEADCA11U, 0xFFFFFFFFU, 0U, 0U, true, preemptSizeOut);
 	}
 	return setupGrHwPostFecs(mmio, caps_.numGpc, activeLtcs_, scgOrder, tpcCount, gpcTpcCounts, pdTpc);
 }
