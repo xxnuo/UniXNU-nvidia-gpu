@@ -1252,7 +1252,7 @@ IOReturn AGXDeviceUserClient::externalMethod(
 							big64k = core->gmmu().mappedBigPages64K();
 							if (isGopScanout) {
 								needLogGop = true;
-							} else if (!firstImportLogged_ || req.sizeBytes >= (256ULL << 20U)) {
+							} else if (!firstImportLogged_) {
 								firstImportLogged_ = true;
 								needLogImp = true;
 							}
