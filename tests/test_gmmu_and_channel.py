@@ -1588,10 +1588,24 @@ static void testGopScanoutNcohAndBoAccountingAndGrBusy() {
     assert(!core->isGrHwBusy());
 
     // 6. Verify GA10B hardware PMU idle counters init + sampling + saturation/error rejection.
+    assert(GA10B_PPWR_PMU_IDLE_MASK_1(0U) == 0x0010be80U);
+    assert(GA10B_PPWR_PMU_IDLE_MASK_2(0U) == 0x0010bec0U);
+    for (uint32_t i = 1U; i <= 3U; ++i) {
+        mm.regs[GA10B_PPWR_PMU_IDLE_MASK(i)]   = 0xDEADBEEFU;
+        mm.regs[GA10B_PPWR_PMU_IDLE_MASK_1(i)] = 0xFFFFFFFFU;
+        mm.regs[GA10B_PPWR_PMU_IDLE_MASK_2(i)] = 0xA5A5A5A5U;
+    }
     core->initHwIdleCounters();
     assert(mm.regs[GA10B_PPWR_PMU_IDLE_MASK(1U)] ==
            (GA10B_PPWR_PMU_IDLE_MASK_GR | GA10B_PPWR_PMU_IDLE_MASK_CE2));
+    assert(mm.regs[GA10B_PPWR_PMU_IDLE_MASK_1(1U)] == 0U);
+    assert(mm.regs[GA10B_PPWR_PMU_IDLE_MASK_2(1U)] == 0U);
+    assert(mm.regs[GA10B_PPWR_PMU_IDLE_MASK(2U)] == 0U);
+    assert(mm.regs[GA10B_PPWR_PMU_IDLE_MASK_1(2U)] == 0U);
+    assert(mm.regs[GA10B_PPWR_PMU_IDLE_MASK_2(2U)] == 0U);
     assert(mm.regs[GA10B_PPWR_PMU_IDLE_MASK(3U)] == GA10B_PPWR_PMU_IDLE_MASK_GR);
+    assert(mm.regs[GA10B_PPWR_PMU_IDLE_MASK_1(3U)] == 0U);
+    assert(mm.regs[GA10B_PPWR_PMU_IDLE_MASK_2(3U)] == 0U);
     assert((mm.regs[GA10B_PPWR_PMU_IDLE_CTRL(1U)] & 0x7U) == GA10B_PPWR_PMU_IDLE_CTRL_VALUE_BUSY);
     assert((mm.regs[GA10B_PPWR_PMU_IDLE_CTRL(2U)] & 0x7U) == GA10B_PPWR_PMU_IDLE_CTRL_VALUE_ALWAYS);
     assert((mm.regs[GA10B_PPWR_PMU_IDLE_CTRL(3U)] & 0x7U) == GA10B_PPWR_PMU_IDLE_CTRL_VALUE_BUSY);
@@ -1620,6 +1634,96 @@ static void testGopScanoutNcohAndBoAccountingAndGrBusy() {
     assert(!core->sampleHwUtilization(&devPct, &grPct));
     mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(2U)] = 0xBADF0001U;
     assert(!core->sampleHwUtilization(&devPct, &grPct));
+
+    // 7. Verify NvidiaPerfTelemetry multi-sample 64-bit HW accumulation across >2s polling interval
+    // (~3.12B cycles at 1300.5 MHz > 31-bit counter limit) without saturation or MMIO thrashing.
+    auto addMockCycles = [&](uint64_t totalCyc, uint64_t devCyc, uint64_t grCyc) {
+        auto add1 = [&](uint32_t reg, uint64_t delta) {
+            uint64_t cur = mm.regs[reg] & GA10B_PPWR_PMU_IDLE_COUNT_VALUE_MASK;
+            uint64_t nxt = cur + delta;
+            if (nxt > GA10B_PPWR_PMU_IDLE_COUNT_VALUE_MASK) {
+                nxt = GA10B_PPWR_PMU_IDLE_COUNT_VALUE_MASK;
+            }
+            mm.regs[reg] = static_cast<uint32_t>(nxt);
+        };
+        add1(GA10B_PPWR_PMU_IDLE_COUNT(1U), devCyc);
+        add1(GA10B_PPWR_PMU_IDLE_COUNT(2U), totalCyc);
+        add1(GA10B_PPWR_PMU_IDLE_COUNT(3U), grCyc);
+    };
+
+    mm.regs[GA10B_GR_STATUS] = 0U;
+    core->initHwIdleCounters();
+    NvidiaPerfTelemetry perf{};
+    uint64_t tNs = 1000000000ULL; // 1.0 s baseline
+    perf.resetHwAccumulatorsLocked(tNs);
+    uint32_t outDev = 99U, outGr = 99U, outTiler = 99U;
+    assert(perf.sampleStatisticsLocked(core, tNs, &outDev, &outGr, &outTiler));
+    assert(outDev == 0U && outGr == 0U && outTiler == 0U);
+
+    // Simulate 144 frames at 60 Hz (16,666,667 ns/frame = 2.40 s total, 3.1212B cycles at 1300.5 MHz):
+    // First 72 frames: 20% device / 10% GR; second 72 frames: 40% device / 30% GR -> exact 30% / 20% avg.
+    constexpr uint64_t kFrameNs   = 16666667ULL;
+    constexpr uint64_t kFrameCyc  = 21675000ULL; // ~16.67 ms * 1300.5 MHz
+    uint32_t hwResetsObserved = 0U;
+    for (uint32_t f = 0U; f < 144U; ++f) {
+        const uint64_t devCyc = (f < 72U) ? (kFrameCyc * 20ULL / 100ULL) : (kFrameCyc * 40ULL / 100ULL);
+        const uint64_t grCyc  = (f < 72U) ? (kFrameCyc * 10ULL / 100ULL) : (kFrameCyc * 30ULL / 100ULL);
+        perf.recordGpuSubmitLocked(core, true, tNs);
+        perf.recordWaitSemBeginLocked(core, tNs + 50000ULL);
+        addMockCycles(kFrameCyc, devCyc, grCyc);
+        // Counter 2 must never approach 31-bit saturation (0x7F000000) during active frames.
+        assert((mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(2U)] & GA10B_PPWR_PMU_IDLE_COUNT_VALUE_MASK) < 0x40000000U);
+        tNs += kFrameNs;
+        perf.recordWaitSemEndLocked(core, true, tNs);
+        if (mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(2U)] == GA10B_PPWR_PMU_IDLE_COUNT_RESET) {
+            ++hwResetsObserved;
+        }
+    }
+    // Across 2.4 s with 400 ms sampling interval, expect 5..6 periodic hardware samples (not 144).
+    assert(hwResetsObserved >= 5U && hwResetsObserved <= 6U);
+    assert(perf.perfHwAccTotal_ > 0x7FFFFFFFULL); // 64-bit accumulator exceeded 31-bit counter max!
+    assert(perf.sampleStatisticsLocked(core, tNs, &outDev, &outGr, &outTiler));
+    assert(outDev == 30U && outGr == 20U && outTiler == 20U);
+    assert(perf.perfHwAccTotal_ == 0ULL && perf.perfHwAccDevBusy_ == 0ULL && perf.perfHwAccGrBusy_ == 0ULL);
+
+    // 8. Saturated idle counter (>1.64 s without submits/waits, even after an unwaited submit)
+    // must report 0% instead of falling through to stale software accumulation / spiking to 99%.
+    perf.recordGpuSubmitLocked(core, true, tNs + 1000000ULL);
+    tNs += 2500000000ULL; // 2.5 s completely idle -> 31-bit counter saturates to 0x7FFFFFFF
+    mm.regs[GA10B_GR_STATUS] = 0U;
+    mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(1U)] = 2000U;
+    mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(2U)] = 0x7FFFFFFFU;
+    mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(3U)] = 1000U;
+    outDev = outGr = outTiler = 99U;
+    assert(perf.sampleStatisticsLocked(core, tNs, &outDev, &outGr, &outTiler));
+    assert(outDev == 0U && outGr == 0U && outTiler == 0U);
+
+    // Also verify a 450 ms 80%-busy burst followed by a 2.05 s saturated idle tail scales down (~14%), not 80%/99%.
+    addMockCycles(585000000ULL, 468000000ULL, 468000000ULL); // 450 ms @ 80%
+    perf.recordWaitSemBeginLocked(core, tNs + 10000ULL);
+    tNs += 450000000ULL;
+    perf.recordWaitSemEndLocked(core, true, tNs);
+    assert(perf.perfHwAccTotal_ == 585000000ULL);
+    tNs += 2050000000ULL; // +2.05 s idle (total window = 2.50 s) -> counter saturates
+    mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(1U)] = 0U;
+    mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(2U)] = 0x7FFFFFFFU;
+    mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(3U)] = 0U;
+    assert(perf.sampleStatisticsLocked(core, tNs, &outDev, &outGr, &outTiler));
+    assert(outDev == 14U && outGr == 14U && outTiler == 14U);
+
+    // 9. Verify software fallback (no HW idle counters) with 60 Hz inter-frame idle gaps (16.6 ms):
+    // unwaited submit followed 16.4 ms later by a 200 us WAIT_SEM must NOT miscount 16.4 ms idle gap as busy.
+    NvidiaPerfTelemetry swPerf{};
+    uint64_t swNs = 5000000000ULL;
+    assert(swPerf.sampleStatisticsLocked(nullptr, swNs, &outDev, &outGr, &outTiler));
+    for (uint32_t f = 0U; f < 60U; ++f) {
+        swPerf.recordGpuSubmitLocked(nullptr, true, swNs);
+        swPerf.recordWaitSemBeginLocked(nullptr, swNs + 16466667ULL); // 16.47 ms idle gap (> 1 ms stale cap)
+        swNs += kFrameNs;                                             // 200 us wait
+        swPerf.recordWaitSemEndLocked(nullptr, true, swNs);
+    }
+    assert(swPerf.sampleStatisticsLocked(nullptr, swNs, &outDev, &outGr, &outTiler));
+    assert(outDev <= 4U && outGr <= 4U); // ~3% (300 us tail + 200 us wait per 16.67 ms), never 99%!
 
     core->detach();
     delete core;

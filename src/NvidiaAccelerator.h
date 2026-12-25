@@ -32,7 +32,9 @@ public:
 	void invalidateTlbIfDirty();
 	void flushGpuL2(bool invalidate);
 	bool isGrHwBusy() const;
+	bool hasHwIdleCounters() const;
 	void initHwIdleCounters() const;
+	bool sampleHwIdleCounters(uint32_t *devBusyOut, uint32_t *grBusyOut, uint32_t *totalOut) const;
 	bool sampleHwUtilization(uint32_t *devicePctOut, uint32_t *rendererPctOut) const;
 	bool isAttached() const { return attached_; }
 	const char *lastFailStep() const { return lastFailStep_; }
@@ -79,6 +81,38 @@ private:
 	bool attached_ = false;
 	const char *lastFailStep_ = "none";
 	int lastFailRc_ = 0;
+};
+
+// Portable PerformanceStatistics state machine shared between XNU AGXAccelerator
+// (under perfLock_) and host ASan/UBSan unit tests.
+struct NvidiaPerfTelemetry {
+	uint64_t perfLastUpdateNs_ = 0ULL;
+	uint64_t perfPrevWindowNs_ = 0ULL;
+	uint64_t perfDeviceBusyNs_ = 0ULL;
+	uint64_t perfGrBusyNs_ = 0ULL;
+	uint64_t perfPrevDeviceBusyNs_ = 0ULL;
+	uint64_t perfPrevGrBusyNs_ = 0ULL;
+	uint64_t perfDeviceActiveStartNs_ = 0ULL;
+	uint64_t perfGrActiveStartNs_ = 0ULL;
+	uint64_t perfLastSubmitNs_ = 0ULL;
+	uint64_t perfLastGrSubmitNs_ = 0ULL;
+	uint64_t perfHwAccDevBusy_ = 0ULL;
+	uint64_t perfHwAccGrBusy_ = 0ULL;
+	uint64_t perfHwAccTotal_ = 0ULL;
+	uint64_t perfLastHwSampleNs_ = 0ULL;
+	uint32_t perfWaiters_ = 0U;
+
+	void resetHwAccumulatorsLocked(uint64_t nowNs);
+	bool accumulateHwIdleLocked(NvidiaAcceleratorCore *core, uint64_t nowNs, bool force);
+	void recordGpuSubmitLocked(NvidiaAcceleratorCore *core, bool isGr, uint64_t nowNs);
+	void recordWaitSemBeginLocked(NvidiaAcceleratorCore *core, uint64_t nowNs);
+	void recordWaitSemEndLocked(NvidiaAcceleratorCore *core, bool waitOk, uint64_t nowNs);
+	bool sampleStatisticsLocked(
+		NvidiaAcceleratorCore *core,
+		uint64_t nowNs,
+		uint32_t *deviceUtilOut,
+		uint32_t *rendererUtilOut,
+		uint32_t *tilerUtilOut);
 };
 
 } // namespace unixnu::nv
@@ -168,17 +202,8 @@ private:
 	bool openedLogged_ = false;
 	mutable bool pluginNameLogged_ = false;
 	mutable bool pluginClassLogged_ = false;
-	mutable uint64_t perfLastUpdateNs_ = 0ULL;
-	mutable uint64_t perfPrevWindowNs_ = 0ULL;
-	mutable uint64_t perfDeviceBusyNs_ = 0ULL;
-	mutable uint64_t perfGrBusyNs_ = 0ULL;
-	mutable uint64_t perfPrevDeviceBusyNs_ = 0ULL;
-	mutable uint64_t perfPrevGrBusyNs_ = 0ULL;
-	mutable uint64_t perfDeviceActiveStartNs_ = 0ULL;
-	mutable uint64_t perfGrActiveStartNs_ = 0ULL;
-	mutable uint64_t perfLastSubmitNs_ = 0ULL;
-	mutable uint64_t perfLastGrSubmitNs_ = 0ULL;
-	mutable uint32_t perfWaiters_ = 0U;
+	mutable unixnu::nv::NvidiaPerfTelemetry perf_{};
+	bool accumulateHwIdleLocked(unixnu::nv::NvidiaAcceleratorCore *core, uint64_t nowNs, bool force) const;
 };
 
 class AGXDeviceUserClient final : public IOUserClient {

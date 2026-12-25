@@ -100,9 +100,11 @@ constexpr uint32_t GA10B_PPWR_PMU_QUEUE_TAIL(uint32_t i) { return 0x0010a820U + 
 constexpr uint32_t GA10B_PPWR_PMU_BAR0_FECS_ERROR   = 0x0010a988U;
 constexpr uint32_t GA10B_PPWR_PMU_BAR0_HOST_ERROR   = 0x0010a990U;
 constexpr uint32_t GA10B_PPWR_FALCON2_BASE          = 0x0010b000U;
-constexpr uint32_t GA10B_PPWR_PMU_IDLE_MASK(uint32_t i)  { return 0x0010be40U + i * 4U; }
-constexpr uint32_t GA10B_PPWR_PMU_IDLE_COUNT(uint32_t i) { return 0x0010bf80U + i * 4U; }
-constexpr uint32_t GA10B_PPWR_PMU_IDLE_CTRL(uint32_t i)  { return 0x0010bfc0U + i * 4U; }
+constexpr uint32_t GA10B_PPWR_PMU_IDLE_MASK(uint32_t i)   { return 0x0010be40U + i * 4U; }
+constexpr uint32_t GA10B_PPWR_PMU_IDLE_MASK_1(uint32_t i) { return 0x0010be80U + i * 4U; }
+constexpr uint32_t GA10B_PPWR_PMU_IDLE_MASK_2(uint32_t i) { return 0x0010bec0U + i * 4U; }
+constexpr uint32_t GA10B_PPWR_PMU_IDLE_COUNT(uint32_t i)  { return 0x0010bf80U + i * 4U; }
+constexpr uint32_t GA10B_PPWR_PMU_IDLE_CTRL(uint32_t i)   { return 0x0010bfc0U + i * 4U; }
 constexpr uint32_t GA10B_PPWR_PMU_IDLE_MASK_GR           = 0x00000001U;
 constexpr uint32_t GA10B_PPWR_PMU_IDLE_MASK_CE2          = 0x00200000U;
 constexpr uint32_t GA10B_PPWR_PMU_IDLE_COUNT_VALUE_MASK  = 0x7FFFFFFFU;

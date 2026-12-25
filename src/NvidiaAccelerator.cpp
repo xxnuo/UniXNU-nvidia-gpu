@@ -232,19 +232,33 @@ bool NvidiaAcceleratorCore::isGrHwBusy() const {
 	return (st & 0x1U) != 0U;
 }
 
+bool NvidiaAcceleratorCore::hasHwIdleCounters() const {
+	return attached_ && hal_ && hal_->caps().chipId == NATIVE_NV_CHIP_GA10B &&
+	       mmio_.read32 != nullptr && mmio_.write32 != nullptr;
+}
+
 void NvidiaAcceleratorCore::initHwIdleCounters() const {
-	if (attached_ && hal_ && hal_->caps().chipId == NATIVE_NV_CHIP_GA10B && mmio_.read32 && mmio_.write32) {
+	if (hasHwIdleCounters()) {
 		static_cast<HalGa10b *>(hal_)->initIdleCounters(mmio_);
 	}
 }
 
+bool NvidiaAcceleratorCore::sampleHwIdleCounters(
+	uint32_t *devBusyOut,
+	uint32_t *grBusyOut,
+	uint32_t *totalOut) const {
+	if (!hasHwIdleCounters() || !devBusyOut || !grBusyOut || !totalOut) {
+		return false;
+	}
+	return static_cast<HalGa10b *>(hal_)->sampleIdleCounters(mmio_, devBusyOut, grBusyOut, totalOut);
+}
+
 bool NvidiaAcceleratorCore::sampleHwUtilization(uint32_t *devicePctOut, uint32_t *rendererPctOut) const {
-	if (!attached_ || !hal_ || hal_->caps().chipId != NATIVE_NV_CHIP_GA10B ||
-	    !devicePctOut || !rendererPctOut) {
+	if (!devicePctOut || !rendererPctOut) {
 		return false;
 	}
 	uint32_t devBusy = 0U, grBusy = 0U, total = 0U;
-	if (!static_cast<HalGa10b *>(hal_)->sampleIdleCounters(mmio_, &devBusy, &grBusy, &total)) {
+	if (!sampleHwIdleCounters(&devBusy, &grBusy, &total)) {
 		return false;
 	}
 	uint64_t devPct = (static_cast<uint64_t>(devBusy) * 100ULL + (total / 2U)) / total;
@@ -254,6 +268,246 @@ bool NvidiaAcceleratorCore::sampleHwUtilization(uint32_t *devicePctOut, uint32_t
 	if (grPct > devPct)  devPct = grPct;
 	*devicePctOut   = static_cast<uint32_t>(devPct);
 	*rendererPctOut = static_cast<uint32_t>(grPct);
+	return true;
+}
+
+void NvidiaPerfTelemetry::resetHwAccumulatorsLocked(uint64_t nowNs) {
+	perfHwAccDevBusy_   = 0ULL;
+	perfHwAccGrBusy_    = 0ULL;
+	perfHwAccTotal_     = 0ULL;
+	perfLastHwSampleNs_ = nowNs;
+}
+
+bool NvidiaPerfTelemetry::accumulateHwIdleLocked(
+	NvidiaAcceleratorCore *core,
+	uint64_t nowNs,
+	bool force) {
+	if (!core || !core->isAttached() || !core->hasHwIdleCounters()) {
+		return false;
+	}
+	constexpr uint64_t kHwSampleIntervalNs = 400000000ULL; // 400 ms (< ~1.64 s 31-bit wrap at 1300.5 MHz)
+	const bool due = force || perfLastHwSampleNs_ == 0ULL ||
+	                 (nowNs >= perfLastHwSampleNs_ && (nowNs - perfLastHwSampleNs_) >= kHwSampleIntervalNs);
+	if (!due) {
+		return false;
+	}
+	uint32_t devBusy = 0U;
+	uint32_t grBusy  = 0U;
+	uint32_t total   = 0U;
+	const bool ok = core->sampleHwIdleCounters(&devBusy, &grBusy, &total);
+	perfLastHwSampleNs_ = nowNs;
+	if (ok) {
+		perfHwAccDevBusy_ += devBusy;
+		perfHwAccGrBusy_  += grBusy;
+		perfHwAccTotal_   += total;
+	}
+	return ok;
+}
+
+void NvidiaPerfTelemetry::recordGpuSubmitLocked(
+	NvidiaAcceleratorCore *core,
+	bool isGr,
+	uint64_t nowNs) {
+	accumulateHwIdleLocked(core, nowNs, false);
+	const bool grHwBusy = (core && core->isAttached() && core->isGrHwBusy());
+	constexpr uint64_t kUnwaitedTailCapNs = 300000ULL; // 300 us cap for userspace-polled submits
+
+	// Close any previous un-waited submit interval whose GPU work already finished
+	// in userspace without entering NNV_SEL_WAIT_SEM; otherwise periodic 60 Hz submits
+	// would keep perf*ActiveStartNs_ open across the entire idle gap and report ~99%.
+	if (perfWaiters_ == 0U && !grHwBusy) {
+		if (perfDeviceActiveStartNs_ != 0ULL && nowNs > perfLastSubmitNs_ &&
+		    (nowNs - perfLastSubmitNs_) > kUnwaitedTailCapNs) {
+			uint64_t endNs = perfLastSubmitNs_ + kUnwaitedTailCapNs;
+			if (endNs > nowNs) endNs = nowNs;
+			if (endNs > perfDeviceActiveStartNs_) {
+				perfDeviceBusyNs_ += (endNs - perfDeviceActiveStartNs_);
+			}
+			perfDeviceActiveStartNs_ = nowNs;
+		}
+		if (isGr && perfGrActiveStartNs_ != 0ULL && nowNs > perfLastGrSubmitNs_ &&
+		    (nowNs - perfLastGrSubmitNs_) > kUnwaitedTailCapNs) {
+			uint64_t endNs = perfLastGrSubmitNs_ + kUnwaitedTailCapNs;
+			if (endNs > nowNs) endNs = nowNs;
+			if (endNs > perfGrActiveStartNs_) {
+				perfGrBusyNs_ += (endNs - perfGrActiveStartNs_);
+			}
+			perfGrActiveStartNs_ = nowNs;
+		}
+	}
+	perfLastSubmitNs_ = nowNs;
+	if (perfDeviceActiveStartNs_ == 0ULL) {
+		perfDeviceActiveStartNs_ = nowNs;
+	}
+	if (isGr) {
+		perfLastGrSubmitNs_ = nowNs;
+		if (perfGrActiveStartNs_ == 0ULL) {
+			perfGrActiveStartNs_ = nowNs;
+		}
+	}
+}
+
+void NvidiaPerfTelemetry::recordWaitSemBeginLocked(
+	NvidiaAcceleratorCore *core,
+	uint64_t nowNs) {
+	const bool grHwBusy = (core && core->isAttached() && core->isGrHwBusy());
+	constexpr uint64_t kStaleUnwaitedNs   = 1000000ULL; // 1 ms (< 16.6 ms / 33.3 ms 60/30 Hz gaps)
+	constexpr uint64_t kUnwaitedTailCapNs = 300000ULL;  // 300 us max tail for un-waited submits
+	if (perfWaiters_ == 0U && !grHwBusy) {
+		if (perfDeviceActiveStartNs_ != 0ULL && nowNs > perfLastSubmitNs_ &&
+		    (nowNs - perfLastSubmitNs_) > kStaleUnwaitedNs) {
+			uint64_t endNs = perfLastSubmitNs_ + kUnwaitedTailCapNs;
+			if (endNs > nowNs) endNs = nowNs;
+			if (endNs > perfDeviceActiveStartNs_) {
+				perfDeviceBusyNs_ += (endNs - perfDeviceActiveStartNs_);
+			}
+			perfDeviceActiveStartNs_ = 0ULL;
+		}
+		if (perfGrActiveStartNs_ != 0ULL && nowNs > perfLastGrSubmitNs_ &&
+		    (nowNs - perfLastGrSubmitNs_) > kStaleUnwaitedNs) {
+			uint64_t endNs = perfLastGrSubmitNs_ + kUnwaitedTailCapNs;
+			if (endNs > nowNs) endNs = nowNs;
+			if (endNs > perfGrActiveStartNs_) {
+				perfGrBusyNs_ += (endNs - perfGrActiveStartNs_);
+			}
+			perfGrActiveStartNs_ = 0ULL;
+		}
+	}
+	++perfWaiters_;
+	if (perfDeviceActiveStartNs_ == 0ULL) {
+		perfDeviceActiveStartNs_ = nowNs;
+	}
+	if (perfGrActiveStartNs_ == 0ULL && grHwBusy) {
+		perfGrActiveStartNs_ = nowNs;
+	}
+}
+
+void NvidiaPerfTelemetry::recordWaitSemEndLocked(
+	NvidiaAcceleratorCore *core,
+	bool waitOk,
+	uint64_t nowNs) {
+	accumulateHwIdleLocked(core, nowNs, false);
+	const bool grHwBusy = (core && core->isAttached() && core->isGrHwBusy());
+	if (perfWaiters_ > 0U) {
+		--perfWaiters_;
+	}
+	if (perfDeviceActiveStartNs_ != 0ULL) {
+		if ((waitOk || grHwBusy) && nowNs > perfDeviceActiveStartNs_) {
+			perfDeviceBusyNs_ += (nowNs - perfDeviceActiveStartNs_);
+		}
+		perfDeviceActiveStartNs_ = (perfWaiters_ > 0U || grHwBusy) ? nowNs : 0ULL;
+	}
+	if (perfGrActiveStartNs_ != 0ULL) {
+		if ((waitOk || grHwBusy) && nowNs > perfGrActiveStartNs_) {
+			perfGrBusyNs_ += (nowNs - perfGrActiveStartNs_);
+		}
+		const bool keepGr = grHwBusy || (perfWaiters_ > 0U && perfLastGrSubmitNs_ >= perfLastSubmitNs_);
+		perfGrActiveStartNs_ = keepGr ? nowNs : 0ULL;
+	}
+}
+
+bool NvidiaPerfTelemetry::sampleStatisticsLocked(
+	NvidiaAcceleratorCore *core,
+	uint64_t nowNs,
+	uint32_t *deviceUtilOut,
+	uint32_t *rendererUtilOut,
+	uint32_t *tilerUtilOut) {
+	constexpr uint64_t kMinUpdateIntervalNs = 100000000ULL;  // 100 ms throttle
+	constexpr uint64_t kUnwaitedTailCapNs   = 300000ULL;     // 300 us max tail for un-waited submits
+	constexpr uint64_t kHwSaturateMinNs     = 1600000000ULL; // ~1.64 s 31-bit wrap at 1300.5 MHz
+
+	if (perfLastUpdateNs_ != 0ULL && nowNs >= perfLastUpdateNs_ &&
+	    (nowNs - perfLastUpdateNs_) < kMinUpdateIntervalNs) {
+		return false;
+	}
+
+	const bool coreReady = (core && core->isAttached());
+	const bool grHwBusy = coreReady && core->isGrHwBusy();
+	const uint64_t prevHwSampleNs = perfLastHwSampleNs_;
+	const bool tailSampleOk = coreReady && accumulateHwIdleLocked(core, nowNs, true);
+
+	if (perfDeviceActiveStartNs_ != 0ULL && nowNs > perfDeviceActiveStartNs_) {
+		if (perfWaiters_ > 0U || grHwBusy) {
+			perfDeviceBusyNs_ += (nowNs - perfDeviceActiveStartNs_);
+			perfDeviceActiveStartNs_ = nowNs;
+		} else {
+			uint64_t endNs = perfLastSubmitNs_ + kUnwaitedTailCapNs;
+			if (endNs > nowNs) endNs = nowNs;
+			if (endNs > perfDeviceActiveStartNs_) {
+				perfDeviceBusyNs_ += (endNs - perfDeviceActiveStartNs_);
+			}
+			perfDeviceActiveStartNs_ = 0ULL;
+		}
+	} else if (grHwBusy && perfDeviceActiveStartNs_ == 0ULL) {
+		perfDeviceActiveStartNs_ = nowNs;
+	}
+
+	if (perfGrActiveStartNs_ != 0ULL && nowNs > perfGrActiveStartNs_) {
+		if (grHwBusy || (perfWaiters_ > 0U && perfLastGrSubmitNs_ >= perfLastSubmitNs_)) {
+			perfGrBusyNs_ += (nowNs - perfGrActiveStartNs_);
+			perfGrActiveStartNs_ = nowNs;
+		} else {
+			uint64_t endNs = perfLastGrSubmitNs_ + kUnwaitedTailCapNs;
+			if (endNs > nowNs) endNs = nowNs;
+			if (endNs > perfGrActiveStartNs_) {
+				perfGrBusyNs_ += (endNs - perfGrActiveStartNs_);
+			}
+			perfGrActiveStartNs_ = 0ULL;
+		}
+	} else if (grHwBusy && perfGrActiveStartNs_ == 0ULL) {
+		perfGrActiveStartNs_ = nowNs;
+	}
+
+	uint32_t deviceUtil = 0U;
+	uint32_t rendererUtil = 0U;
+	if (perfHwAccTotal_ > 0ULL) {
+		uint64_t devPct = (perfHwAccDevBusy_ * 100ULL + (perfHwAccTotal_ / 2ULL)) / perfHwAccTotal_;
+		uint64_t grPct  = (perfHwAccGrBusy_  * 100ULL + (perfHwAccTotal_ / 2ULL)) / perfHwAccTotal_;
+		if (devPct > 100ULL) devPct = 100ULL;
+		if (grPct > 100ULL)  grPct = 100ULL;
+		if (grPct > devPct)  devPct = grPct;
+		if (!tailSampleOk && !grHwBusy && perfWaiters_ == 0U &&
+		    prevHwSampleNs > perfPrevWindowNs_ && nowNs > prevHwSampleNs &&
+		    (nowNs - prevHwSampleNs) >= kHwSaturateMinNs) {
+			const uint64_t accNs    = prevHwSampleNs - perfPrevWindowNs_;
+			const uint64_t windowNs = nowNs - perfPrevWindowNs_;
+			if (windowNs > accNs && accNs <= (~0ULL / 100ULL)) {
+				devPct = (devPct * accNs + (windowNs / 2ULL)) / windowNs;
+				grPct  = (grPct  * accNs + (windowNs / 2ULL)) / windowNs;
+				if (grPct > devPct) devPct = grPct;
+			}
+		}
+		deviceUtil   = static_cast<uint32_t>(devPct);
+		rendererUtil = static_cast<uint32_t>(grPct);
+		perfHwAccDevBusy_ = 0ULL;
+		perfHwAccGrBusy_  = 0ULL;
+		perfHwAccTotal_   = 0ULL;
+	} else if (coreReady && core->hasHwIdleCounters() && !grHwBusy && perfWaiters_ == 0U) {
+		deviceUtil   = 0U;
+		rendererUtil = 0U;
+	} else if (perfPrevWindowNs_ != 0ULL && nowNs > perfPrevWindowNs_) {
+		const uint64_t dtNs = nowNs - perfPrevWindowNs_;
+		const uint64_t devDelta = (perfDeviceBusyNs_ >= perfPrevDeviceBusyNs_)
+			? (perfDeviceBusyNs_ - perfPrevDeviceBusyNs_) : 0ULL;
+		const uint64_t grDelta = (perfGrBusyNs_ >= perfPrevGrBusyNs_)
+			? (perfGrBusyNs_ - perfPrevGrBusyNs_) : 0ULL;
+		uint64_t devPct = (devDelta * 100ULL + (dtNs / 2ULL)) / dtNs;
+		uint64_t grPct  = (grDelta * 100ULL + (dtNs / 2ULL)) / dtNs;
+		if (devPct > 100ULL) devPct = 100ULL;
+		if (grPct > 100ULL)  grPct = 100ULL;
+		if (grPct > devPct)  devPct = grPct;
+		deviceUtil   = static_cast<uint32_t>(devPct);
+		rendererUtil = static_cast<uint32_t>(grPct);
+	}
+
+	perfLastUpdateNs_     = nowNs;
+	perfPrevWindowNs_     = nowNs;
+	perfPrevDeviceBusyNs_ = perfDeviceBusyNs_;
+	perfPrevGrBusyNs_     = perfGrBusyNs_;
+
+	if (deviceUtilOut)   *deviceUtilOut   = deviceUtil;
+	if (rendererUtilOut) *rendererUtilOut = rendererUtil;
+	if (tilerUtilOut)    *tilerUtilOut    = rendererUtil;
 	return true;
 }
 
@@ -471,7 +725,10 @@ void AGXAccelerator::attachExternalCore(unixnu::nv::NvidiaAcceleratorCore *core)
 		lockMem();
 		core->memory().setCpuCmoElided(elide);
 		unlockMem();
+		lockPerf();
 		core->initHwIdleCounters();
+		perf_.resetHwAccumulatorsLocked(nvaccMonotonicNs());
+		unlockPerf();
 		NVACC_INFO("NvidiaGpu: io-coherent=%d cpu-cmo=%s\n",
 		           core->gmmu().isIoCoherent() ? 1 : 0, elide ? "elided" : "on");
 	}
@@ -626,99 +883,23 @@ bool AGXAccelerator::start(IOService *provider) {
 	return true;
 }
 
-void AGXAccelerator::recordGpuSubmitLocked(unixnu::nv::NvidiaAcceleratorCore *core, bool isGr) {
-	const uint64_t nowNs = nvaccMonotonicNs();
-	const bool grHwBusy = (core && core->isAttached() && core->isGrHwBusy());
-	constexpr uint64_t kUnwaitedTailCapNs = 300000ULL; // 300 us cap for userspace-polled submits
+bool AGXAccelerator::accumulateHwIdleLocked(
+	unixnu::nv::NvidiaAcceleratorCore *core,
+	uint64_t nowNs,
+	bool force) const {
+	return perf_.accumulateHwIdleLocked(core, nowNs, force);
+}
 
-	// Close any previous un-waited submit interval whose GPU work already finished
-	// in userspace without entering NNV_SEL_WAIT_SEM; otherwise periodic 60 Hz submits
-	// would keep perf*ActiveStartNs_ open across the entire idle gap and report ~99%.
-	if (perfWaiters_ == 0U && !grHwBusy) {
-		if (perfDeviceActiveStartNs_ != 0ULL && nowNs > perfLastSubmitNs_ &&
-		    (nowNs - perfLastSubmitNs_) > kUnwaitedTailCapNs) {
-			uint64_t endNs = perfLastSubmitNs_ + kUnwaitedTailCapNs;
-			if (endNs > nowNs) endNs = nowNs;
-			if (endNs > perfDeviceActiveStartNs_) {
-				perfDeviceBusyNs_ += (endNs - perfDeviceActiveStartNs_);
-			}
-			perfDeviceActiveStartNs_ = nowNs;
-		}
-		if (isGr && perfGrActiveStartNs_ != 0ULL && nowNs > perfLastGrSubmitNs_ &&
-		    (nowNs - perfLastGrSubmitNs_) > kUnwaitedTailCapNs) {
-			uint64_t endNs = perfLastGrSubmitNs_ + kUnwaitedTailCapNs;
-			if (endNs > nowNs) endNs = nowNs;
-			if (endNs > perfGrActiveStartNs_) {
-				perfGrBusyNs_ += (endNs - perfGrActiveStartNs_);
-			}
-			perfGrActiveStartNs_ = nowNs;
-		}
-	}
-	perfLastSubmitNs_ = nowNs;
-	if (perfDeviceActiveStartNs_ == 0ULL) {
-		perfDeviceActiveStartNs_ = nowNs;
-	}
-	if (isGr) {
-		perfLastGrSubmitNs_ = nowNs;
-		if (perfGrActiveStartNs_ == 0ULL) {
-			perfGrActiveStartNs_ = nowNs;
-		}
-	}
+void AGXAccelerator::recordGpuSubmitLocked(unixnu::nv::NvidiaAcceleratorCore *core, bool isGr) {
+	perf_.recordGpuSubmitLocked(core, isGr, nvaccMonotonicNs());
 }
 
 void AGXAccelerator::recordWaitSemBeginLocked(unixnu::nv::NvidiaAcceleratorCore *core) {
-	const uint64_t nowNs = nvaccMonotonicNs();
-	const bool grHwBusy = (core && core->isAttached() && core->isGrHwBusy());
-	constexpr uint64_t kStaleUnwaitedNs = 50000000ULL;
-	constexpr uint64_t kUnwaitedTailCapNs = 1000000ULL;
-	if (perfWaiters_ == 0U && !grHwBusy) {
-		if (perfDeviceActiveStartNs_ != 0ULL && nowNs > perfLastSubmitNs_ &&
-		    (nowNs - perfLastSubmitNs_) > kStaleUnwaitedNs) {
-			uint64_t endNs = perfLastSubmitNs_ + kUnwaitedTailCapNs;
-			if (endNs > nowNs) endNs = nowNs;
-			if (endNs > perfDeviceActiveStartNs_) {
-				perfDeviceBusyNs_ += (endNs - perfDeviceActiveStartNs_);
-			}
-			perfDeviceActiveStartNs_ = 0ULL;
-		}
-		if (perfGrActiveStartNs_ != 0ULL && nowNs > perfLastGrSubmitNs_ &&
-		    (nowNs - perfLastGrSubmitNs_) > kStaleUnwaitedNs) {
-			uint64_t endNs = perfLastGrSubmitNs_ + kUnwaitedTailCapNs;
-			if (endNs > nowNs) endNs = nowNs;
-			if (endNs > perfGrActiveStartNs_) {
-				perfGrBusyNs_ += (endNs - perfGrActiveStartNs_);
-			}
-			perfGrActiveStartNs_ = 0ULL;
-		}
-	}
-	++perfWaiters_;
-	if (perfDeviceActiveStartNs_ == 0ULL) {
-		perfDeviceActiveStartNs_ = nowNs;
-	}
-	if (perfGrActiveStartNs_ == 0ULL && grHwBusy) {
-		perfGrActiveStartNs_ = nowNs;
-	}
+	perf_.recordWaitSemBeginLocked(core, nvaccMonotonicNs());
 }
 
 void AGXAccelerator::recordWaitSemEndLocked(unixnu::nv::NvidiaAcceleratorCore *core, bool waitOk) {
-	const uint64_t nowNs = nvaccMonotonicNs();
-	const bool grHwBusy = (core && core->isAttached() && core->isGrHwBusy());
-	if (perfWaiters_ > 0U) {
-		--perfWaiters_;
-	}
-	if (perfDeviceActiveStartNs_ != 0ULL) {
-		if ((waitOk || grHwBusy) && nowNs > perfDeviceActiveStartNs_) {
-			perfDeviceBusyNs_ += (nowNs - perfDeviceActiveStartNs_);
-		}
-		perfDeviceActiveStartNs_ = (perfWaiters_ > 0U || grHwBusy) ? nowNs : 0ULL;
-	}
-	if (perfGrActiveStartNs_ != 0ULL) {
-		if ((waitOk || grHwBusy) && nowNs > perfGrActiveStartNs_) {
-			perfGrBusyNs_ += (nowNs - perfGrActiveStartNs_);
-		}
-		const bool keepGr = grHwBusy || (perfWaiters_ > 0U && perfLastGrSubmitNs_ >= perfLastSubmitNs_);
-		perfGrActiveStartNs_ = keepGr ? nowNs : 0ULL;
-	}
+	perf_.recordWaitSemEndLocked(core, waitOk, nvaccMonotonicNs());
 }
 
 void AGXAccelerator::updatePerformanceStatistics() const {
@@ -726,81 +907,17 @@ void AGXAccelerator::updatePerformanceStatistics() const {
 		return;
 	}
 	const uint64_t nowNs = nvaccMonotonicNs();
-	constexpr uint64_t kMinUpdateIntervalNs = 100000000ULL; // 100 ms throttle
-	constexpr uint64_t kUnwaitedTailCapNs   = 300000ULL;    // 300 us max tail for un-waited submits
+	uint32_t deviceUtil = 0U;
+	uint32_t rendererUtil = 0U;
+	uint32_t tilerUtil = 0U;
 
 	lockPerf();
-	if (perfLastUpdateNs_ != 0ULL && nowNs >= perfLastUpdateNs_ &&
-	    (nowNs - perfLastUpdateNs_) < kMinUpdateIntervalNs) {
+	unixnu::nv::NvidiaAcceleratorCore *core = externalCore_;
+	if (!perf_.sampleStatisticsLocked(core, nowNs, &deviceUtil, &rendererUtil, &tilerUtil)) {
 		unlockPerf();
 		return;
 	}
-
-	unixnu::nv::NvidiaAcceleratorCore *core = externalCore_;
 	const bool coreReady = (core && core->isAttached());
-	const bool grHwBusy = coreReady && core->isGrHwBusy();
-	uint32_t hwDeviceUtil = 0U;
-	uint32_t hwRendererUtil = 0U;
-	const bool haveHwUtil = coreReady && core->sampleHwUtilization(&hwDeviceUtil, &hwRendererUtil);
-
-	if (perfDeviceActiveStartNs_ != 0ULL && nowNs > perfDeviceActiveStartNs_) {
-		if (perfWaiters_ > 0U || grHwBusy) {
-			perfDeviceBusyNs_ += (nowNs - perfDeviceActiveStartNs_);
-			perfDeviceActiveStartNs_ = nowNs;
-		} else {
-			uint64_t endNs = perfLastSubmitNs_ + kUnwaitedTailCapNs;
-			if (endNs > nowNs) endNs = nowNs;
-			if (endNs > perfDeviceActiveStartNs_) {
-				perfDeviceBusyNs_ += (endNs - perfDeviceActiveStartNs_);
-			}
-			perfDeviceActiveStartNs_ = 0ULL;
-		}
-	} else if (grHwBusy && perfDeviceActiveStartNs_ == 0ULL) {
-		perfDeviceActiveStartNs_ = nowNs;
-	}
-
-	if (perfGrActiveStartNs_ != 0ULL && nowNs > perfGrActiveStartNs_) {
-		if (grHwBusy || (perfWaiters_ > 0U && perfLastGrSubmitNs_ >= perfLastSubmitNs_)) {
-			perfGrBusyNs_ += (nowNs - perfGrActiveStartNs_);
-			perfGrActiveStartNs_ = nowNs;
-		} else {
-			uint64_t endNs = perfLastGrSubmitNs_ + kUnwaitedTailCapNs;
-			if (endNs > nowNs) endNs = nowNs;
-			if (endNs > perfGrActiveStartNs_) {
-				perfGrBusyNs_ += (endNs - perfGrActiveStartNs_);
-			}
-			perfGrActiveStartNs_ = 0ULL;
-		}
-	} else if (grHwBusy && perfGrActiveStartNs_ == 0ULL) {
-		perfGrActiveStartNs_ = nowNs;
-	}
-
-	uint32_t deviceUtil = 0U;
-	uint32_t rendererUtil = 0U;
-	if (haveHwUtil) {
-		deviceUtil   = hwDeviceUtil;
-		rendererUtil = hwRendererUtil;
-	} else if (perfPrevWindowNs_ != 0ULL && nowNs > perfPrevWindowNs_) {
-		const uint64_t dtNs = nowNs - perfPrevWindowNs_;
-		const uint64_t devDelta = (perfDeviceBusyNs_ >= perfPrevDeviceBusyNs_)
-			? (perfDeviceBusyNs_ - perfPrevDeviceBusyNs_) : 0ULL;
-		const uint64_t grDelta = (perfGrBusyNs_ >= perfPrevGrBusyNs_)
-			? (perfGrBusyNs_ - perfPrevGrBusyNs_) : 0ULL;
-		uint64_t devPct = (devDelta * 100ULL + (dtNs / 2ULL)) / dtNs;
-		uint64_t grPct  = (grDelta * 100ULL + (dtNs / 2ULL)) / dtNs;
-		if (devPct > 100ULL) devPct = 100ULL;
-		if (grPct > 100ULL)  grPct = 100ULL;
-		if (grPct > devPct)  devPct = grPct;
-		deviceUtil   = static_cast<uint32_t>(devPct);
-		rendererUtil = static_cast<uint32_t>(grPct);
-	}
-	const uint32_t tilerUtil = rendererUtil;
-
-	perfLastUpdateNs_     = nowNs;
-	perfPrevWindowNs_     = nowNs;
-	perfPrevDeviceBusyNs_ = perfDeviceBusyNs_;
-	perfPrevGrBusyNs_     = perfGrBusyNs_;
-
 	const uint64_t allocBytes = coreReady ? core->memory().allocatedBoBytes() : 0ULL;
 	const uint64_t inUseBytes = coreReady ? core->memory().inUseBoBytes() : 0ULL;
 	unlockPerf();

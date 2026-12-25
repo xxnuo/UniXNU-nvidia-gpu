@@ -2227,17 +2227,24 @@ void HalGa10b::initIdleCounters(const NvidiaMmioOps &mmio) const {
 	// Counter 1: GR | CE2 busy cycles (Device Utilization %)
 	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_MASK(1U),
 	             GA10B_PPWR_PMU_IDLE_MASK_GR | GA10B_PPWR_PMU_IDLE_MASK_CE2);
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_MASK_1(1U), 0U);
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_MASK_2(1U), 0U);
 	uint32_t ctrl1 = mmio.read32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_CTRL(1U));
 	ctrl1 = (ctrl1 & ~clearMask) | GA10B_PPWR_PMU_IDLE_CTRL_VALUE_BUSY;
 	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_CTRL(1U), ctrl1);
 
 	// Counter 2: ALWAYS total cycles (denominator)
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_MASK(2U), 0U);
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_MASK_1(2U), 0U);
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_MASK_2(2U), 0U);
 	uint32_t ctrl2 = mmio.read32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_CTRL(2U));
 	ctrl2 = (ctrl2 & ~clearMask) | GA10B_PPWR_PMU_IDLE_CTRL_VALUE_ALWAYS;
 	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_CTRL(2U), ctrl2);
 
 	// Counter 3: GR-only busy cycles (Renderer / Tiler Utilization %)
 	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_MASK(3U), GA10B_PPWR_PMU_IDLE_MASK_GR);
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_MASK_1(3U), 0U);
+	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_MASK_2(3U), 0U);
 	uint32_t ctrl3 = mmio.read32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_CTRL(3U));
 	ctrl3 = (ctrl3 & ~clearMask) | GA10B_PPWR_PMU_IDLE_CTRL_VALUE_BUSY;
 	mmio.write32(mmio.ctx, 0U, GA10B_PPWR_PMU_IDLE_CTRL(3U), ctrl3);
