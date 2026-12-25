@@ -443,8 +443,11 @@ static void unlockMemCb(void *ctx)     { static_cast<AGXAccelerator *>(ctx)->unl
 static void lockTlbCb(void *ctx)       { static_cast<AGXAccelerator *>(ctx)->lockTlb(); }
 static void unlockTlbCb(void *ctx)     { static_cast<AGXAccelerator *>(ctx)->unlockTlb(); }
 
+static AGXAccelerator *gActiveAccel = nullptr;
+
 void AGXAccelerator::attachExternalCore(unixnu::nv::NvidiaAcceleratorCore *core) {
 	externalCore_ = core;
+	__atomic_store_n(&gActiveAccel, (core && core->isAttached()) ? this : nullptr, __ATOMIC_RELEASE);
 	if (core && core->isAttached()) {
 		unixnu::nv::NvidiaChannelLockOps lops{};
 		lops.ctx           = this;
@@ -839,6 +842,8 @@ void AGXAccelerator::updatePerformanceStatistics() const {
 }
 
 void AGXAccelerator::stop(IOService *provider) {
+	AGXAccelerator *expected = this;
+	__atomic_compare_exchange_n(&gActiveAccel, &expected, nullptr, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 	if (runlistLock_) { IOLockFree(runlistLock_); runlistLock_ = nullptr; }
 	if (submitLock_)  { IOLockFree(submitLock_);  submitLock_  = nullptr; }
 	if (chanLock_)    { IOLockFree(chanLock_);    chanLock_    = nullptr; }
@@ -1482,5 +1487,17 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
 		return kIOReturnSuccess;
 	}
 	return kIOReturnUnsupported;
+}
+
+extern "C" void nvgpu_flush_l2_for_display(void) {
+	AGXAccelerator *accel = __atomic_load_n(&gActiveAccel, __ATOMIC_ACQUIRE);
+	if (!accel) {
+		return;
+	}
+	unixnu::nv::NvidiaAcceleratorCore *core = accel->activeCore();
+	if (!core || !core->isAttached()) {
+		return;
+	}
+	accel->flushL2Coalesced(core, false);
 }
 #endif
