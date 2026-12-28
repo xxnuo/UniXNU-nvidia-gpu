@@ -38,6 +38,10 @@ extern "C" int IODTGetLoaderInfo(const char *key, void **infoAddr, int *infoSize
 extern "C" int nvgpu_wait_sem_kernel(const void *cpuVirtU64, uint64_t target, uint64_t timeoutNs);
 extern "C" int nvgpu_wait_sem_kernel_ex(const void *cpuVirtU64, uint64_t target, uint64_t timeoutNs,
                                         uint32_t clientId, uint32_t boHandle);
+// Strong externs exported by OrinPlatformMisc.cpp in libOrinBoardServices.a (-Wl,-force_load).
+// Never mark weak: build-nvidia-gpu-27.py enforces 0 weak undefined imports.
+extern "C" bool orin_get_gpu_temp_mc(int32_t *out_mc);
+extern "C" int orin_set_gpu_emc_floor_khz(uint32_t floor_khz);
 
 namespace {
 
@@ -208,6 +212,10 @@ struct Ga10bXnuState {
 	volatile uint32_t lastSmWarpEsr = 0U;
 	NvidiaRunlistTarget grTargetSaved{};
 	NvidiaRunlistTarget ceTargetSaved{};
+
+	NvidiaDvfsGovernor dvfsGov{};
+	uint32_t dvfsWakeEvent = 0U;
+	bool dvfsThreadRunning = false;
 };
 
 static Ga10bXnuState gState;
@@ -339,6 +347,244 @@ static int bpmpClkSetRateCb(void *ctx, uint32_t clkId, int64_t rateHz, int64_t *
 static int bpmpClkGetRateCb(void *ctx, uint32_t clkId, int64_t *rateHz) {
 	auto *st = static_cast<Ga10bXnuState *>(ctx);
 	return tegra_bpmp_clk_get_rate(&st->bpmp, clkId, rateHz);
+}
+
+struct BpmpMrqClkRoundRateReq {
+	uint32_t cmd_and_id;
+	int32_t unused;
+	int64_t rate;
+} __attribute__((packed));
+static_assert(sizeof(BpmpMrqClkRoundRateReq) == 16U, "MRQ_CLK CMD_CLK_ROUND_RATE req must be 16B");
+
+struct BpmpMrqClkRoundRateResp {
+	int64_t rate;
+} __attribute__((packed));
+static_assert(sizeof(BpmpMrqClkRoundRateResp) == 8U, "MRQ_CLK CMD_CLK_ROUND_RATE resp must be 8B");
+
+struct BpmpMrqClkGetAllInfoReq {
+	uint32_t cmd_and_id;
+} __attribute__((packed));
+static_assert(sizeof(BpmpMrqClkGetAllInfoReq) == 4U, "MRQ_CLK CMD_CLK_GET_ALL_INFO req must be 4B");
+
+struct BpmpMrqClkGetAllInfoResp {
+	uint32_t flags;
+	uint32_t parent;
+	uint32_t parents[16];
+	uint8_t num_parents;
+	uint8_t name[40];
+} __attribute__((packed));
+static_assert(sizeof(BpmpMrqClkGetAllInfoResp) == 113U, "MRQ_CLK CMD_CLK_GET_ALL_INFO resp must be 113B");
+
+static int bpmpClkRoundRateCb(void *ctx, uint32_t clkId, int64_t rateHz, int64_t *roundedHz) {
+	auto *st = static_cast<Ga10bXnuState *>(ctx);
+	BpmpMrqClkRoundRateReq req{};
+	req.cmd_and_id = ((GA10B_BPMP_CMD_CLK_ROUND_RATE & 0xFFU) << 24U) | (clkId & 0x00FFFFFFU);
+	req.unused     = 0;
+	req.rate       = rateHz;
+	BpmpMrqClkRoundRateResp resp{};
+	int32_t bpmpErr = 0;
+	int rc = tegra_bpmp_transfer(&st->bpmp, BPMP_MRQ_CLK, &req, sizeof(req),
+	                             &resp, sizeof(resp), &bpmpErr, 500000U);
+	if (rc == 0 && bpmpErr == 0 && roundedHz) {
+		*roundedHz = resp.rate;
+	}
+	return (rc != 0) ? rc : ((bpmpErr != 0) ? TEGRA_BPMP_ERR_REMOTE : 0);
+}
+
+static int bpmpClkGetFlagsCb(void *ctx, uint32_t clkId, uint32_t *flagsOut) {
+	auto *st = static_cast<Ga10bXnuState *>(ctx);
+	BpmpMrqClkGetAllInfoReq req{};
+	req.cmd_and_id = ((GA10B_BPMP_CMD_CLK_GET_ALL_INFO & 0xFFU) << 24U) | (clkId & 0x00FFFFFFU);
+	BpmpMrqClkGetAllInfoResp resp{};
+	int32_t bpmpErr = 0;
+	int rc = tegra_bpmp_transfer(&st->bpmp, BPMP_MRQ_CLK, &req, sizeof(req),
+	                             &resp, sizeof(resp), &bpmpErr, 500000U);
+	if (rc == 0 && bpmpErr == 0 && flagsOut) {
+		*flagsOut = resp.flags;
+	}
+	return (rc != 0) ? rc : ((bpmpErr != 0) ? TEGRA_BPMP_ERR_REMOTE : 0);
+}
+
+static inline uint64_t nvprobeMonotonicNs(void) {
+	uint64_t nowAbs = 0ULL;
+	uint64_t nowNs = 0ULL;
+	clock_get_uptime(&nowAbs);
+	absolutetime_to_nanoseconds(nowAbs, &nowNs);
+	return nowNs;
+}
+
+static bool nvprobe_dvfs_enabled(void) {
+	unsigned v = 1U;
+	if (PE_parse_boot_argn("orin-gpu-dvfs", &v, sizeof(v))) {
+		return v != 0U;
+	}
+	return true;
+}
+
+static void wakeGpuDvfsThreadCb(void *ctx) {
+	auto *st = static_cast<Ga10bXnuState *>(ctx);
+	if (st) {
+		thread_wakeup(reinterpret_cast<event_t>(&st->dvfsWakeEvent));
+	}
+}
+
+static void gpuDvfsThreadMain(void *arg, wait_result_t) {
+	auto *st = static_cast<Ga10bXnuState *>(arg);
+	if (!st || !st->hal || !st->dvfsGov.isEnabled()) {
+		thread_terminate(current_thread());
+		return;
+	}
+
+	uint64_t lastTickNs = nvprobeMonotonicNs();
+	{
+		NvidiaDvfsWindowSample baseline{};
+		(void)st->core.sampleDvfsWindow(lastTickNs, &baseline);
+	}
+
+	for (;;) {
+		const uint32_t pollMs = st->dvfsGov.recommendedPollMs();
+		uint64_t sleepAbs = 0ULL;
+		nanoseconds_to_absolutetime(static_cast<uint64_t>(pollMs) * 1000000ULL, &sleepAbs);
+		const uint64_t deadlineAbs = mach_absolute_time() + sleepAbs;
+
+		wait_result_t wr = assert_wait_deadline(
+			reinterpret_cast<event_t>(&st->dvfsWakeEvent),
+			THREAD_UNINT,
+			deadlineAbs);
+		if (wr == THREAD_WAITING) {
+			if (st->core.hasPendingDvfsBoost()) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+				wr = THREAD_AWAKENED;
+			} else {
+				wr = thread_block(THREAD_CONTINUE_NULL);
+			}
+		}
+
+		const uint64_t nowNs = nvprobeMonotonicNs();
+		uint64_t elapsedMs = (nowNs > lastTickNs)
+			? ((nowNs - lastTickNs + 500000ULL) / 1000000ULL)
+			: 0ULL;
+		if (wr == THREAD_TIMED_OUT && elapsedMs < pollMs) {
+			elapsedMs = pollMs;
+		}
+		lastTickNs = nowNs;
+
+		const uint32_t boostFlags = st->core.takePendingDvfsBoost();
+		NvidiaDvfsWindowSample sample{};
+		(void)st->core.sampleDvfsWindow(nowNs, &sample);
+
+		int32_t tempMc = 0;
+		const bool tempValid = orin_get_gpu_temp_mc(&tempMc);
+
+		const NvidiaDvfsDecision dec = st->dvfsGov.evaluateTick(
+			sample, boostFlags, tempValid, tempMc, elapsedMs);
+
+		// Scale UP: raise EMC bandwidth floor before raising GPU clocks.
+		if (dec.emcChanged && dec.targetRateHz >= st->dvfsGov.currentRateHz()) {
+			if (orin_set_gpu_emc_floor_khz(dec.targetEmcFloorKhz) == 0) {
+				st->dvfsGov.commitEmcFloorKhz(dec.targetEmcFloorKhz);
+			}
+		}
+
+		bool clockOk = true;
+		uint64_t appliedHz = st->dvfsGov.currentRateHz();
+		if (dec.clockChanged) {
+			const int crc = st->hal->setGpuClockRateHz(dec.targetRateHz, &appliedHz);
+			if (crc == NNV_OK) {
+				st->dvfsGov.commitClockChange(dec.targetOppIdx, appliedHz);
+				NVLOG("NvidiaGpu: DVFS opp=%u/%u clk=%lluMHz util=%u%% sub=%llu boost=0x%x temp=%d.%dC cap=%lluMHz emc=%ukHz\n",
+				      dec.targetOppIdx, st->dvfsGov.oppCount(),
+				      static_cast<unsigned long long>(appliedHz / 1000000ULL),
+				      sample.utilPct, static_cast<unsigned long long>(sample.submitDelta),
+				      boostFlags,
+				      tempMc / 1000, (tempMc < 0 ? -tempMc : tempMc) % 1000 / 100,
+				      static_cast<unsigned long long>(dec.thermalCapHz / 1000000ULL),
+				      dec.targetEmcFloorKhz);
+			} else {
+				clockOk = false;
+				NVINFO("NvidiaGpu: DVFS setGpuClockRateHz(%llu) failed rc=%d\n",
+				       static_cast<unsigned long long>(dec.targetRateHz), crc);
+			}
+		}
+
+		// Scale DOWN (or thermal clamp): lower EMC floor only after GPU clock reduction succeeded.
+		if (clockOk && dec.emcChanged &&
+		    st->dvfsGov.lastCommittedEmcFloorKhz() != dec.targetEmcFloorKhz) {
+			if (orin_set_gpu_emc_floor_khz(dec.targetEmcFloorKhz) == 0) {
+				st->dvfsGov.commitEmcFloorKhz(dec.targetEmcFloorKhz);
+			}
+		}
+
+		st->core.updateDvfsTelemetry(
+			true,
+			st->dvfsGov.currentRateHz(),
+			st->dvfsGov.currentOppIdx(),
+			st->dvfsGov.oppCount(),
+			st->dvfsGov.thermalCapRateHz(),
+			st->dvfsGov.lastCommittedEmcFloorKhz(),
+			st->dvfsGov.thermalCapOppIdx());
+	}
+}
+
+static bool prepareGpuDvfs(Ga10bXnuState *st) {
+	if (!st || !st->hal) {
+		return false;
+	}
+	uint64_t opps[GA10B_DVFS_MAX_OPPS]{};
+	uint64_t bootHz = 0ULL;
+	const size_t oppCount = st->hal->buildValidatedOppTable(opps, GA10B_DVFS_MAX_OPPS, &bootHz);
+	if (oppCount == 0U) {
+		const uint64_t fallbackHz = (bootHz != 0ULL)
+			? bootHz
+			: ((st->hal->currentClockRateHz() != 0ULL)
+				? st->hal->currentClockRateHz()
+				: static_cast<uint64_t>(GA10B_BPMP_DEFAULT_CLK_HZ));
+		st->core.updateDvfsTelemetry(false, fallbackHz, 0U, 1U, fallbackHz, 0U, 0U);
+		NVINFO("NvidiaGpu: DVFS disabled (BPMP OPP validation failed, staying at %llu MHz)\n",
+		       static_cast<unsigned long long>(fallbackHz / 1000000ULL));
+		return false;
+	}
+
+	const uint32_t maxIdx = static_cast<uint32_t>(oppCount - 1U);
+	const uint64_t maxOppHz = opps[maxIdx];
+	uint64_t appliedHz = maxOppHz;
+	if (st->hal->setGpuClockRateHz(maxOppHz, &appliedHz) != NNV_OK) {
+		appliedHz = (bootHz != 0ULL) ? bootHz : maxOppHz;
+	}
+	const uint32_t initEmcKhz = NvidiaDvfsGovernor::emcFloorKhzForRateHz(appliedHz);
+	(void)orin_set_gpu_emc_floor_khz(initEmcKhz);
+
+	if (!nvprobe_dvfs_enabled()) {
+		st->core.updateDvfsTelemetry(false, appliedHz, maxIdx, static_cast<uint32_t>(oppCount),
+		                             maxOppHz, initEmcKhz, maxIdx);
+		NVINFO("NvidiaGpu: DVFS disabled by boot-arg (orin-gpu-dvfs=0), pinned at %llu MHz (opps=%u)\n",
+		       static_cast<unsigned long long>(appliedHz / 1000000ULL),
+		       static_cast<unsigned>(oppCount));
+		return false;
+	}
+
+	if (!st->dvfsGov.init(opps, oppCount, appliedHz)) {
+		st->core.updateDvfsTelemetry(false, appliedHz, maxIdx, static_cast<uint32_t>(oppCount),
+		                             maxOppHz, initEmcKhz, maxIdx);
+		return false;
+	}
+	st->dvfsGov.commitEmcFloorKhz(initEmcKhz);
+	st->core.updateDvfsTelemetry(
+		true,
+		st->dvfsGov.currentRateHz(),
+		st->dvfsGov.currentOppIdx(),
+		st->dvfsGov.oppCount(),
+		st->dvfsGov.thermalCapRateHz(),
+		initEmcKhz,
+		st->dvfsGov.thermalCapOppIdx());
+	st->core.setDvfsWakeCallback(wakeGpuDvfsThreadCb, st);
+	NVINFO("NvidiaGpu: DVFS validated %u OPPs [%llu..%llu MHz] boot=%llu MHz emc=%u kHz\n",
+	       static_cast<unsigned>(oppCount),
+	       static_cast<unsigned long long>(opps[0] / 1000000ULL),
+	       static_cast<unsigned long long>(maxOppHz / 1000000ULL),
+	       static_cast<unsigned long long>(appliedHz / 1000000ULL),
+	       initEmcKhz);
+	return true;
 }
 
 static void ga10bStallIsr(void *ctx) {
@@ -1737,6 +1983,8 @@ extern "C" void nvidia_gpu_probe(void) {
 	gBpmpOps.clkEnable     = bpmpClkEnableCb;
 	gBpmpOps.clkSetRate    = bpmpClkSetRateCb;
 	gBpmpOps.clkGetRate    = bpmpClkGetRateCb;
+	gBpmpOps.clkRoundRate  = bpmpClkRoundRateCb;
+	gBpmpOps.clkGetFlags   = bpmpClkGetFlagsCb;
 	HalGa10b *halPtr = new (gHalStorage) HalGa10b(&gBpmpOps);
 	HalGa10b &hal = *halPtr;
 	gState.hal = halPtr;
@@ -2228,6 +2476,9 @@ extern "C" void nvidia_gpu_probe(void) {
 		runSelfTest(mmio, grTarget, ceTarget);
 	}
 
+	// 8b. Validate GA10B BPMP DVFS OPP table and seed initial telemetry before publishing AGXAccelerator.
+	const bool startDvfsWorker = prepareGpuDvfs(&gState);
+
 	// 9. Register AGXAccelerator service in IORegistry.
 	// On macOS, System Information (SPDisplaysDataType) discovers the GPU as the
 	// first child of a service named "sgx" (with no device_type="sgx") carrying
@@ -2257,6 +2508,24 @@ extern "C" void nvidia_gpu_probe(void) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 				if (gpuNodeUp) attachParent->registerService();
 #endif
+				if (startDvfsWorker) {
+					thread_t dvfsThread = nullptr;
+					if (kernel_thread_start(gpuDvfsThreadMain, &gState, &dvfsThread) == KERN_SUCCESS) {
+						gState.dvfsThreadRunning = true;
+						thread_deallocate(dvfsThread);
+					} else {
+						gState.core.setDvfsWakeCallback(nullptr, nullptr);
+						gState.core.updateDvfsTelemetry(
+							false,
+							gState.dvfsGov.currentRateHz(),
+							gState.dvfsGov.currentOppIdx(),
+							gState.dvfsGov.oppCount(),
+							gState.dvfsGov.thermalCapRateHz(),
+							gState.dvfsGov.lastCommittedEmcFloorKhz(),
+							gState.dvfsGov.thermalCapOppIdx());
+						NVINFO("NvidiaGpu: DVFS worker thread start failed; staying at boot clock\n");
+					}
+				}
 				NVINFO("NvidiaGpu: AGXAccelerator registered (GA10B SM87)\n");
 			} else {
 				NVINFO("NvidiaGpu: AGXAccelerator start failed\n");

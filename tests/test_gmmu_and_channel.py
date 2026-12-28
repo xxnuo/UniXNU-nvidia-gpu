@@ -2143,6 +2143,401 @@ static void testLockOrderAndGfxpAndL2EvictLast() {
     std::printf("[PASS] test_lock_order_gfxp_and_l2_evict_last\n");
 }
 
+static void testPhase5ADvfsPmuAndThermal() {
+    // 1. Ordered BPMP NAFLL clock scale-up / scale-down + error rollback + OPP validation.
+    struct MockBpmpDvfs {
+        std::vector<std::pair<uint32_t, int64_t>> calls;
+        int64_t sysHz  = GA10B_BPMP_DEFAULT_CLK_HZ;
+        int64_t gpc0Hz = GA10B_BPMP_DEFAULT_CLK_HZ;
+        int64_t gpc1Hz = GA10B_BPMP_DEFAULT_CLK_HZ;
+        int64_t minHz  = 114750000LL;
+        int64_t maxHz  = GA10B_BPMP_DEFAULT_CLK_HZ;
+        uint32_t flags = GA10B_BPMP_CLK_HAS_SET_RATE;
+        uint32_t failClkId = 0U;
+        bool failGetRate = false;
+        bool failRoundRate = false;
+
+        int64_t rateOf(uint32_t id) const {
+            if (id == GA10B_BPMP_CLK_GPU_SYS)  return sysHz;
+            if (id == GA10B_BPMP_CLK_GPU_GPC0) return gpc0Hz;
+            if (id == GA10B_BPMP_CLK_GPU_GPC1) return gpc1Hz;
+            return 0;
+        }
+        static int setRate(void *c, uint32_t id, int64_t hz, int64_t *actualOut) {
+            auto *b = static_cast<MockBpmpDvfs *>(c);
+            b->calls.push_back({id, hz});
+            if (b->failClkId != 0U && id == b->failClkId) {
+                return -1;
+            }
+            if (id == GA10B_BPMP_CLK_GPU_SYS)  b->sysHz  = hz;
+            if (id == GA10B_BPMP_CLK_GPU_GPC0) b->gpc0Hz = hz;
+            if (id == GA10B_BPMP_CLK_GPU_GPC1) b->gpc1Hz = hz;
+            // Invariant across every single intermediate step: sysclk >= gpc0clk && sysclk >= gpc1clk!
+            assert(b->sysHz >= b->gpc0Hz);
+            assert(b->sysHz >= b->gpc1Hz);
+            if (actualOut) *actualOut = hz;
+            return 0;
+        }
+        static int getRate(void *c, uint32_t id, int64_t *out) {
+            auto *b = static_cast<MockBpmpDvfs *>(c);
+            if (b->failGetRate) return -1;
+            if (out) *out = b->rateOf(id);
+            return 0;
+        }
+        static int roundRate(void *c, uint32_t, int64_t req, int64_t *out) {
+            auto *b = static_cast<MockBpmpDvfs *>(c);
+            if (b->failRoundRate) return -1;
+            int64_t r = req;
+            if (r < b->minHz) r = b->minHz;
+            if (r > b->maxHz) r = b->maxHz;
+            if (out) *out = r;
+            return 0;
+        }
+        static int getFlags(void *c, uint32_t, uint32_t *out) {
+            auto *b = static_cast<MockBpmpDvfs *>(c);
+            if (out) *out = b->flags;
+            return 0;
+        }
+    } bpmpMock;
+
+    Ga10bBpmpOps bpmpOps{};
+    bpmpOps.ctx          = &bpmpMock;
+    bpmpOps.clkSetRate   = MockBpmpDvfs::setRate;
+    bpmpOps.clkGetRate   = MockBpmpDvfs::getRate;
+    bpmpOps.clkRoundRate = MockBpmpDvfs::roundRate;
+    bpmpOps.clkGetFlags  = MockBpmpDvfs::getFlags;
+
+    HalGa10b hal(&bpmpOps);
+    uint64_t opps[GA10B_DVFS_MAX_OPPS]{};
+    uint64_t bootHz = 0ULL;
+    size_t oppCnt = hal.buildValidatedOppTable(opps, GA10B_DVFS_MAX_OPPS, &bootHz);
+    assert(oppCnt == 6U && bootHz == GA10B_DVFS_OPP_1300P5_MHZ);
+    assert(opps[0] == 306000000ULL && opps[1] == 510000000ULL && opps[2] == 714000000ULL &&
+           opps[3] == 918000000ULL && opps[4] == 1122000000ULL && opps[5] == 1300500000ULL);
+
+    // Fused-down SKU clamp + dedup check (maxHz = 918 MHz -> 4 unique OPPs).
+    bpmpMock.maxHz = 918000000LL;
+    assert(hal.buildValidatedOppTable(opps, GA10B_DVFS_MAX_OPPS) == 4U);
+    assert(opps[0] == 306000000ULL && opps[3] == 918000000ULL);
+    bpmpMock.maxHz = GA10B_BPMP_DEFAULT_CLK_HZ;
+
+    // Safe DVFS disable when BPMP queries fail or rate change is denied.
+    bpmpMock.failGetRate = true;
+    assert(hal.buildValidatedOppTable(opps, GA10B_DVFS_MAX_OPPS) == 0U);
+    bpmpMock.failGetRate = false;
+    bpmpMock.failRoundRate = true;
+    assert(hal.buildValidatedOppTable(opps, GA10B_DVFS_MAX_OPPS) == 0U);
+    bpmpMock.failRoundRate = false;
+    bpmpMock.flags = GA10B_BPMP_CLK_HAS_SET_RATE | GA10B_BPMP_CLK_RATE_PARENT_CHG_DENIED;
+    assert(hal.buildValidatedOppTable(opps, GA10B_DVFS_MAX_OPPS) == 0U);
+    bpmpMock.flags = GA10B_BPMP_CLK_HAS_SET_RATE;
+    assert(hal.buildValidatedOppTable(opps, GA10B_DVFS_MAX_OPPS) == 6U);
+
+    // Scale DOWN (1300.5 -> 306 MHz): GPC1 (0xec) -> GPC0 (0x29) -> SYS (0x130).
+    hal.seedCurrentClockRateHz(GA10B_DVFS_OPP_1300P5_MHZ);
+    bpmpMock.calls.clear();
+    uint64_t applied = 0ULL;
+    assert(hal.setGpuClockRateHz(GA10B_DVFS_OPP_306_MHZ, &applied) == NNV_OK);
+    assert(applied == GA10B_DVFS_OPP_306_MHZ && hal.currentClockRateHz() == GA10B_DVFS_OPP_306_MHZ);
+    assert(bpmpMock.calls.size() == 3U);
+    assert(bpmpMock.calls[0].first == GA10B_BPMP_CLK_GPU_GPC1 && bpmpMock.calls[0].second == 306000000LL);
+    assert(bpmpMock.calls[1].first == GA10B_BPMP_CLK_GPU_GPC0 && bpmpMock.calls[1].second == 306000000LL);
+    assert(bpmpMock.calls[2].first == GA10B_BPMP_CLK_GPU_SYS  && bpmpMock.calls[2].second == 306000000LL);
+
+    // Duplicate rate request is a 0-IPC no-op.
+    bpmpMock.calls.clear();
+    assert(hal.setGpuClockRateHz(GA10B_DVFS_OPP_306_MHZ, &applied) == NNV_OK);
+    assert(bpmpMock.calls.empty() && applied == GA10B_DVFS_OPP_306_MHZ);
+
+    // Scale UP (306 -> 918 MHz): SYS (0x130) -> GPC0 (0x29) -> GPC1 (0xec).
+    assert(hal.setGpuClockRateHz(GA10B_DVFS_OPP_918_MHZ, &applied) == NNV_OK);
+    assert(applied == GA10B_DVFS_OPP_918_MHZ && hal.currentClockRateHz() == GA10B_DVFS_OPP_918_MHZ);
+    assert(bpmpMock.calls.size() == 3U);
+    assert(bpmpMock.calls[0].first == GA10B_BPMP_CLK_GPU_SYS  && bpmpMock.calls[0].second == 918000000LL);
+    assert(bpmpMock.calls[1].first == GA10B_BPMP_CLK_GPU_GPC0 && bpmpMock.calls[1].second == 918000000LL);
+    assert(bpmpMock.calls[2].first == GA10B_BPMP_CLK_GPU_GPC1 && bpmpMock.calls[2].second == 918000000LL);
+
+    // Scale-UP partial failure on GPC1 rolls back GPC0 then SYS (maintaining sysclk >= gpcclk!).
+    bpmpMock.calls.clear();
+    bpmpMock.failClkId = GA10B_BPMP_CLK_GPU_GPC1;
+    assert(hal.setGpuClockRateHz(GA10B_DVFS_OPP_1300P5_MHZ, &applied) == NNV_ERR_HW_FAULT);
+    assert(hal.currentClockRateHz() == GA10B_DVFS_OPP_918_MHZ);
+    assert(bpmpMock.sysHz == 918000000LL && bpmpMock.gpc0Hz == 918000000LL && bpmpMock.gpc1Hz == 918000000LL);
+    assert(bpmpMock.calls.size() == 5U);
+    assert(bpmpMock.calls[3].first == GA10B_BPMP_CLK_GPU_GPC0 && bpmpMock.calls[3].second == 918000000LL);
+    assert(bpmpMock.calls[4].first == GA10B_BPMP_CLK_GPU_SYS  && bpmpMock.calls[4].second == 918000000LL);
+
+    // Scale-DOWN partial failure on SYS rolls back GPC0 then GPC1 (maintaining sysclk >= gpcclk!).
+    bpmpMock.calls.clear();
+    bpmpMock.failClkId = GA10B_BPMP_CLK_GPU_SYS;
+    assert(hal.setGpuClockRateHz(GA10B_DVFS_OPP_306_MHZ, &applied) == NNV_ERR_HW_FAULT);
+    assert(hal.currentClockRateHz() == GA10B_DVFS_OPP_918_MHZ);
+    assert(bpmpMock.sysHz == 918000000LL && bpmpMock.gpc0Hz == 918000000LL && bpmpMock.gpc1Hz == 918000000LL);
+    assert(bpmpMock.calls.size() == 5U);
+    assert(bpmpMock.calls[3].first == GA10B_BPMP_CLK_GPU_GPC0 && bpmpMock.calls[3].second == 918000000LL);
+    assert(bpmpMock.calls[4].first == GA10B_BPMP_CLK_GPU_GPC1 && bpmpMock.calls[4].second == 918000000LL);
+    bpmpMock.failClkId = 0U;
+
+    // 2. Single monotonic 64-bit PMU accumulator shared by PerformanceStatistics and DVFS
+    //    without counter stealing, protected by pmuLock (NOT submitLock).
+    MockMem mctx;
+    MockMmio mm;
+    mm.regs[GA10B_MC_BOOT_0] = 0x17b000a1U;
+    mm.regs[GA10B_FB_MMU_NUM_ACTIVE_LTCS] = 2U;
+    NvidiaMmioOps mmio{&mm, MockMmio::rd, MockMmio::wr, MockMmio::delay};
+    GmmuPageAllocator ptAlloc{&mctx, MockMem::allocPage, MockMem::freePage};
+    NvidiaBoBackingOps boOps{&mctx, MockMem::allocBo, MockMem::freeBo};
+    auto *core = new NvidiaAcceleratorCore();
+    assert(core->attach(&hal, mmio, ptAlloc, boOps));
+
+    uint32_t pmuLocks = 0U, pmuUnlocks = 0U;
+    struct PmuLockCounter { uint32_t *l; uint32_t *u; } plc{&pmuLocks, &pmuUnlocks};
+    core->setPmuLockOps({
+        &plc,
+        [](void *c) { ++(*static_cast<PmuLockCounter *>(c)->l); },
+        [](void *c) { ++(*static_cast<PmuLockCounter *>(c)->u); },
+    });
+
+    core->initHwIdleCounters();
+    NvidiaPerfTelemetry perf{};
+    uint64_t nowNs = 10000000000ULL;
+    perf.resetHwAccumulatorsLocked(nowNs, core);
+    NvidiaDvfsWindowSample dvfsWin{};
+    assert(core->sampleDvfsWindow(nowNs, &dvfsWin));
+
+    auto setHwWindowCycles = [&](uint32_t totalCyc, uint32_t devCyc, uint32_t grCyc) {
+        mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(1U)] = devCyc;
+        mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(2U)] = totalCyc;
+        mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(3U)] = grCyc;
+    };
+
+    // Simulate 1.0 s of steady 60% device / 45% GR load (10 x 100 ms = 1.3B cycles total),
+    // with out-of-phase PerformanceStatistics reads at 350 ms and 902 ms (< 5 ms dedup window!).
+    // 100 ms @ 1.3 GHz = 130,000,000 cycles; 50 ms = 65,000,000 cycles.
+    for (uint32_t tick = 1U; tick <= 3U; ++tick) {
+        core->noteSubmitKickoff();
+        core->noteSubmitKickoff();
+        setHwWindowCycles(130000000U, 78000000U, 58500000U);
+        nowNs += 100000000ULL;
+        assert(core->sampleDvfsWindow(nowNs, &dvfsWin));
+        assert(dvfsWin.hwCountersValid && dvfsWin.utilPct == 60U &&
+               dvfsWin.devUtilPct == 60U && dvfsWin.grUtilPct == 45U && dvfsWin.submitDelta == 2ULL);
+    }
+
+    // Out-of-phase Stats.app read at +50 ms (t = +350 ms): must see ALL 0..350 ms cycles (60% / 45%)!
+    setHwWindowCycles(65000000U, 39000000U, 29250000U);
+    nowNs += 50000000ULL;
+    uint32_t stDev = 0U, stGr = 0U, stTiler = 0U;
+    assert(perf.sampleStatisticsLocked(core, nowNs, &stDev, &stGr, &stTiler));
+    assert(stDev == 60U && stGr == 45U && stTiler == 45U);
+
+    // Next DVFS poll 50 ms later (t = +400 ms): must STILL see the full 300..400 ms 100 ms window
+    // (65M + 65M = 130M cycles, 60% / 45%), NOT just the 350..400 ms half!
+    core->noteSubmitKickoff();
+    setHwWindowCycles(65000000U, 39000000U, 29250000U);
+    nowNs += 50000000ULL;
+    assert(core->sampleDvfsWindow(nowNs, &dvfsWin));
+    assert(dvfsWin.hwCountersValid && dvfsWin.totalCycles == 130000000ULL);
+    assert(dvfsWin.utilPct == 60U && dvfsWin.devUtilPct == 60U && dvfsWin.grUtilPct == 45U);
+    assert(dvfsWin.submitDelta == 1ULL);
+
+    // Run 5 more 100 ms DVFS ticks (t = +500..+900 ms) at 80% load.
+    for (uint32_t tick = 0U; tick < 5U; ++tick) {
+        setHwWindowCycles(130000000U, 104000000U, 104000000U);
+        nowNs += 100000000ULL;
+        assert(core->sampleDvfsWindow(nowNs, &dvfsWin));
+        assert(dvfsWin.utilPct == 80U);
+    }
+
+    // Stats.app reads 2 ms after DVFS poll (t = +902 ms, < 5 ms dedup guard):
+    // must NOT reset HW counters (leaving pre-loaded mock count untouched) while still reporting
+    // accurate utilization over the 350..900 ms window ((65M*60% + 650M*80%) / 715M = 78%)!
+    setHwWindowCycles(2600000U, 2080000U, 2080000U);
+    assert(perf.sampleStatisticsLocked(core, nowNs + 2000000ULL, &stDev, &stGr, &stTiler));
+    assert(mm.regs[GA10B_PPWR_PMU_IDLE_COUNT(2U)] == 2600000U); // untouched due to <5 ms dedup guard!
+    assert(stDev == 78U && stGr == 77U);
+    assert(pmuLocks > 0U && pmuLocks == pmuUnlocks);
+
+    // 3. Zero-blocking instant-boost wakeup hooks & telemetry publication.
+    uint32_t wakeCount = 0U;
+    core->setDvfsWakeCallback([](void *c) { ++(*static_cast<uint32_t *>(c)); }, &wakeCount);
+    core->updateDvfsTelemetry(true, GA10B_DVFS_OPP_306_MHZ, 0U, 6U,
+                              GA10B_DVFS_OPP_1300P5_MHZ, NNV_DVFS_EMC_FLOOR_IDLE_KHZ, 5U);
+    NvidiaDvfsTelemetrySnapshot snap{};
+    core->getDvfsTelemetry(&snap);
+    assert(snap.enabled && snap.curClockMhz == 306U && snap.curOppIdx == 0U &&
+           snap.oppCount == 6U && snap.thermalCapMhz == 1300U &&
+           snap.emcFloorKhz == NNV_DVFS_EMC_FLOOR_IDLE_KHZ);
+
+    // At OPP 0 (306 MHz), burst of 3 submits wakes DVFS thread exactly ONCE.
+    core->noteSubmitKickoff();
+    core->noteSubmitKickoff();
+    core->noteSubmitKickoff();
+    assert(wakeCount == 1U && core->hasPendingDvfsBoost());
+    assert(core->takePendingDvfsBoost() == NNV_DVFS_BOOST_SUBMIT);
+    assert(!core->hasPendingDvfsBoost());
+
+    // Once at OPP 3 (918 MHz), submits pay zero wakeups; display fence wait wakes once to reach OPP 5.
+    wakeCount = 0U;
+    core->updateDvfsTelemetry(true, GA10B_DVFS_OPP_918_MHZ, 3U, 6U,
+                              GA10B_DVFS_OPP_1300P5_MHZ, NNV_DVFS_EMC_FLOOR_MID_KHZ, 5U);
+    core->noteSubmitKickoff();
+    assert(wakeCount == 0U && !core->hasPendingDvfsBoost());
+    core->noteDisplayWait();
+    core->noteDisplayWait();
+    assert(wakeCount == 1U && core->takePendingDvfsBoost() == NNV_DVFS_BOOST_DISPLAY_WAIT);
+
+    // At thermal cap (curOpp == maxAllowedOpp == 3), display wait does NOT wake redundantly.
+    wakeCount = 0U;
+    core->updateDvfsTelemetry(true, GA10B_DVFS_OPP_918_MHZ, 3U, 6U,
+                              GA10B_DVFS_OPP_918_MHZ, NNV_DVFS_EMC_FLOOR_MID_KHZ, 3U);
+    core->noteDisplayWait();
+    assert(wakeCount == 0U && !core->hasPendingDvfsBoost());
+
+    // 4. Full DVFS state machine: hysteretic step-down, 1.0 s idle floor, instant boost,
+    //    85 C / 90 C thermal cap + <= 80 C hysteresis release, and EMC tier deduplication.
+    NvidiaDvfsGovernor gov;
+    assert(gov.init(opps, 6U, GA10B_DVFS_OPP_1300P5_MHZ));
+    gov.commitEmcFloorKhz(NNV_DVFS_EMC_FLOOR_HIGH_KHZ);
+    assert(gov.currentOppIdx() == 5U && gov.recommendedPollMs() == 100U);
+
+    uint32_t emcCalls = 0U;
+    uint32_t lastEmcKhz = NNV_DVFS_EMC_FLOOR_HIGH_KHZ;
+    auto applyDecision = [&](const NvidiaDvfsDecision &d) {
+        if (d.emcChanged && d.targetRateHz >= gov.currentRateHz()) {
+            ++emcCalls;
+            lastEmcKhz = d.targetEmcFloorKhz;
+            gov.commitEmcFloorKhz(d.targetEmcFloorKhz);
+        }
+        if (d.clockChanged) {
+            gov.commitClockChange(d.targetOppIdx, d.targetRateHz);
+        }
+        if (d.emcChanged && gov.lastCommittedEmcFloorKhz() != d.targetEmcFloorKhz) {
+            ++emcCalls;
+            lastEmcKhz = d.targetEmcFloorKhz;
+            gov.commitEmcFloorKhz(d.targetEmcFloorKhz);
+        }
+    };
+
+    // Light active load (10% util, submitDelta=1 -> NOT completely idle):
+    // steps down -1 OPP every 300 ms, deduplicating EMC calls within tiers.
+    NvidiaDvfsWindowSample lightSample{10U, 10U, 10U, 1ULL, 10000000ULL, true, false};
+    for (int t = 1; t <= 2; ++t) {
+        auto d = gov.evaluateTick(lightSample, 0U, true, 55000, 100ULL);
+        assert(!d.clockChanged && !d.emcChanged && d.targetOppIdx == 5U);
+        applyDecision(d);
+    }
+    {   // 300 ms -> OPP 4 (1122 MHz), still HIGH EMC tier (3199000 kHz -> 0 EMC IPC!)
+        auto d = gov.evaluateTick(lightSample, 0U, true, 55000, 100ULL);
+        assert(d.clockChanged && d.targetOppIdx == 4U && d.targetRateHz == 1122000000ULL);
+        assert(!d.emcChanged && d.targetEmcFloorKhz == NNV_DVFS_EMC_FLOOR_HIGH_KHZ);
+        applyDecision(d);
+        assert(emcCalls == 0U);
+    }
+    for (int t = 0; t < 2; ++t) applyDecision(gov.evaluateTick(lightSample, 0U, true, 55000, 100ULL));
+    {   // 600 ms -> OPP 3 (918 MHz), crosses into MID EMC tier (2133000 kHz -> 1 EMC IPC!)
+        auto d = gov.evaluateTick(lightSample, 0U, true, 55000, 100ULL);
+        assert(d.clockChanged && d.targetOppIdx == 3U && d.targetRateHz == 918000000ULL);
+        assert(d.emcChanged && d.targetEmcFloorKhz == NNV_DVFS_EMC_FLOOR_MID_KHZ);
+        applyDecision(d);
+        assert(emcCalls == 1U && lastEmcKhz == NNV_DVFS_EMC_FLOOR_MID_KHZ);
+    }
+    // 900 ms -> OPP 2 (714 MHz) and 1200 ms -> OPP 1 (510 MHz): both stay in MID EMC tier (0 extra EMC IPCs!)
+    for (int t = 0; t < 6; ++t) applyDecision(gov.evaluateTick(lightSample, 0U, true, 55000, 100ULL));
+    assert(gov.currentOppIdx() == 1U && gov.currentRateHz() == 510000000ULL);
+    assert(emcCalls == 1U && lastEmcKhz == NNV_DVFS_EMC_FLOOR_MID_KHZ);
+
+    // High load burst (util=85% > 70%) -> immediate jump to 1300.5 MHz (OPP 5) + HIGH EMC tier.
+    NvidiaDvfsWindowSample heavySample{85U, 85U, 85U, 8ULL, 100000000ULL, true, true};
+    {
+        auto d = gov.evaluateTick(heavySample, 0U, true, 60000, 100ULL);
+        assert(d.clockChanged && d.targetOppIdx == 5U && d.targetRateHz == 1300500000ULL);
+        assert(d.emcChanged && d.targetEmcFloorKhz == NNV_DVFS_EMC_FLOOR_HIGH_KHZ);
+        applyDecision(d);
+        assert(emcCalls == 2U);
+    }
+
+    // Completely idle from 1300.5 MHz (util=0%, submitDelta=0) for 1.0 s (10 x 100 ms):
+    // must reach OPP 0 (306 MHz), safe 1600 MHz EMC floor, and switch poll interval to 500 ms!
+    NvidiaDvfsWindowSample idleSample{0U, 0U, 0U, 0ULL, 100000000ULL, true, false};
+    for (int t = 1; t <= 9; ++t) {
+        auto d = gov.evaluateTick(idleSample, 0U, true, 55000, 100ULL);
+        applyDecision(d);
+        assert(gov.currentOppIdx() > 0U); // at 900 ms from OPP 5, stepped down 3 times -> OPP 2 (714 MHz)
+    }
+    assert(gov.currentOppIdx() == 2U);
+    {   // 10th tick (1000 ms completely idle): snaps directly from OPP 2 (714 MHz) -> OPP 0 (306 MHz)!
+        auto d = gov.evaluateTick(idleSample, 0U, true, 55000, 100ULL);
+        assert(d.clockChanged && d.targetOppIdx == 0U && d.targetRateHz == 306000000ULL);
+        assert(d.emcChanged && d.targetEmcFloorKhz == NNV_DVFS_EMC_FLOOR_IDLE_KHZ);
+        assert(d.nextPollMs == 500U);
+        applyDecision(d);
+        assert(gov.recommendedPollMs() == 500U && lastEmcKhz == 1600000U);
+    }
+
+    // Instant boost on submit wakeup after 15 ms at 306 MHz -> jumps 306 -> 918 MHz, active 100 ms poll!
+    {
+        auto d = gov.evaluateTick(idleSample, NNV_DVFS_BOOST_SUBMIT, true, 58000, 15ULL);
+        assert(d.clockChanged && d.targetOppIdx == 3U && d.targetRateHz == 918000000ULL);
+        assert(d.emcChanged && d.targetEmcFloorKhz == NNV_DVFS_EMC_FLOOR_MID_KHZ);
+        assert(d.nextPollMs == 100U);
+        applyDecision(d);
+    }
+
+    // Display fence wait wakeup -> jumps immediately to 1300.5 MHz (OPP 5)!
+    {
+        auto d = gov.evaluateTick(idleSample, NNV_DVFS_BOOST_DISPLAY_WAIT, true, 58000, 10ULL);
+        assert(d.clockChanged && d.targetOppIdx == 5U && d.targetRateHz == 1300500000ULL);
+        assert(d.emcChanged && d.targetEmcFloorKhz == NNV_DVFS_EMC_FLOOR_HIGH_KHZ);
+        applyDecision(d);
+    }
+
+    // Thermal protection & hysteresis under continuous 95% heavy load:
+    //   85 C -> cap 918 MHz
+    //   82 C -> hold 918 MHz (5 C hysteresis)
+    //   90 C -> cap 510 MHz (same 2133 MHz EMC tier -> 0 extra EMC call)
+    //   87 C -> hold 510 MHz
+    //   83 C -> step up emergency cap 510 -> 918 MHz (still capped below 1300.5 MHz)
+    //   80 C -> full release to 1300.5 MHz!
+    NvidiaDvfsWindowSample maxLoad{95U, 95U, 95U, 16ULL, 100000000ULL, true, true};
+    {
+        uint32_t prevEmc = emcCalls;
+        auto d85 = gov.evaluateTick(maxLoad, NNV_DVFS_BOOST_DISPLAY_WAIT, true, 85000, 100ULL);
+        assert(d85.thermalCapHz == 918000000ULL && d85.targetOppIdx == 3U && d85.targetRateHz == 918000000ULL);
+        applyDecision(d85);
+        assert(emcCalls == prevEmc + 1U && lastEmcKhz == NNV_DVFS_EMC_FLOOR_MID_KHZ);
+
+        auto d82 = gov.evaluateTick(maxLoad, 0U, true, 82000, 100ULL);
+        assert(d82.thermalCapHz == 918000000ULL && d82.targetOppIdx == 3U && !d82.clockChanged);
+        applyDecision(d82);
+
+        prevEmc = emcCalls;
+        auto d90 = gov.evaluateTick(maxLoad, NNV_DVFS_BOOST_DISPLAY_WAIT, true, 90000, 100ULL);
+        assert(d90.thermalCapHz == 510000000ULL && d90.targetOppIdx == 1U && d90.targetRateHz == 510000000ULL);
+        assert(!d90.emcChanged); // 918 MHz and 510 MHz share 2133000 kHz EMC tier!
+        applyDecision(d90);
+        assert(emcCalls == prevEmc);
+
+        auto d87 = gov.evaluateTick(maxLoad, 0U, true, 87000, 100ULL);
+        assert(d87.thermalCapHz == 510000000ULL && d87.targetOppIdx == 1U);
+        applyDecision(d87);
+
+        auto d83 = gov.evaluateTick(maxLoad, 0U, true, 83000, 100ULL);
+        assert(d83.thermalCapHz == 918000000ULL && d83.targetOppIdx == 3U);
+        applyDecision(d83);
+
+        auto d80 = gov.evaluateTick(maxLoad, 0U, true, 80000, 100ULL);
+        assert(d80.thermalCapHz == 1300500000ULL && d80.targetOppIdx == 5U && d80.targetRateHz == 1300500000ULL);
+        assert(d80.emcChanged && d80.targetEmcFloorKhz == NNV_DVFS_EMC_FLOOR_HIGH_KHZ);
+        applyDecision(d80);
+    }
+
+    core->detach();
+    delete core;
+    assert(mctx.pages.empty());
+    std::printf("[PASS] test_phase5a_dvfs_pmu_and_thermal\n");
+}
+
 int main() {
     testGmmu5Level();
     testHalGa10bAndGspRm();
@@ -2156,6 +2551,7 @@ int main() {
     testSetPriorityAbiAndRunlistInterleave();
     testO1BoAndMapChurn();
     testLockOrderAndGfxpAndL2EvictLast();
+    testPhase5ADvfsPmuAndThermal();
     std::printf("ALL UNIXNU-NVIDIA-GPU HOST TESTS PASSED\n");
     return 0;
 }

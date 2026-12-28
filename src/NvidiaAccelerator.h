@@ -13,6 +13,41 @@
 
 namespace unixnu::nv {
 
+// Lightweight leaf lock callbacks for the shared 64-bit PMU cycle accumulator.
+// Must NEVER acquire submitLock_, runlistLock_, chanLock_, memLock_, or perfLock_.
+struct NvidiaPmuLockOps {
+	void *ctx = nullptr;
+	void (*lock)(void *ctx) = nullptr;
+	void (*unlock)(void *ctx) = nullptr;
+};
+
+enum NvidiaDvfsBoostReason : uint32_t {
+	NNV_DVFS_BOOST_NONE         = 0U,
+	NNV_DVFS_BOOST_SUBMIT       = (1U << 0U), // Submit wakeup from idle 306 MHz -> 918 MHz
+	NNV_DVFS_BOOST_DISPLAY_WAIT = (1U << 1U), // Display fence wait -> max thermal-allowed OPP
+};
+
+using NvidiaDvfsWakeFn = void (*)(void *ctx);
+
+struct NvidiaDvfsWindowSample {
+	uint32_t utilPct = 0U;        // max(devUtilPct, grUtilPct) in 0..100
+	uint32_t devUtilPct = 0U;     // GR|CE2 busy % (0..100)
+	uint32_t grUtilPct = 0U;      // GR busy % (0..100)
+	uint64_t submitDelta = 0ULL;  // GPU submissions since previous DVFS poll
+	uint64_t totalCycles = 0ULL;  // GPU_SYS cycles accumulated in this DVFS window
+	bool hwCountersValid = false; // true when PMU cycle delta > 0
+	bool grHwBusy = false;        // live GA10B_GR_STATUS busy bit
+};
+
+struct NvidiaDvfsTelemetrySnapshot {
+	bool enabled = false;
+	uint32_t curClockMhz = 0U;
+	uint32_t curOppIdx = 0U;
+	uint32_t oppCount = 0U;
+	uint32_t thermalCapMhz = 0U;
+	uint32_t emcFloorKhz = 0U;
+};
+
 class NvidiaAcceleratorCore {
 public:
 	~NvidiaAcceleratorCore();
@@ -29,6 +64,7 @@ public:
 	NvidiaMemoryManager &memory() { return memory_; }
 	NvidiaGmmu &gmmu() { return gmmu_; }
 	const NvidiaHal *hal() const { return hal_; }
+	void setPmuLockOps(const NvidiaPmuLockOps &ops) { pmuLockOps_ = ops; }
 	void invalidateTlbIfDirty();
 	void flushGpuL2(bool invalidate);
 	bool isGrHwBusy() const;
@@ -36,6 +72,41 @@ public:
 	void initHwIdleCounters() const;
 	bool sampleHwIdleCounters(uint32_t *devBusyOut, uint32_t *grBusyOut, uint32_t *totalOut) const;
 	bool sampleHwUtilization(uint32_t *devicePctOut, uint32_t *rendererPctOut) const;
+
+	// Converged 64-bit monotonic PMU cycle accumulator (protected by pmuLockOps_, NOT submitLock_).
+	// Shared by PerformanceStatistics and the DVFS governor without hardware counter stealing.
+	bool refreshPmuAccumulators(
+		uint64_t nowNs,
+		uint64_t minIntervalNs,
+		uint64_t *cumDevBusyOut,
+		uint64_t *cumGrBusyOut,
+		uint64_t *cumTotalOut,
+		bool *tailSampleOkOut = nullptr) const;
+	void readPmuAccumulators(
+		uint64_t *cumDevBusyOut,
+		uint64_t *cumGrBusyOut,
+		uint64_t *cumTotalOut) const;
+	uint64_t lastValidPmuSampleNs() const;
+	bool sampleDvfsWindow(uint64_t nowNs, NvidiaDvfsWindowSample *out);
+
+	// Zero-blocking lock-free instant-boost wakeup hooks (safe on submit/display hot paths).
+	void setDvfsWakeCallback(NvidiaDvfsWakeFn fn, void *ctx);
+	void noteSubmitKickoff();
+	void noteDisplayWait();
+	bool hasPendingDvfsBoost() const;
+	uint32_t takePendingDvfsBoost();
+	uint64_t totalSubmits() const { return __atomic_load_n(&cumSubmits_, __ATOMIC_ACQUIRE); }
+
+	void updateDvfsTelemetry(
+		bool enabled,
+		uint64_t curClockHz,
+		uint32_t curOppIdx,
+		uint32_t oppCount,
+		uint64_t thermalCapHz,
+		uint32_t emcFloorKhz,
+		uint32_t maxAllowedOppIdx);
+	void getDvfsTelemetry(NvidiaDvfsTelemetrySnapshot *out) const;
+
 	bool isAttached() const { return attached_; }
 	const char *lastFailStep() const { return lastFailStep_; }
 	int lastFailRc() const { return lastFailRc_; }
@@ -62,11 +133,15 @@ private:
 	bool growPtSlabPool();
 	void destroyPtSlabPool();
 	bool isSlabCpuPtr(const void *cpu) const;
+	void lockPmu() const { if (pmuLockOps_.lock) pmuLockOps_.lock(pmuLockOps_.ctx); }
+	void unlockPmu() const { if (pmuLockOps_.unlock) pmuLockOps_.unlock(pmuLockOps_.ctx); }
+	bool refreshPmuAccumulatorsLocked(uint64_t nowNs, uint64_t minIntervalNs) const;
 
 	NvidiaHal *hal_ = nullptr;
 	NvidiaMmioOps mmio_{};
 	GmmuPageAllocator origPtAlloc_{};
 	NvidiaBoBackingOps boOps_{};
+	NvidiaPmuLockOps pmuLockOps_{};
 	bool usePtSlabPool_ = false;
 	PtSlabRec ptSlabs_[kMaxPtSlabs]{};
 	size_t ptSlabCount_ = 0U;
@@ -78,6 +153,31 @@ private:
 	NvidiaMemoryManager memory_{};
 	NvidiaChannelManager channels_{};
 	NvidiaClient client_{};
+
+	mutable uint64_t cumDevBusyCycles_ = 0ULL;
+	mutable uint64_t cumGrBusyCycles_ = 0ULL;
+	mutable uint64_t cumTotalCycles_ = 0ULL;
+	mutable uint64_t lastPmuReadNs_ = 0ULL;
+	mutable uint64_t lastValidPmuSampleNs_ = 0ULL;
+	mutable bool lastPmuSampleOk_ = false;
+
+	uint64_t dvfsPrevDevBusyCycles_ = 0ULL;
+	uint64_t dvfsPrevGrBusyCycles_ = 0ULL;
+	uint64_t dvfsPrevTotalCycles_ = 0ULL;
+	uint64_t dvfsPrevSubmits_ = 0ULL;
+
+	uint64_t cumSubmits_ = 0ULL;
+	NvidiaDvfsWakeFn dvfsWakeFn_ = nullptr;
+	void *dvfsWakeCtx_ = nullptr;
+	uint32_t dvfsEnabled_ = 0U;
+	uint32_t dvfsCurOppIdx_ = 0U;
+	uint32_t dvfsOppCount_ = 0U;
+	uint32_t dvfsMaxAllowedOppIdx_ = 0U;
+	uint32_t dvfsEmcFloorKhz_ = 0U;
+	uint32_t dvfsBoostPending_ = 0U;
+	uint64_t dvfsCurClockHz_ = 0ULL;
+	uint64_t dvfsThermalCapHz_ = 0ULL;
+
 	bool attached_ = false;
 	const char *lastFailStep_ = "none";
 	int lastFailRc_ = 0;
@@ -99,10 +199,13 @@ struct NvidiaPerfTelemetry {
 	uint64_t perfHwAccDevBusy_ = 0ULL;
 	uint64_t perfHwAccGrBusy_ = 0ULL;
 	uint64_t perfHwAccTotal_ = 0ULL;
+	uint64_t perfPrevCumDevBusy_ = 0ULL;
+	uint64_t perfPrevCumGrBusy_ = 0ULL;
+	uint64_t perfPrevCumTotal_ = 0ULL;
 	uint64_t perfLastHwSampleNs_ = 0ULL;
 	uint32_t perfWaiters_ = 0U;
 
-	void resetHwAccumulatorsLocked(uint64_t nowNs);
+	void resetHwAccumulatorsLocked(uint64_t nowNs, NvidiaAcceleratorCore *core = nullptr);
 	bool accumulateHwIdleLocked(NvidiaAcceleratorCore *core, uint64_t nowNs, bool force);
 	void recordGpuSubmitLocked(NvidiaAcceleratorCore *core, bool isGr, uint64_t nowNs);
 	void recordWaitSemBeginLocked(NvidiaAcceleratorCore *core, uint64_t nowNs);
@@ -113,6 +216,74 @@ struct NvidiaPerfTelemetry {
 		uint32_t *deviceUtilOut,
 		uint32_t *rendererUtilOut,
 		uint32_t *tilerUtilOut);
+};
+
+// Portable GA10B dynamic DVFS + thermal + EMC tier governor shared between XNU
+// `gpuDvfsThreadMain` and host ASan/UBSan unit tests.
+constexpr uint32_t NNV_DVFS_MAX_OPPS              = 8U;
+constexpr uint32_t NNV_DVFS_ACTIVE_POLL_MS        = 100U;
+constexpr uint32_t NNV_DVFS_IDLE_POLL_MS          = 500U;
+constexpr uint64_t NNV_DVFS_STEP_DOWN_HOLD_MS     = 300ULL;
+constexpr uint64_t NNV_DVFS_IDLE_FLOOR_HOLD_MS    = 1000ULL;
+constexpr int32_t  NNV_DVFS_TEMP_CAP_90C_MC       = 90000;
+constexpr int32_t  NNV_DVFS_TEMP_CAP_85C_MC       = 85000;
+constexpr int32_t  NNV_DVFS_TEMP_RESTORE_80C_MC   = 80000;
+constexpr uint32_t NNV_DVFS_EMC_FLOOR_IDLE_KHZ    = 1600000U; // >= 1600 MHz safe 4K@60 ISO floor
+constexpr uint32_t NNV_DVFS_EMC_FLOOR_MID_KHZ     = 2133000U; // 510..918 MHz
+constexpr uint32_t NNV_DVFS_EMC_FLOOR_HIGH_KHZ    = 3199000U; // 1122..1300.5 MHz
+
+struct NvidiaDvfsDecision {
+	uint32_t targetOppIdx = 0U;
+	uint64_t targetRateHz = 0ULL;
+	uint32_t thermalCapOppIdx = 0U;
+	uint64_t thermalCapHz = 0ULL;
+	uint32_t targetEmcFloorKhz = 0U;
+	uint32_t nextPollMs = NNV_DVFS_ACTIVE_POLL_MS;
+	bool clockChanged = false;
+	bool emcChanged = false;
+};
+
+class NvidiaDvfsGovernor {
+public:
+	bool init(const uint64_t *oppsHz, size_t oppCount, uint64_t initialRateHz = 0ULL);
+	bool isEnabled() const { return enabled_; }
+	uint32_t oppCount() const { return oppCount_; }
+	uint64_t oppRateHz(uint32_t idx) const { return (idx < oppCount_) ? oppsHz_[idx] : 0ULL; }
+	uint32_t currentOppIdx() const { return curOppIdx_; }
+	uint64_t currentRateHz() const { return curRateHz_; }
+	uint32_t thermalCapOppIdx() const { return thermalCapIdx_; }
+	uint64_t thermalCapRateHz() const { return (thermalCapIdx_ < oppCount_) ? oppsHz_[thermalCapIdx_] : 0ULL; }
+	uint32_t boostOppIdx() const { return boostOppIdx_; }
+	uint32_t lastCommittedEmcFloorKhz() const { return committedEmcFloorKhz_; }
+	uint32_t recommendedPollMs() const { return settledIdle_ ? NNV_DVFS_IDLE_POLL_MS : NNV_DVFS_ACTIVE_POLL_MS; }
+
+	NvidiaDvfsDecision evaluateTick(
+		const NvidiaDvfsWindowSample &sample,
+		uint32_t boostFlags,
+		bool tempValid,
+		int32_t tempMc,
+		uint64_t elapsedMs = NNV_DVFS_ACTIVE_POLL_MS);
+
+	void commitClockChange(uint32_t appliedOppIdx, uint64_t appliedRateHz);
+	void commitEmcFloorKhz(uint32_t floorKhz) { committedEmcFloorKhz_ = floorKhz; }
+
+	static uint32_t emcFloorKhzForRateHz(uint64_t gpuRateHz);
+
+private:
+	uint64_t oppsHz_[NNV_DVFS_MAX_OPPS]{};
+	uint32_t oppCount_ = 0U;
+	uint32_t curOppIdx_ = 0U;
+	uint64_t curRateHz_ = 0ULL;
+	uint32_t thermalCapIdx_ = 0U;
+	uint32_t cap90COppIdx_ = 0U;
+	uint32_t cap85COppIdx_ = 0U;
+	uint32_t boostOppIdx_ = 0U;
+	uint32_t committedEmcFloorKhz_ = 0U;
+	uint64_t lowUtilMs_ = 0ULL;
+	uint64_t idleMs_ = 0ULL;
+	uint32_t sustainedBacklogTicks_ = 0U;
+	bool enabled_ = false;
+	bool settledIdle_ = false;
 };
 
 } // namespace unixnu::nv
@@ -147,7 +318,8 @@ public:
 	unixnu::nv::NvidiaAcceleratorCore *activeCore();
 	// Strict lock order (acquire top-to-bottom, NEVER reverse):
 	//   1. runlistLock_ -> 2. submitLock_ -> 3. chanLock_ -> 4. memLock_
-	// Leaf locks (never acquire any other lock): tlbLock_, perfLock_, metaLock_, l2Lock_.
+	//   perfLock_ may acquire leaf pmuLock_; pmuLock_ never acquires any other lock.
+	// Leaf locks (never acquire any other lock): tlbLock_, pmuLock_, metaLock_, l2Lock_.
 	void lockRunlist() const;
 	void unlockRunlist() const;
 	void lockSubmit() const;
@@ -160,6 +332,8 @@ public:
 	void unlockTlb() const;
 	void lockPerf() const;
 	void unlockPerf() const;
+	void lockPmu() const;
+	void unlockPmu() const;
 	void lockMeta() const;
 	void unlockMeta() const;
 	void invalidateTlbIfDirty(unixnu::nv::NvidiaAcceleratorCore *core);
@@ -192,6 +366,7 @@ private:
 	IOLock *memLock_ = nullptr;
 	IOLock *tlbLock_ = nullptr;
 	IOLock *perfLock_ = nullptr;
+	IOLock *pmuLock_ = nullptr;
 	IOLock *metaLock_ = nullptr;
 	TimeoutDiagHookFn timeoutDiagFn_ = nullptr;
 	void *timeoutDiagCtx_ = nullptr;

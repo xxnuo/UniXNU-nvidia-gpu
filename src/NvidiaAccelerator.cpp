@@ -206,6 +206,11 @@ bool NvidiaAcceleratorCore::attach(
 	lastFailStep_ = "ok";
 	lastFailRc_   = NNV_OK;
 	attached_ = true;
+	if (hal_->caps().chipId == NATIVE_NV_CHIP_GA10B) {
+		const uint64_t bootHz = static_cast<HalGa10b *>(hal_)->currentClockRateHz();
+		const uint64_t effHz = (bootHz != 0ULL) ? bootHz : static_cast<uint64_t>(GA10B_BPMP_DEFAULT_CLK_HZ);
+		updateDvfsTelemetry(false, effHz, 0U, 1U, effHz, 0U, 0U);
+	}
 	return true;
 }
 
@@ -239,7 +244,15 @@ bool NvidiaAcceleratorCore::hasHwIdleCounters() const {
 
 void NvidiaAcceleratorCore::initHwIdleCounters() const {
 	if (hasHwIdleCounters()) {
+		lockPmu();
 		static_cast<HalGa10b *>(hal_)->initIdleCounters(mmio_);
+		cumDevBusyCycles_      = 0ULL;
+		cumGrBusyCycles_       = 0ULL;
+		cumTotalCycles_        = 0ULL;
+		lastPmuReadNs_         = 0ULL;
+		lastValidPmuSampleNs_  = 0ULL;
+		lastPmuSampleOk_       = false;
+		unlockPmu();
 	}
 }
 
@@ -250,7 +263,220 @@ bool NvidiaAcceleratorCore::sampleHwIdleCounters(
 	if (!hasHwIdleCounters() || !devBusyOut || !grBusyOut || !totalOut) {
 		return false;
 	}
-	return static_cast<HalGa10b *>(hal_)->sampleIdleCounters(mmio_, devBusyOut, grBusyOut, totalOut);
+	lockPmu();
+	const bool ok = static_cast<HalGa10b *>(hal_)->sampleIdleCounters(mmio_, devBusyOut, grBusyOut, totalOut);
+	if (ok) {
+		cumDevBusyCycles_ += *devBusyOut;
+		cumGrBusyCycles_  += *grBusyOut;
+		cumTotalCycles_   += *totalOut;
+	}
+	lastPmuSampleOk_ = ok;
+	unlockPmu();
+	return ok;
+}
+
+bool NvidiaAcceleratorCore::refreshPmuAccumulatorsLocked(uint64_t nowNs, uint64_t minIntervalNs) const {
+	if (!hasHwIdleCounters()) {
+		return false;
+	}
+	if (minIntervalNs > 0ULL && nowNs != 0ULL && lastPmuReadNs_ != 0ULL &&
+	    nowNs >= lastPmuReadNs_ && (nowNs - lastPmuReadNs_) < minIntervalNs) {
+		return lastPmuSampleOk_;
+	}
+	uint32_t devBusy = 0U;
+	uint32_t grBusy  = 0U;
+	uint32_t total   = 0U;
+	const bool ok = static_cast<HalGa10b *>(hal_)->sampleIdleCounters(mmio_, &devBusy, &grBusy, &total);
+	if (nowNs != 0ULL) {
+		lastPmuReadNs_ = nowNs;
+	}
+	if (ok) {
+		cumDevBusyCycles_ += devBusy;
+		cumGrBusyCycles_  += grBusy;
+		cumTotalCycles_   += total;
+		if (nowNs != 0ULL) {
+			lastValidPmuSampleNs_ = nowNs;
+		}
+	}
+	lastPmuSampleOk_ = ok;
+	return ok;
+}
+
+bool NvidiaAcceleratorCore::refreshPmuAccumulators(
+	uint64_t nowNs,
+	uint64_t minIntervalNs,
+	uint64_t *cumDevBusyOut,
+	uint64_t *cumGrBusyOut,
+	uint64_t *cumTotalOut,
+	bool *tailSampleOkOut) const {
+	if (!hasHwIdleCounters()) {
+		if (cumDevBusyOut)   *cumDevBusyOut   = 0ULL;
+		if (cumGrBusyOut)    *cumGrBusyOut    = 0ULL;
+		if (cumTotalOut)     *cumTotalOut     = 0ULL;
+		if (tailSampleOkOut) *tailSampleOkOut = false;
+		return false;
+	}
+	lockPmu();
+	const bool ok = refreshPmuAccumulatorsLocked(nowNs, minIntervalNs);
+	if (cumDevBusyOut) *cumDevBusyOut = cumDevBusyCycles_;
+	if (cumGrBusyOut)  *cumGrBusyOut  = cumGrBusyCycles_;
+	if (cumTotalOut)   *cumTotalOut   = cumTotalCycles_;
+	unlockPmu();
+	if (tailSampleOkOut) {
+		*tailSampleOkOut = ok;
+	}
+	return ok;
+}
+
+void NvidiaAcceleratorCore::readPmuAccumulators(
+	uint64_t *cumDevBusyOut,
+	uint64_t *cumGrBusyOut,
+	uint64_t *cumTotalOut) const {
+	lockPmu();
+	if (cumDevBusyOut) *cumDevBusyOut = cumDevBusyCycles_;
+	if (cumGrBusyOut)  *cumGrBusyOut  = cumGrBusyCycles_;
+	if (cumTotalOut)   *cumTotalOut   = cumTotalCycles_;
+	unlockPmu();
+}
+
+uint64_t NvidiaAcceleratorCore::lastValidPmuSampleNs() const {
+	lockPmu();
+	const uint64_t ts = lastValidPmuSampleNs_;
+	unlockPmu();
+	return ts;
+}
+
+bool NvidiaAcceleratorCore::sampleDvfsWindow(uint64_t nowNs, NvidiaDvfsWindowSample *out) {
+	if (!out) {
+		return false;
+	}
+	*out = NvidiaDvfsWindowSample{};
+	if (!attached_) {
+		return false;
+	}
+
+	uint64_t dDev = 0ULL;
+	uint64_t dGr  = 0ULL;
+	uint64_t dTot = 0ULL;
+	uint64_t subDelta = 0ULL;
+
+	lockPmu();
+	constexpr uint64_t kMinPmuSampleIntervalNs = 5000000ULL; // 5 ms dedup guard
+	(void)refreshPmuAccumulatorsLocked(nowNs, kMinPmuSampleIntervalNs);
+	dDev = (cumDevBusyCycles_ >= dvfsPrevDevBusyCycles_) ? (cumDevBusyCycles_ - dvfsPrevDevBusyCycles_) : 0ULL;
+	dGr  = (cumGrBusyCycles_  >= dvfsPrevGrBusyCycles_)  ? (cumGrBusyCycles_  - dvfsPrevGrBusyCycles_)  : 0ULL;
+	dTot = (cumTotalCycles_   >= dvfsPrevTotalCycles_)   ? (cumTotalCycles_   - dvfsPrevTotalCycles_)   : 0ULL;
+	dvfsPrevDevBusyCycles_ = cumDevBusyCycles_;
+	dvfsPrevGrBusyCycles_  = cumGrBusyCycles_;
+	dvfsPrevTotalCycles_   = cumTotalCycles_;
+
+	const uint64_t curSubs = __atomic_load_n(&cumSubmits_, __ATOMIC_ACQUIRE);
+	subDelta = (curSubs >= dvfsPrevSubmits_) ? (curSubs - dvfsPrevSubmits_) : 0ULL;
+	dvfsPrevSubmits_ = curSubs;
+	unlockPmu();
+
+	out->submitDelta = subDelta;
+	out->totalCycles = dTot;
+	out->grHwBusy    = isGrHwBusy();
+	if (dTot > 0ULL) {
+		uint64_t devPct = (dDev * 100ULL + (dTot / 2ULL)) / dTot;
+		uint64_t grPct  = (dGr  * 100ULL + (dTot / 2ULL)) / dTot;
+		if (devPct > 100ULL) devPct = 100ULL;
+		if (grPct  > 100ULL) grPct  = 100ULL;
+		out->devUtilPct      = static_cast<uint32_t>(devPct);
+		out->grUtilPct       = static_cast<uint32_t>(grPct);
+		out->utilPct         = (grPct > devPct) ? static_cast<uint32_t>(grPct) : static_cast<uint32_t>(devPct);
+		out->hwCountersValid = true;
+	} else {
+		out->hwCountersValid = false;
+		out->utilPct         = out->grHwBusy ? 100U : 0U;
+		out->devUtilPct      = out->utilPct;
+		out->grUtilPct       = out->utilPct;
+	}
+	return true;
+}
+
+void NvidiaAcceleratorCore::setDvfsWakeCallback(NvidiaDvfsWakeFn fn, void *ctx) {
+	__atomic_store_n(&dvfsWakeCtx_, ctx, __ATOMIC_RELEASE);
+	__atomic_store_n(&dvfsWakeFn_, fn, __ATOMIC_RELEASE);
+}
+
+void NvidiaAcceleratorCore::noteSubmitKickoff() {
+	__atomic_fetch_add(&cumSubmits_, 1ULL, __ATOMIC_RELAXED);
+	if (__atomic_load_n(&dvfsEnabled_, __ATOMIC_RELAXED) == 0U) {
+		return;
+	}
+	// Lock-free fast path: only wake the DVFS thread when settled at OPP 0 (306 MHz).
+	if (__atomic_load_n(&dvfsCurOppIdx_, __ATOMIC_ACQUIRE) == 0U &&
+	    __atomic_load_n(&dvfsMaxAllowedOppIdx_, __ATOMIC_RELAXED) > 0U) {
+		const uint32_t prev = __atomic_fetch_or(&dvfsBoostPending_, NNV_DVFS_BOOST_SUBMIT, __ATOMIC_ACQ_REL);
+		if ((prev & (NNV_DVFS_BOOST_SUBMIT | NNV_DVFS_BOOST_DISPLAY_WAIT)) == 0U) {
+			NvidiaDvfsWakeFn wake = __atomic_load_n(&dvfsWakeFn_, __ATOMIC_ACQUIRE);
+			if (wake) {
+				wake(__atomic_load_n(&dvfsWakeCtx_, __ATOMIC_ACQUIRE));
+			}
+		}
+	}
+}
+
+void NvidiaAcceleratorCore::noteDisplayWait() {
+	if (__atomic_load_n(&dvfsEnabled_, __ATOMIC_RELAXED) == 0U) {
+		return;
+	}
+	const uint32_t curIdx = __atomic_load_n(&dvfsCurOppIdx_, __ATOMIC_ACQUIRE);
+	const uint32_t maxIdx = __atomic_load_n(&dvfsMaxAllowedOppIdx_, __ATOMIC_RELAXED);
+	if (curIdx < maxIdx) {
+		const uint32_t prev = __atomic_fetch_or(&dvfsBoostPending_, NNV_DVFS_BOOST_DISPLAY_WAIT, __ATOMIC_ACQ_REL);
+		if ((prev & NNV_DVFS_BOOST_DISPLAY_WAIT) == 0U) {
+			NvidiaDvfsWakeFn wake = __atomic_load_n(&dvfsWakeFn_, __ATOMIC_ACQUIRE);
+			if (wake) {
+				wake(__atomic_load_n(&dvfsWakeCtx_, __ATOMIC_ACQUIRE));
+			}
+		}
+	}
+}
+
+bool NvidiaAcceleratorCore::hasPendingDvfsBoost() const {
+	return __atomic_load_n(&dvfsBoostPending_, __ATOMIC_ACQUIRE) != 0U;
+}
+
+uint32_t NvidiaAcceleratorCore::takePendingDvfsBoost() {
+	return __atomic_exchange_n(&dvfsBoostPending_, 0U, __ATOMIC_ACQ_REL);
+}
+
+void NvidiaAcceleratorCore::updateDvfsTelemetry(
+	bool enabled,
+	uint64_t curClockHz,
+	uint32_t curOppIdx,
+	uint32_t oppCount,
+	uint64_t thermalCapHz,
+	uint32_t emcFloorKhz,
+	uint32_t maxAllowedOppIdx) {
+	__atomic_store_n(&dvfsCurClockHz_, curClockHz, __ATOMIC_RELAXED);
+	__atomic_store_n(&dvfsThermalCapHz_, thermalCapHz, __ATOMIC_RELAXED);
+	__atomic_store_n(&dvfsOppCount_, oppCount, __ATOMIC_RELAXED);
+	__atomic_store_n(&dvfsEmcFloorKhz_, emcFloorKhz, __ATOMIC_RELAXED);
+	__atomic_store_n(&dvfsMaxAllowedOppIdx_, maxAllowedOppIdx, __ATOMIC_RELAXED);
+	__atomic_store_n(&dvfsCurOppIdx_, curOppIdx, __ATOMIC_RELEASE);
+	if (curOppIdx > 0U) {
+		// Any submit boost queued while transitioning out of OPP 0 is now satisfied.
+		__atomic_fetch_and(&dvfsBoostPending_, ~static_cast<uint32_t>(NNV_DVFS_BOOST_SUBMIT), __ATOMIC_ACQ_REL);
+	}
+	__atomic_store_n(&dvfsEnabled_, enabled ? 1U : 0U, __ATOMIC_RELEASE);
+}
+
+void NvidiaAcceleratorCore::getDvfsTelemetry(NvidiaDvfsTelemetrySnapshot *out) const {
+	if (!out) {
+		return;
+	}
+	const uint64_t clkHz = __atomic_load_n(&dvfsCurClockHz_, __ATOMIC_RELAXED);
+	const uint64_t capHz = __atomic_load_n(&dvfsThermalCapHz_, __ATOMIC_RELAXED);
+	out->enabled       = (__atomic_load_n(&dvfsEnabled_, __ATOMIC_ACQUIRE) != 0U);
+	out->curOppIdx     = __atomic_load_n(&dvfsCurOppIdx_, __ATOMIC_ACQUIRE);
+	out->oppCount      = __atomic_load_n(&dvfsOppCount_, __ATOMIC_RELAXED);
+	out->emcFloorKhz   = __atomic_load_n(&dvfsEmcFloorKhz_, __ATOMIC_RELAXED);
+	out->curClockMhz   = static_cast<uint32_t>(clkHz / 1000000ULL);
+	out->thermalCapMhz = static_cast<uint32_t>(capHz / 1000000ULL);
 }
 
 bool NvidiaAcceleratorCore::sampleHwUtilization(uint32_t *devicePctOut, uint32_t *rendererPctOut) const {
@@ -271,10 +497,16 @@ bool NvidiaAcceleratorCore::sampleHwUtilization(uint32_t *devicePctOut, uint32_t
 	return true;
 }
 
-void NvidiaPerfTelemetry::resetHwAccumulatorsLocked(uint64_t nowNs) {
+void NvidiaPerfTelemetry::resetHwAccumulatorsLocked(uint64_t nowNs, NvidiaAcceleratorCore *core) {
 	perfHwAccDevBusy_   = 0ULL;
 	perfHwAccGrBusy_    = 0ULL;
 	perfHwAccTotal_     = 0ULL;
+	perfPrevCumDevBusy_ = 0ULL;
+	perfPrevCumGrBusy_  = 0ULL;
+	perfPrevCumTotal_   = 0ULL;
+	if (core) {
+		core->readPmuAccumulators(&perfPrevCumDevBusy_, &perfPrevCumGrBusy_, &perfPrevCumTotal_);
+	}
 	perfLastHwSampleNs_ = nowNs;
 }
 
@@ -286,22 +518,22 @@ bool NvidiaPerfTelemetry::accumulateHwIdleLocked(
 		return false;
 	}
 	constexpr uint64_t kHwSampleIntervalNs = 400000000ULL; // 400 ms (< ~1.64 s 31-bit wrap at 1300.5 MHz)
+	constexpr uint64_t kMinPmuSampleIntervalNs = 5000000ULL; // 5 ms dedup guard with DVFS thread
 	const bool due = force || perfLastHwSampleNs_ == 0ULL ||
 	                 (nowNs >= perfLastHwSampleNs_ && (nowNs - perfLastHwSampleNs_) >= kHwSampleIntervalNs);
 	if (!due) {
 		return false;
 	}
-	uint32_t devBusy = 0U;
-	uint32_t grBusy  = 0U;
-	uint32_t total   = 0U;
-	const bool ok = core->sampleHwIdleCounters(&devBusy, &grBusy, &total);
+	uint64_t cumDev = 0ULL;
+	uint64_t cumGr  = 0ULL;
+	uint64_t cumTot = 0ULL;
+	bool tailOk = false;
+	(void)core->refreshPmuAccumulators(nowNs, kMinPmuSampleIntervalNs, &cumDev, &cumGr, &cumTot, &tailOk);
 	perfLastHwSampleNs_ = nowNs;
-	if (ok) {
-		perfHwAccDevBusy_ += devBusy;
-		perfHwAccGrBusy_  += grBusy;
-		perfHwAccTotal_   += total;
-	}
-	return ok;
+	perfHwAccDevBusy_ = (cumDev >= perfPrevCumDevBusy_) ? (cumDev - perfPrevCumDevBusy_) : 0ULL;
+	perfHwAccGrBusy_  = (cumGr  >= perfPrevCumGrBusy_)  ? (cumGr  - perfPrevCumGrBusy_)  : 0ULL;
+	perfHwAccTotal_   = (cumTot >= perfPrevCumTotal_)   ? (cumTot - perfPrevCumTotal_)   : 0ULL;
+	return tailOk;
 }
 
 void NvidiaPerfTelemetry::recordGpuSubmitLocked(
@@ -423,7 +655,9 @@ bool NvidiaPerfTelemetry::sampleStatisticsLocked(
 
 	const bool coreReady = (core && core->isAttached());
 	const bool grHwBusy = coreReady && core->isGrHwBusy();
-	const uint64_t prevHwSampleNs = perfLastHwSampleNs_;
+	const uint64_t prevHwSampleNs = (coreReady && core->hasHwIdleCounters())
+		? core->lastValidPmuSampleNs()
+		: perfLastHwSampleNs_;
 	const bool tailSampleOk = coreReady && accumulateHwIdleLocked(core, nowNs, true);
 
 	if (perfDeviceActiveStartNs_ != 0ULL && nowNs > perfDeviceActiveStartNs_) {
@@ -479,6 +713,9 @@ bool NvidiaPerfTelemetry::sampleStatisticsLocked(
 		}
 		deviceUtil   = static_cast<uint32_t>(devPct);
 		rendererUtil = static_cast<uint32_t>(grPct);
+		perfPrevCumDevBusy_ += perfHwAccDevBusy_;
+		perfPrevCumGrBusy_  += perfHwAccGrBusy_;
+		perfPrevCumTotal_   += perfHwAccTotal_;
 		perfHwAccDevBusy_ = 0ULL;
 		perfHwAccGrBusy_  = 0ULL;
 		perfHwAccTotal_   = 0ULL;
@@ -509,6 +746,237 @@ bool NvidiaPerfTelemetry::sampleStatisticsLocked(
 	if (rendererUtilOut) *rendererUtilOut = rendererUtil;
 	if (tilerUtilOut)    *tilerUtilOut    = rendererUtil;
 	return true;
+}
+
+uint32_t NvidiaDvfsGovernor::emcFloorKhzForRateHz(uint64_t gpuRateHz) {
+	constexpr uint64_t kTolHz = 1000000ULL;
+	if (gpuRateHz <= GA10B_DVFS_OPP_306_MHZ + kTolHz) {
+		return NNV_DVFS_EMC_FLOOR_IDLE_KHZ;
+	}
+	if (gpuRateHz <= GA10B_DVFS_OPP_918_MHZ + kTolHz) {
+		return NNV_DVFS_EMC_FLOOR_MID_KHZ;
+	}
+	return NNV_DVFS_EMC_FLOOR_HIGH_KHZ;
+}
+
+bool NvidiaDvfsGovernor::init(const uint64_t *oppsHz, size_t oppCount, uint64_t initialRateHz) {
+	memset(oppsHz_, 0, sizeof(oppsHz_));
+	oppCount_              = 0U;
+	curOppIdx_             = 0U;
+	curRateHz_             = 0ULL;
+	thermalCapIdx_         = 0U;
+	cap90COppIdx_          = 0U;
+	cap85COppIdx_          = 0U;
+	boostOppIdx_           = 0U;
+	committedEmcFloorKhz_  = 0U;
+	lowUtilMs_             = 0ULL;
+	idleMs_                = 0ULL;
+	sustainedBacklogTicks_ = 0U;
+	enabled_               = false;
+	settledIdle_           = false;
+
+	if (!oppsHz || oppCount == 0U) {
+		return false;
+	}
+	if (oppCount > NNV_DVFS_MAX_OPPS) {
+		oppCount = NNV_DVFS_MAX_OPPS;
+	}
+	for (size_t i = 0U; i < oppCount; ++i) {
+		if (oppsHz[i] == 0ULL || (i > 0U && oppsHz[i] <= oppsHz[i - 1U])) {
+			return false;
+		}
+		oppsHz_[i] = oppsHz[i];
+	}
+	oppCount_ = static_cast<uint32_t>(oppCount);
+
+	constexpr uint64_t kTolHz = 1000000ULL;
+	cap90COppIdx_ = 0U;
+	cap85COppIdx_ = 0U;
+	boostOppIdx_  = oppCount_ - 1U;
+	bool foundBoost = false;
+	for (uint32_t i = 0U; i < oppCount_; ++i) {
+		if (oppsHz_[i] <= GA10B_DVFS_OPP_510_MHZ + kTolHz) {
+			cap90COppIdx_ = i;
+		}
+		if (oppsHz_[i] <= GA10B_DVFS_OPP_918_MHZ + kTolHz) {
+			cap85COppIdx_ = i;
+		}
+		if (!foundBoost && oppsHz_[i] + kTolHz >= GA10B_DVFS_OPP_918_MHZ) {
+			boostOppIdx_ = i;
+			foundBoost = true;
+		}
+	}
+
+	thermalCapIdx_ = oppCount_ - 1U;
+	uint32_t initIdx = oppCount_ - 1U;
+	if (initialRateHz != 0ULL) {
+		uint64_t bestDiff = ~0ULL;
+		for (uint32_t i = 0U; i < oppCount_; ++i) {
+			const uint64_t diff = (oppsHz_[i] > initialRateHz)
+				? (oppsHz_[i] - initialRateHz)
+				: (initialRateHz - oppsHz_[i]);
+			if (diff < bestDiff) {
+				bestDiff = diff;
+				initIdx = i;
+			}
+		}
+	}
+	curOppIdx_            = initIdx;
+	curRateHz_            = oppsHz_[initIdx];
+	committedEmcFloorKhz_ = 0U;
+	settledIdle_          = false;
+	enabled_              = true;
+	return true;
+}
+
+NvidiaDvfsDecision NvidiaDvfsGovernor::evaluateTick(
+	const NvidiaDvfsWindowSample &sample,
+	uint32_t boostFlags,
+	bool tempValid,
+	int32_t tempMc,
+	uint64_t elapsedMs) {
+	NvidiaDvfsDecision dec{};
+	if (!enabled_ || oppCount_ == 0U) {
+		return dec;
+	}
+
+	const uint32_t maxIdx = oppCount_ - 1U;
+	// 1. Update thermal cap with hysteresis:
+	//    >= 90 C -> cap 510 MHz
+	//    >= 85 C -> cap 918 MHz (holds 510 MHz while cooling in [85 C, 90 C))
+	//    (80 C, 85 C) -> lifts emergency 510 MHz cap to 918 MHz, holds 918 MHz
+	//    <= 80 C -> restores full 1300.5 MHz
+	if (tempValid) {
+		if (tempMc >= NNV_DVFS_TEMP_CAP_90C_MC) {
+			thermalCapIdx_ = cap90COppIdx_;
+		} else if (tempMc >= NNV_DVFS_TEMP_CAP_85C_MC) {
+			if (thermalCapIdx_ > cap85COppIdx_) {
+				thermalCapIdx_ = cap85COppIdx_;
+			}
+		} else if (tempMc <= NNV_DVFS_TEMP_RESTORE_80C_MC) {
+			thermalCapIdx_ = maxIdx;
+		} else if (thermalCapIdx_ < cap85COppIdx_) {
+			thermalCapIdx_ = cap85COppIdx_;
+		}
+	}
+
+	uint32_t targetIdx = curOppIdx_;
+
+	// 2. Instant wakeup boost flags (submit from low OPP / display fence wait).
+	const bool hasDisplayBoost = (boostFlags & NNV_DVFS_BOOST_DISPLAY_WAIT) != 0U;
+	const bool hasSubmitBoost  = (boostFlags & NNV_DVFS_BOOST_SUBMIT) != 0U;
+	if (hasDisplayBoost) {
+		targetIdx   = thermalCapIdx_;
+		lowUtilMs_  = 0ULL;
+		idleMs_     = 0ULL;
+		settledIdle_ = false;
+	} else if (hasSubmitBoost && targetIdx < boostOppIdx_) {
+		targetIdx   = boostOppIdx_;
+		lowUtilMs_  = 0ULL;
+		idleMs_     = 0ULL;
+		settledIdle_ = false;
+	}
+
+	// 3. Utilization & backlog evaluation.
+	const bool highBacklog = (sample.grHwBusy && sample.utilPct > 55U);
+	if (highBacklog) {
+		++sustainedBacklogTicks_;
+	} else {
+		sustainedBacklogTicks_ = 0U;
+	}
+
+	if (sample.utilPct > 70U || sustainedBacklogTicks_ >= 2U) {
+		targetIdx    = thermalCapIdx_;
+		lowUtilMs_   = 0ULL;
+		idleMs_      = 0ULL;
+		settledIdle_ = false;
+	} else if (sample.utilPct > 55U) {
+		uint32_t next = targetIdx + 2U;
+		if (next > maxIdx) next = maxIdx;
+		if (next > targetIdx) targetIdx = next;
+		lowUtilMs_   = 0ULL;
+		idleMs_      = 0ULL;
+		settledIdle_ = false;
+	} else if (sample.utilPct > 35U) {
+		uint32_t next = targetIdx + 1U;
+		if (next > maxIdx) next = maxIdx;
+		if (next > targetIdx) targetIdx = next;
+		lowUtilMs_   = 0ULL;
+		idleMs_      = 0ULL;
+		settledIdle_ = false;
+	} else if (targetIdx == 0U && sample.submitDelta > 0ULL) {
+		// Active submissions observed while at 306 MHz -> jump to 918 MHz boost OPP.
+		targetIdx    = boostOppIdx_;
+		lowUtilMs_   = 0ULL;
+		idleMs_      = 0ULL;
+		settledIdle_ = false;
+	} else if (sample.utilPct >= 20U) {
+		// Steady 20..35% deadband: hold current OPP and clear step-down timers.
+		lowUtilMs_   = 0ULL;
+		idleMs_      = 0ULL;
+		settledIdle_ = false;
+	} else if (!hasDisplayBoost && !(hasSubmitBoost && elapsedMs < NNV_DVFS_ACTIVE_POLL_MS)) {
+		// Hysteretic step-down:
+		//   - util < 20% for 300 ms -> -1 OPP
+		//   - completely idle (submitDelta == 0 && !grHwBusy && util < 3%) for 1.0 s -> 306 MHz
+		const uint64_t dtMs = (elapsedMs > 0ULL) ? elapsedMs : NNV_DVFS_ACTIVE_POLL_MS;
+		lowUtilMs_ += dtMs;
+		const bool completelyIdle = (sample.submitDelta == 0ULL && !sample.grHwBusy && sample.utilPct < 3U);
+		if (completelyIdle) {
+			idleMs_ += dtMs;
+		} else {
+			idleMs_ = 0ULL;
+		}
+
+		if (idleMs_ >= NNV_DVFS_IDLE_FLOOR_HOLD_MS) {
+			targetIdx    = 0U;
+			lowUtilMs_   = 0ULL;
+			settledIdle_ = true;
+		} else if (lowUtilMs_ >= NNV_DVFS_STEP_DOWN_HOLD_MS) {
+			if (targetIdx > 0U) {
+				--targetIdx;
+			}
+			lowUtilMs_ = 0ULL;
+			if (targetIdx == 0U && completelyIdle) {
+				settledIdle_ = true;
+			}
+		} else if (targetIdx == 0U && completelyIdle) {
+			settledIdle_ = true;
+		} else {
+			settledIdle_ = false;
+		}
+	}
+
+	// 4. Enforce thermal ceiling unconditionally.
+	if (targetIdx > thermalCapIdx_) {
+		targetIdx = thermalCapIdx_;
+	}
+	if (targetIdx > 0U) {
+		settledIdle_ = false;
+	}
+
+	const uint64_t targetHz = oppsHz_[targetIdx];
+	const uint32_t targetEmcKhz = emcFloorKhzForRateHz(targetHz);
+
+	dec.targetOppIdx      = targetIdx;
+	dec.targetRateHz      = targetHz;
+	dec.thermalCapOppIdx  = thermalCapIdx_;
+	dec.thermalCapHz      = oppsHz_[thermalCapIdx_];
+	dec.targetEmcFloorKhz = targetEmcKhz;
+	dec.nextPollMs        = settledIdle_ ? NNV_DVFS_IDLE_POLL_MS : NNV_DVFS_ACTIVE_POLL_MS;
+	dec.clockChanged      = (targetIdx != curOppIdx_ || targetHz != curRateHz_);
+	dec.emcChanged        = (targetEmcKhz != committedEmcFloorKhz_);
+	return dec;
+}
+
+void NvidiaDvfsGovernor::commitClockChange(uint32_t appliedOppIdx, uint64_t appliedRateHz) {
+	if (appliedOppIdx < oppCount_) {
+		curOppIdx_ = appliedOppIdx;
+		curRateHz_ = (appliedRateHz != 0ULL) ? appliedRateHz : oppsHz_[appliedOppIdx];
+		if (curOppIdx_ > 0U) {
+			settledIdle_ = false;
+		}
+	}
 }
 
 void NvidiaAcceleratorCore::detach() {
@@ -696,6 +1164,8 @@ static void lockMemCb(void *ctx)       { static_cast<AGXAccelerator *>(ctx)->loc
 static void unlockMemCb(void *ctx)     { static_cast<AGXAccelerator *>(ctx)->unlockMem(); }
 static void lockTlbCb(void *ctx)       { static_cast<AGXAccelerator *>(ctx)->lockTlb(); }
 static void unlockTlbCb(void *ctx)     { static_cast<AGXAccelerator *>(ctx)->unlockTlb(); }
+static void lockPmuCb(void *ctx)       { static_cast<AGXAccelerator *>(ctx)->lockPmu(); }
+static void unlockPmuCb(void *ctx)     { static_cast<AGXAccelerator *>(ctx)->unlockPmu(); }
 
 static AGXAccelerator *gActiveAccel = nullptr;
 
@@ -703,6 +1173,11 @@ void AGXAccelerator::attachExternalCore(unixnu::nv::NvidiaAcceleratorCore *core)
 	externalCore_ = core;
 	__atomic_store_n(&gActiveAccel, (core && core->isAttached()) ? this : nullptr, __ATOMIC_RELEASE);
 	if (core && core->isAttached()) {
+		unixnu::nv::NvidiaPmuLockOps pops{};
+		pops.ctx    = this;
+		pops.lock   = lockPmuCb;
+		pops.unlock = unlockPmuCb;
+		core->setPmuLockOps(pops);
 		unixnu::nv::NvidiaChannelLockOps lops{};
 		lops.ctx           = this;
 		lops.lockRunlist   = lockRunlistCb;
@@ -727,7 +1202,7 @@ void AGXAccelerator::attachExternalCore(unixnu::nv::NvidiaAcceleratorCore *core)
 		unlockMem();
 		lockPerf();
 		core->initHwIdleCounters();
-		perf_.resetHwAccumulatorsLocked(nvaccMonotonicNs());
+		perf_.resetHwAccumulatorsLocked(nvaccMonotonicNs(), core);
 		unlockPerf();
 		NVACC_INFO("NvidiaGpu: io-coherent=%d cpu-cmo=%s\n",
 		           core->gmmu().isIoCoherent() ? 1 : 0, elide ? "elided" : "on");
@@ -778,6 +1253,8 @@ void AGXAccelerator::lockTlb() const { if (tlbLock_) IOLockLock(tlbLock_); }
 void AGXAccelerator::unlockTlb() const { if (tlbLock_) IOLockUnlock(tlbLock_); }
 void AGXAccelerator::lockPerf() const { if (perfLock_) IOLockLock(perfLock_); }
 void AGXAccelerator::unlockPerf() const { if (perfLock_) IOLockUnlock(perfLock_); }
+void AGXAccelerator::lockPmu() const { if (pmuLock_) IOLockLock(pmuLock_); }
+void AGXAccelerator::unlockPmu() const { if (pmuLock_) IOLockUnlock(pmuLock_); }
 void AGXAccelerator::lockMeta() const { if (metaLock_) IOLockLock(metaLock_); }
 void AGXAccelerator::unlockMeta() const { if (metaLock_) IOLockUnlock(metaLock_); }
 
@@ -852,10 +1329,11 @@ bool AGXAccelerator::start(IOService *provider) {
 	memLock_     = IOLockAlloc();
 	tlbLock_     = IOLockAlloc();
 	perfLock_    = IOLockAlloc();
+	pmuLock_     = IOLockAlloc();
 	metaLock_    = IOLockAlloc();
 	l2Lock_      = IOLockAlloc();
 	if (!runlistLock_ || !submitLock_ || !chanLock_ || !memLock_ ||
-	    !tlbLock_ || !perfLock_ || !metaLock_ || !l2Lock_) {
+	    !tlbLock_ || !perfLock_ || !pmuLock_ || !metaLock_ || !l2Lock_) {
 		return false;
 	}
 	setProperty("IOClass", "AGXAccelerator");
@@ -920,12 +1398,24 @@ void AGXAccelerator::updatePerformanceStatistics() const {
 	const bool coreReady = (core && core->isAttached());
 	const uint64_t allocBytes = coreReady ? core->memory().allocatedBoBytes() : 0ULL;
 	const uint64_t inUseBytes = coreReady ? core->memory().inUseBoBytes() : 0ULL;
+	unixnu::nv::NvidiaDvfsTelemetrySnapshot dvfs{};
+	if (core) {
+		core->getDvfsTelemetry(&dvfs);
+		if (dvfs.curClockMhz == 0U && coreReady && core->hal() &&
+		    core->hal()->caps().chipId == NATIVE_NV_CHIP_GA10B) {
+			const uint64_t hz = static_cast<const unixnu::nv::HalGa10b *>(core->hal())->currentClockRateHz();
+			dvfs.curClockMhz = static_cast<uint32_t>(hz / 1000000ULL);
+			if (dvfs.thermalCapMhz == 0U) {
+				dvfs.thermalCapMhz = dvfs.curClockMhz;
+			}
+		}
+	}
 	unlockPerf();
 
 	int32_t gpuTempMc = 0;
 	const bool hasGpuTemp = orin_get_gpu_temp_mc(&gpuTempMc);
 
-	OSDictionary *dict = OSDictionary::withCapacity(8U);
+	OSDictionary *dict = OSDictionary::withCapacity(12U);
 	if (!dict) {
 		return;
 	}
@@ -950,9 +1440,13 @@ void AGXAccelerator::updatePerformanceStatistics() const {
 	putU32("Tiler Utilization %", tilerUtil);
 	putU64("In use system memory", inUseBytes);
 	putU64("Alloc system memory", allocBytes);
+	putU32("Core Clock(MHz)", dvfs.curClockMhz);
+	putU32("DVFS OPP", dvfs.curOppIdx);
+	putU32("Thermal Cap(MHz)", dvfs.thermalCapMhz);
 	if (hasGpuTemp) {
 		const uint32_t tempC = (gpuTempMc >= 0) ? static_cast<uint32_t>((gpuTempMc + 500) / 1000) : 0U;
 		putU32("Temperature(C)", tempC);
+		putU32("GPU Temp(C)", tempC);
 	}
 	const_cast<AGXAccelerator *>(this)->setProperty("PerformanceStatistics", dict);
 	dict->release();
@@ -967,6 +1461,7 @@ void AGXAccelerator::stop(IOService *provider) {
 	if (memLock_)     { IOLockFree(memLock_);     memLock_     = nullptr; }
 	if (tlbLock_)     { IOLockFree(tlbLock_);     tlbLock_     = nullptr; }
 	if (perfLock_)    { IOLockFree(perfLock_);    perfLock_    = nullptr; }
+	if (pmuLock_)     { IOLockFree(pmuLock_);     pmuLock_     = nullptr; }
 	if (metaLock_)    { IOLockFree(metaLock_);    metaLock_    = nullptr; }
 	if (l2Lock_)      { IOLockFree(l2Lock_);      l2Lock_      = nullptr; }
 	IOService::stop(provider);
@@ -1442,6 +1937,7 @@ IOReturn AGXDeviceUserClient::externalMethod(
 		memcpy(args->structureOutput, &resp, sizeof(resp));
 		outLen = sizeof(resp);
 		if (rc == NNV_OK) {
+			core->noteSubmitKickoff();
 			const unixnu::nv::NvidiaHal *hal = core->hal();
 			const bool isGr = hal &&
 				(engineClass == hal->caps().class3d || engineClass == hal->caps().classCompute);
@@ -1606,6 +2102,22 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type, IOOptionBits *opt
 	return kIOReturnUnsupported;
 }
 
+extern "C" void nvidia_gpu_note_display_wait(void) {
+	AGXAccelerator *accel = __atomic_load_n(&gActiveAccel, __ATOMIC_ACQUIRE);
+	if (!accel) {
+		return;
+	}
+	unixnu::nv::NvidiaAcceleratorCore *core = accel->activeCore();
+	if (!core || !core->isAttached()) {
+		return;
+	}
+	core->noteDisplayWait();
+}
+
+extern "C" void nvgpu_note_display_wait(void) {
+	nvidia_gpu_note_display_wait();
+}
+
 extern "C" void nvgpu_flush_l2_for_display(void) {
 	AGXAccelerator *accel = __atomic_load_n(&gActiveAccel, __ATOMIC_ACQUIRE);
 	if (!accel) {
@@ -1614,6 +2126,9 @@ extern "C" void nvgpu_flush_l2_for_display(void) {
 	unixnu::nv::NvidiaAcceleratorCore *core = accel->activeCore();
 	if (!core || !core->isAttached()) {
 		return;
+	}
+	if (core->isGrHwBusy()) {
+		core->noteDisplayWait();
 	}
 	accel->flushL2Coalesced(core, false);
 }

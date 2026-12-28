@@ -792,6 +792,22 @@ constexpr uint32_t GA10B_BPMP_CLK_GPU_GPC0          = 0x29U;
 constexpr uint32_t GA10B_BPMP_CLK_GPU_GPC1          = 0xecU;
 constexpr int64_t  GA10B_BPMP_DEFAULT_CLK_HZ        = 1300500000LL;
 
+// Tegra234 BPMP MRQ_CLK subcommands & flags (`include/soc/tegra/bpmp-abi.h:1098-1126`).
+constexpr uint32_t GA10B_BPMP_CMD_CLK_ROUND_RATE         = 3U;
+constexpr uint32_t GA10B_BPMP_CMD_CLK_GET_ALL_INFO       = 14U;
+constexpr uint32_t GA10B_BPMP_CLK_HAS_SET_RATE           = (1U << 1U);
+constexpr uint32_t GA10B_BPMP_CLK_RATE_PARENT_CHG_DENIED = (1U << 30U);
+
+// GA10B NAFLL candidate DVFS OPPs on Jetson AGX Orin (`{306, 510, 714, 918, 1122, 1300.5}` MHz).
+constexpr size_t   GA10B_DVFS_MAX_OPPS              = 8U;
+constexpr size_t   GA10B_DVFS_DEFAULT_OPP_COUNT     = 6U;
+constexpr uint64_t GA10B_DVFS_OPP_306_MHZ           = 306000000ULL;
+constexpr uint64_t GA10B_DVFS_OPP_510_MHZ           = 510000000ULL;
+constexpr uint64_t GA10B_DVFS_OPP_714_MHZ           = 714000000ULL;
+constexpr uint64_t GA10B_DVFS_OPP_918_MHZ           = 918000000ULL;
+constexpr uint64_t GA10B_DVFS_OPP_1122_MHZ          = 1122000000ULL;
+constexpr uint64_t GA10B_DVFS_OPP_1300P5_MHZ        = 1300500000ULL;
+
 // ACR generic header & RISC-V descriptor wrapper (`nvgpu_acr_interface_v2.h`).
 constexpr uint32_t GA10B_WPR_HDR_ID_ACR_DESC        = 5U;
 constexpr uint32_t GA10B_ACR_DESC_HDR_VER_1         = 1U;
@@ -832,6 +848,8 @@ struct Ga10bBpmpOps {
 	int (*clkEnable)(void *ctx, uint32_t clkId) = nullptr;
 	int (*clkSetRate)(void *ctx, uint32_t clkId, int64_t rateHz, int64_t *actualHz) = nullptr;
 	int (*clkGetRate)(void *ctx, uint32_t clkId, int64_t *rateHz) = nullptr;
+	int (*clkRoundRate)(void *ctx, uint32_t clkId, int64_t rateHz, int64_t *roundedHz) = nullptr;
+	int (*clkGetFlags)(void *ctx, uint32_t clkId, uint32_t *flagsOut) = nullptr;
 };
 
 // Golden ctxsw firmware image metadata descriptors (populated from NET{A,B,C,D}).
@@ -1182,6 +1200,21 @@ public:
 		uint64_t semValue,
 		uint32_t *wordsOut);
 
+	// Ordered runtime NAFLL clock scaling via Tegra234 BPMP (`platform_ga10b_tegra.c`):
+	//   Scale UP:   GPU_SYS (0x130) -> GPU_GPC0 (0x29) -> GPU_GPC1 (0xec)
+	//   Scale DOWN: GPU_GPC1 (0xec) -> GPU_GPC0 (0x29) -> GPU_SYS (0x130)
+	// Caller MUST NOT hold submitLock_ or execute from interrupt context.
+	int setGpuClockRateHz(uint64_t rateHz, uint64_t *appliedHzOut = nullptr);
+	uint64_t currentClockRateHz() const { return currentClkHz_; }
+	void seedCurrentClockRateHz(uint64_t rateHz) { currentClkHz_ = rateHz; }
+
+	// Validate and clamp `{306, 510, 714, 918, 1122, 1300.5}` MHz against BPMP at boot.
+	// Returns validated OPP count (sorted ascending), or 0 if BPMP clock query fails.
+	size_t buildValidatedOppTable(
+		uint64_t *outOppsHz,
+		size_t maxOpps,
+		uint64_t *bootRateHzOut = nullptr) const;
+
 	uint32_t activeLtcs() const { return activeLtcs_; }
 	uint32_t mcBoot0() const { return mcBoot0_; }
 	uint32_t priStartResults() const { return priStartResults_; }
@@ -1200,6 +1233,7 @@ private:
 	NativeNvidiaCaps caps_{};
 	Ga10bBpmpOps bpmp_{};
 	bool hasBpmp_ = false;
+	uint64_t currentClkHz_ = 0ULL;
 	uint32_t activeLtcs_ = 0U;
 	uint32_t mcBoot0_ = 0U;
 	uint32_t priStartResults_ = 0U;

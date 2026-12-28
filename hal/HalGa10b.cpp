@@ -113,8 +113,20 @@ int HalGa10b::powerAndReset(const NvidiaMmioOps &mmio) {
 				GA10B_BPMP_CLK_GPU_GPC0,
 				GA10B_BPMP_CLK_GPU_GPC1,
 			};
+			bool allOk = true;
+			int64_t gpc0Actual = 0;
 			for (size_t i = 0U; i < 3U; ++i) {
-				(void)bpmp_.clkSetRate(bpmp_.ctx, rateClks[i], GA10B_BPMP_DEFAULT_CLK_HZ, nullptr);
+				int64_t actual = 0;
+				if (bpmp_.clkSetRate(bpmp_.ctx, rateClks[i], GA10B_BPMP_DEFAULT_CLK_HZ, &actual) != 0) {
+					allOk = false;
+				} else if (rateClks[i] == GA10B_BPMP_CLK_GPU_GPC0 && actual > 0) {
+					gpc0Actual = actual;
+				}
+			}
+			if (allOk) {
+				currentClkHz_ = (gpc0Actual > 0)
+					? static_cast<uint64_t>(gpc0Actual)
+					: static_cast<uint64_t>(GA10B_BPMP_DEFAULT_CLK_HZ);
 			}
 		}
 		if (mmio.delayUs) {
@@ -132,6 +144,188 @@ int HalGa10b::powerAndReset(const NvidiaMmioOps &mmio) {
 	}
 	recordStep("mc_boot0", NNV_OK, mcBoot0_);
 	return NNV_OK;
+}
+
+int HalGa10b::setGpuClockRateHz(uint64_t rateHz, uint64_t *appliedHzOut) {
+	if (rateHz == 0ULL || rateHz > 0x7FFFFFFFFFFFFFFFULL) {
+		return NNV_ERR_INVALID_ARG;
+	}
+	if (!hasBpmp_ || !bpmp_.clkSetRate) {
+		return NNV_ERR_UNSUPPORTED;
+	}
+
+	uint64_t prevHz = currentClkHz_;
+	if (prevHz == 0ULL && bpmp_.clkGetRate) {
+		int64_t queried = 0;
+		if (bpmp_.clkGetRate(bpmp_.ctx, GA10B_BPMP_CLK_GPU_GPC0, &queried) == 0 && queried > 0) {
+			prevHz = static_cast<uint64_t>(queried);
+			currentClkHz_ = prevHz;
+		}
+	}
+	if (prevHz != 0ULL && rateHz == prevHz) {
+		if (appliedHzOut) {
+			*appliedHzOut = prevHz;
+		}
+		return NNV_OK;
+	}
+
+	// Keep sysclk >= gpcclk throughout the glitchless NAFLL transition window:
+	//   Scale UP:   GPU_SYS (0x130) -> GPU_GPC0 (0x29) -> GPU_GPC1 (0xec)
+	//   Scale DOWN: GPU_GPC1 (0xec) -> GPU_GPC0 (0x29) -> GPU_SYS (0x130)
+	const bool scaleDown = (prevHz != 0ULL && rateHz < prevHz);
+	const uint32_t orderUp[3] = {
+		GA10B_BPMP_CLK_GPU_SYS,
+		GA10B_BPMP_CLK_GPU_GPC0,
+		GA10B_BPMP_CLK_GPU_GPC1,
+	};
+	const uint32_t orderDown[3] = {
+		GA10B_BPMP_CLK_GPU_GPC1,
+		GA10B_BPMP_CLK_GPU_GPC0,
+		GA10B_BPMP_CLK_GPU_SYS,
+	};
+	const uint32_t *clks = scaleDown ? orderDown : orderUp;
+
+	int64_t gpc0Actual = 0;
+	for (size_t i = 0U; i < 3U; ++i) {
+		int64_t actual = 0;
+		const int rc = bpmp_.clkSetRate(bpmp_.ctx, clks[i], static_cast<int64_t>(rateHz), &actual);
+		if (rc != 0) {
+			// Roll back already-modified clocks in reverse order so sysclk >= gpcclk holds during rollback too.
+			if (prevHz != 0ULL) {
+				for (size_t j = i; j > 0U; --j) {
+					(void)bpmp_.clkSetRate(bpmp_.ctx, clks[j - 1U], static_cast<int64_t>(prevHz), nullptr);
+				}
+			}
+			recordStep("setGpuClockRateHz", rc, clks[i]);
+			return NNV_ERR_HW_FAULT;
+		}
+		if (clks[i] == GA10B_BPMP_CLK_GPU_GPC0 && actual > 0) {
+			gpc0Actual = actual;
+		}
+	}
+
+	const uint64_t applied = (gpc0Actual > 0) ? static_cast<uint64_t>(gpc0Actual) : rateHz;
+	currentClkHz_ = applied;
+	if (appliedHzOut) {
+		*appliedHzOut = applied;
+	}
+	return NNV_OK;
+}
+
+size_t HalGa10b::buildValidatedOppTable(
+	uint64_t *outOppsHz,
+	size_t maxOpps,
+	uint64_t *bootRateHzOut) const {
+	if (!outOppsHz || maxOpps == 0U || !hasBpmp_ || !bpmp_.clkSetRate) {
+		return 0U;
+	}
+
+	int64_t bootHz = 0;
+	if (bpmp_.clkGetRate) {
+		if (bpmp_.clkGetRate(bpmp_.ctx, GA10B_BPMP_CLK_GPU_GPC0, &bootHz) != 0 || bootHz <= 0) {
+			return 0U;
+		}
+		if (bootRateHzOut) {
+			*bootRateHzOut = static_cast<uint64_t>(bootHz);
+		}
+	} else if (currentClkHz_ != 0ULL) {
+		bootHz = static_cast<int64_t>(currentClkHz_);
+		if (bootRateHzOut) {
+			*bootRateHzOut = currentClkHz_;
+		}
+	} else {
+		return 0U;
+	}
+
+	if (bpmp_.clkGetFlags) {
+		uint32_t flags = 0U;
+		if (bpmp_.clkGetFlags(bpmp_.ctx, GA10B_BPMP_CLK_GPU_GPC0, &flags) == 0) {
+			if ((flags & GA10B_BPMP_CLK_RATE_PARENT_CHG_DENIED) != 0U ||
+			    (flags & GA10B_BPMP_CLK_HAS_SET_RATE) == 0U) {
+				return 0U;
+			}
+		}
+	}
+
+	static const uint64_t kCandidates[GA10B_DVFS_DEFAULT_OPP_COUNT] = {
+		GA10B_DVFS_OPP_306_MHZ,
+		GA10B_DVFS_OPP_510_MHZ,
+		GA10B_DVFS_OPP_714_MHZ,
+		GA10B_DVFS_OPP_918_MHZ,
+		GA10B_DVFS_OPP_1122_MHZ,
+		GA10B_DVFS_OPP_1300P5_MHZ,
+	};
+
+	uint64_t minHz = 114750000ULL;
+	uint64_t maxHz = GA10B_DVFS_OPP_1300P5_MHZ;
+	if (static_cast<uint64_t>(bootHz) > maxHz) {
+		maxHz = static_cast<uint64_t>(bootHz);
+	}
+
+	if (bpmp_.clkRoundRate) {
+		int64_t rMin = 0;
+		int64_t rMax = 0;
+		if (bpmp_.clkRoundRate(bpmp_.ctx, GA10B_BPMP_CLK_GPU_GPC0, 0LL, &rMin) == 0 && rMin > 0) {
+			minHz = static_cast<uint64_t>(rMin);
+		}
+		int rcMax = bpmp_.clkRoundRate(bpmp_.ctx, GA10B_BPMP_CLK_GPU_GPC0, 0x7FFFFFFFFFFFFFFFLL, &rMax);
+		if (rcMax != 0 || rMax <= 0) {
+			rcMax = bpmp_.clkRoundRate(bpmp_.ctx, GA10B_BPMP_CLK_GPU_GPC0, GA10B_BPMP_DEFAULT_CLK_HZ, &rMax);
+			if (rcMax != 0 || rMax <= 0) {
+				return 0U;
+			}
+		}
+		maxHz = static_cast<uint64_t>(rMax);
+		if (maxHz < minHz) {
+			minHz = maxHz;
+		}
+	}
+
+	size_t count = 0U;
+	auto appendUniqueSorted = [&](uint64_t hz) {
+		if (hz == 0ULL) {
+			return;
+		}
+		constexpr uint64_t kDedupTolHz = 1000000ULL; // 1 MHz NAFLL step dedup tolerance
+		for (size_t i = 0U; i < count; ++i) {
+			const uint64_t diff = (outOppsHz[i] > hz) ? (outOppsHz[i] - hz) : (hz - outOppsHz[i]);
+			if (diff <= kDedupTolHz) {
+				return;
+			}
+		}
+		if (count >= maxOpps) {
+			return;
+		}
+		size_t pos = count;
+		while (pos > 0U && outOppsHz[pos - 1U] > hz) {
+			outOppsHz[pos] = outOppsHz[pos - 1U];
+			--pos;
+		}
+		outOppsHz[pos] = hz;
+		++count;
+	};
+
+	for (size_t i = 0U; i < GA10B_DVFS_DEFAULT_OPP_COUNT; ++i) {
+		uint64_t req = kCandidates[i];
+		if (req < minHz) req = minHz;
+		if (req > maxHz) req = maxHz;
+		uint64_t eff = req;
+		if (bpmp_.clkRoundRate) {
+			int64_t rounded = 0;
+			if (bpmp_.clkRoundRate(bpmp_.ctx, GA10B_BPMP_CLK_GPU_GPC0, static_cast<int64_t>(req), &rounded) != 0 ||
+			    rounded <= 0) {
+				continue;
+			}
+			eff = static_cast<uint64_t>(rounded);
+			if (eff < minHz) eff = minHz;
+			if (eff > maxHz) eff = maxHz;
+		}
+		appendUniqueSorted(eff);
+	}
+	if (bpmp_.clkRoundRate) {
+		appendUniqueSorted(maxHz);
+	}
+	return count;
 }
 
 int HalGa10b::setMcEnableMask(const NvidiaMmioOps &mmio, uint32_t unitMask, bool enable) {
